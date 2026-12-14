@@ -36,17 +36,23 @@
   - On match start, a lightweight centered 4-slot picker (`Primary · Secondary · Melee · Utility`, plus universal Hold `V` Grapple) overlays the live first-person spawn view: clicking a tile fills the slot and advances in place with **zero confirmation button** (~2 seconds total).
   - Between deaths/rounds, your last kit stays equipped automatically with an optional quick `[M] Switch Loadout` prompt (zero clicks to return to play). Solo Explore keeps all toys freely hot-swappable.
 
-## 3. Apex Legends / Titanfall 2 Movement & Zero-SaaS Kinetic HUD
+## 3. First-Screen Flow, Viewmodels, Apex Movement, HUD & Audio
 
-- **Zero AI/SaaS UI**: NO dark frosted-glass rounded cards (`border-radius: 10px` / `backdrop-filter: blur`) or generic text pills.
-- **Respawn / Apex-grade Visor HUD**:
-  - Sharp 45° chamfered corners (`clip-path`), subtle 3D helmet perspective tilt (`rotateY(±4deg)`), condensed geometric typography + tabular mono counters, bespoke inline SVG weapon silhouettes, segmented cooldown/charge bars, radial hitmarkers (white hit -> amber structural break -> gold KO burst), directional blast arcs, and mechanical UI click SFX.
+- **First-Screen Entry (`rumble.pages.dev`)**:
+  - Live 3D California St fly-through running immediately behind a crisp Apex-style start overlay (zero login, zero accounts, everything unlocked): click **`1v1 DUEL`**, **`2v2 DUEL`**, or **`SOLO SANDBOX`** -> straight into the 2-second RIVALS 4-slot loadout picker -> drop into live play.
+- **First-Person Weapon Viewmodels**:
+  - **100% sculpted micro-voxel hardware (`visdev_3` #01–#04)**: matte gunmetal, weathered brass, terracotta accents, warm amber indicators, animated mechanical recoil, sprint tilt, and slide cant. Zero neon-blue glow.
+- **Zero AI/SaaS UI — Respawn / Apex Kinetic Visor HUD**:
+  - NO dark frosted-glass rounded cards (`border-radius: 10px` / `backdrop-filter: blur`) or generic text pills anywhere.
+  - Sharp 45° chamfered corners (`clip-path`), subtle 3D helmet perspective tilt (`rotateY(±4deg)`), condensed geometric typography + tabular mono counters, bespoke inline SVG weapon silhouettes matching `visdev_3`, bottom-left segmented HP/shield bar, bottom-right 4-slot RIVALS strip (`Primary · Secondary · Melee · Utility` + `V Grapple`), top-center `score | clock | score` KO pips + minimal killfeed, red directional damage arcs, floating cumulative damage numbers (`30 -> 60 -> 90`), radial hitmarkers, and mechanical UI click SFX.
   - **Kinetic HUD inertia**: subtle spring lag on fast camera whips, vertical micro-jolt on landing and recoil, dynamic FOV spring (`68° -> 76°`) on high-speed downhill slides and grapple launches.
-- **Apex / Titanfall 2 Movement Suite** (grounded in real Source/Apex movement measurements in `research/references/`):
+- **Apex / Titanfall 2 Movement Suite** (grounded in real Source/Apex movement measurements in `research/references/apex_movement_numbers.md`):
   - **Downhill Slide-Hopping (`C`/`Ctrl`)** down California St's 18% grade (speed boost + low camera + FOV kick + rail sparks/scrape)
   - **Wall-Running & Wall-Bouncing (Wall-Kick)** off Painted Ladies facades and Transamerica ribs
   - **Air-Strafing / Tap-Strafe Lurch + Coyote Time + Jump Buffering + Mantle/Superglide**
   - **Pathfinder-style Momentum Grapple (`Hold V`)** allowing wide pendulum slingshots across California Street
+- **Audio Identity**:
+  - **Grounded cinema realism** for explosions, crumbling timber/masonry, SF cable-car brass bell (`760 / 1216 / 2074 Hz`), and Cybercab hum, paired with **snappy Apex/RIVALS combat feedback** (crisp hitmarker ticks, shield-crack, KO chime, and mechanical UI clicks). Tuned and audited by `gpt-6.3-astra` listening directly to WAV output.
 
 ## 4. Modes, Hosting & Bare-Metal Roadmap
 
