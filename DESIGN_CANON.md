@@ -4,7 +4,9 @@
 **Visual North Star Boards (gospel):**
 - [visdev_1_sf_establishing.jpg](research/visdev/visdev_1_sf_establishing.jpg) — California Street downhill establishing shot, golden-hour sunset, uniform micro-voxel Victorians, vermilion SF Cable Car, wet steel rails, grounded industrial demolition launcher
 - [visdev_2_sf_fracture_collapse.jpg](research/visdev/visdev_2_sf_fracture_collapse.jpg) — Mid-collapse fracture readability: collapsing Victorian exposing timber studs & floor slabs, photoreal fireball + embers, airborne cable car off cratered rails, yellow-and-black articulated crash-test dummy ragdolls
-- [visdev_3_sf_blizzard_asset_sheet.jpg](research/visdev/visdev_3_sf_blizzard_asset_sheet.jpg) — Unified matte gunmetal / weathered brass / terracotta / warm-amber micro-voxel asset & material specification
+- [visdev_3_sf_blizzard_asset_sheet.jpg](research/visdev/visdev_3_sf_blizzard_asset_sheet.jpg) — Unified matte gunmetal / weathered brass / terracotta / warm-amber micro-voxel weapon & vehicle material specification (note: character #08 superseded by the Classic Hybrid III sheet below)
+- [visdev_classic_crash_dummy_sheet.jpg](research/visdev/visdev_classic_crash_dummy_sheet.jpg) — Locked player/ragdoll character canon: classic blank-face Hybrid III automotive car crash-test dummy (safety-yellow P1 + High-Vis Signal Red-Orange PvP enemy variant)
+- [lobby_a_ragdoll_final.png](research/ux_prototypes/beat1/lobby_a_ragdoll_final.png) — Locked live 3D California St lobby hero shot (`Lobby A` + limp ragdoll sprawled on Cybercab windshield)
 
 ## 1. Visual & World Identity (Non-Negotiable)
 
@@ -23,18 +25,20 @@
 - **Live driving traffic**: vehicles actively drive up and down California Street (not static parked props).
 - **Hero vehicles**:
   - **Cybercab** (replaces generic white robotaxi): sleek metallic gold/silver micro-voxel 2-door wedge autonomous coupe with full-width lightbar and accurate real-world proportions (`1,754 mm × 1,408 mm`, `research/references/cybercab_and_sf/USD1151323.png`).
-  - **SF Cable Car** (`visdev_3` #05): vermilion-and-cream open-running-board cable car with synthesized brass bell (`760 / 1216 / 2074 Hz`).
-- **Ragdolls**: **yellow-and-black articulated crash-test dummies** (`visdev_3` #08) — comedic, unmistakable silhouette against dark wet asphalt, zero optics concerns.
+  - **SF Cable Car** (`visdev_3` #05): vermilion-and-cream open-running-board cable car with synthesized brass bell (`760 / 1216 / 2074 Hz`) and **zero human passengers** (crash-test battlefield).
+- **Characters & Active-Ragdoll Comedy (`visdev_classic_crash_dummy_sheet.jpg`)**:
+  - **Classic blank-face Hybrid III automotive car crash-test dummies** (replaces all sci-fi/armored training-robot looks): matte safety-yellow vinyl skin, smooth featureless mannequin face (no eyes/mouth), crisp black-and-yellow 4-quadrant calibration bullseyes on temples/chest/shoulders/knees, ribbed black rubber accordion neck, exposed machined steel bolt hinges, black rubber shoes. PvP opponents wear classic crash-lab **High-Vis Signal Red-Orange** with black-and-white 4-quadrant targets for instant street-length readability.
+  - **Comedic contrast (Crab Game / TABS / Gang Beasts active-ragdoll energy inside a dead-serious photoreal SF world)**: spring-torque physics-driven locomotion — frantic arm-flailing downhill sprints, wobbly spring-neck head bob, windmilling mid-air grapple swings, wild noodle-limbed bounces off Cybercabs and walls, and clumsy get-up scrambles.
 - **Destruction persistence & game feel**:
   - **Explosions as close to reality as possible**: authentic blackbody fireball expansion -> rapid cooling into turbulent dark soot + sunlit dust plumes + shockwave condensation + realistic multi-layered blast audio (grounded in real demolition reference clips in `research/references/`).
   - **Physics tuned on the fun side (*The Finals*-esque)**: punchy directional support-graph collapses, reactive carvable volumetric smoke, real street craters that derail cable cars, playable rubble cover, exaggerated crash-test dummy flights.
 - **Physics-first KOs & Match Pacing**:
   - Players have an HP/shield bar chipped by blasts/debris PLUS ragdoll knockback launches where wall-slams, collapsing Victorian/Cybercab crushes, or Embarcadero bay ring-outs score instant KOs.
   - **Continuous escalating destruction**: first to 5 KOs (1v1) / 8 KOs (2v2); the city stays wrecked across the entire 2–3 minute match and resets clean on the next match (1-click Rematch).
-- **RIVALS-Style 2-Second 4-Slot Loadout Loop** (verified from `research/references/rivals_gameplay_loop/RIVALS_LOOP_SPEC.md`):
+- **Simplified 2-Click RIVALS-Style Loadout Loop** (inspired by `research/references/rivals_gameplay_loop/RIVALS_LOOP_SPEC.md`):
   - Everything unlocked immediately, zero logins.
-  - On match start, a lightweight centered 4-slot picker (`Primary · Secondary · Melee · Utility`, plus universal Hold `V` Grapple) overlays the live first-person spawn view: clicking a tile fills the slot and advances in place with **zero confirmation button** (~2 seconds total).
-  - Between deaths/rounds, your last kit stays equipped automatically with an optional quick `[M] Switch Loadout` prompt (zero clicks to return to play). Solo Explore keeps all toys freely hot-swappable.
+  - On match start, a lightweight centered **2-slot picker (`1` Primary + `2` Gadget)** overlays the live first-person spawn view (Sledge melee + universal Hold `V` Grapple are always built-in): clicking a tile fills the slot and advances in place with **zero confirmation button** (~1.5 seconds total).
+  - Between deaths/rounds, your last kit stays equipped automatically with an optional quick `[M] Switch Loadout` prompt (zero clicks to return to play). Solo Sandbox keeps all toys freely hot-swappable.
 
 ## 3. First-Screen Flow, Viewmodels, Apex Movement, HUD & Audio
 
@@ -42,8 +46,8 @@
   - **100% sculpted micro-voxel hardware (`visdev_3` #01–#04)**: matte gunmetal, weathered brass, terracotta accents, warm amber indicators, animated mechanical recoil, sprint tilt, and slide cant. Zero neon-blue glow.
 - **Locked UI Direction (`B1 Downhill` — Zero-SaaS, Zero-Steampunk, 97.9% Open Viewport)**:
   - Reference spec & visual frames: `research/ui_bakeoff/candidate_b/PROPOSAL.md` (`Direction 1: Downhill`) and `research/ui_bakeoff/phone_frames/b1_{pick,hud,fight}.jpg`.
-  - **First-Screen Lobby (Start Screen)**: Live wide 3D California St lobby camera (NO first-person weapon blocking the menu — sweeping vista of your crash-test dummy character, Cable Car, Cybercab, and Transamerica Pyramid in live traffic/weather). Clean fractured `RUMBLE` mark top-left; clean mode selector (`1V1 DUEL` · `2V2 DUEL` · `SOLO SANDBOX`) directly above one bold unmistakable California-St yellow `▶ PLAY` trigger bottom-left (passes squint test instantly). Clicking `▶ PLAY` swoops the camera straight into first-person. Zero logins, zero accounts, zero store/battlepass clutter.
-  - **2-Second RIVALS 4-Slot Loadout Picker**: Centered floating 4-step progress strip (`1 · 2 · 3 · 4` = `Primary -> Secondary -> Melee -> Utility`) with clean horizontal icon tiles underneath (no dark modal backdrop, no descriptions, no confirm button). Clicking a tile locks that slot and advances immediately to the next slot; Solo Sandbox allows free hot-swapping across all toys anytime.
+  - **First-Screen Lobby (Start Screen)**: Live wide 3D California St lobby camera (`lobby_a_ragdoll_final.png`, NO first-person weapon blocking the menu). Your classic Hybrid III crash-test dummy is draped limp backwards as a dead-weight ragdoll across the champagne-gold Cybercab windshield/hood (head flopped back onto the roof glass looking away from the camera, one leg dangling off the fender, crooked rocket launcher loosely in hand). An empty midground vermilion SF Cable Car sits on the right track; as an occasional ambient Easter egg, a second empty Cable Car glides past the foreground left downhill rails with a brass bell and fades into the golden bay mist. Clean fractured `RUMBLE` mark top-left, 3 quiet icons top-right, and `1V1 · 2V2 · SOLO` directly above one bold unmistakable California-St yellow `▶ PLAY` trigger bottom-left. Clicking `▶ PLAY` physically flops the ragdoll off the hood onto the wet asphalt as the camera swoops straight into first-person. Zero logins, zero accounts, zero store/battlepass clutter.
+  - **2-Click Loadout Picker**: Centered floating 2-step progress strip (`1` Primary · `2` Gadget, with Sledge melee + `V` Grapple built-in) with clean horizontal icon tiles underneath (no dark modal backdrop, no descriptions, no confirm button). Clicking a tile locks that slot and advances immediately; Solo Sandbox allows free hot-swapping across all toys anytime.
   - **In-Game Combat HUD (`~98%` open viewport)**: Zero opaque dark cards, zero blurred CSS drop-shadows, zero redundant words (`HEALTH`, `SHIELD`, `PRIMARY`, `HOLD V` deleted). Top-center floating `score | clock | score` + skewed road-dash round pips; bottom-left crisp `+HP` + 4 horizontal road-dash shield/armor ticks; bottom-right whisper-light `3/4` ammo + active weapon silhouette + tiny `1 2 3 4 V` icon strip; top-right minimal `YOU [icon] KO` killfeed and clean floating damage numbers (`90`).
 - **Apex / Titanfall 2 Movement Suite** (grounded in real Source/Apex movement measurements in `research/references/apex_movement_numbers.md`):
   - **Downhill Slide-Hopping (`C`/`Ctrl`)** down California St's 18% grade (speed boost + low camera + FOV kick + rail sparks/scrape)
