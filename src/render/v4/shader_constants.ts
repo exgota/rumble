@@ -1,0 +1,70 @@
+/** Constants shared by the WGSL and GLSL shader suites and the CPU-side renderer. */
+import { VOXEL_SIZE_M } from '../../shared/v4_protocol';
+import { CHUNKS_X, CHUNKS_Y, CHUNKS_Z, GRID_X, GRID_Y, GRID_Z, WORLD_ORIGIN } from '../../voxel/world';
+import { SLOT_ALBEDO_OFFSET, SLOT_BITS_OFFSET, SLOT_WORDS } from '../../voxel/occupancy';
+
+export const MAX_ENTITIES = 96;
+export const MAX_EXPLOSIONS = 8;
+export const MAX_DEBRIS = 6144;
+export const SHADOW_MAP_SIZE = 2048;
+export const SHADOW_MAP_HALF_EXTENT_M = 150;
+/** Entity flag bits (EntityGpu.flags). */
+export const ENTITY_FLAG_CASTS = 1;
+export const ENTITY_FLAG_VIEWMODEL = 2;
+export const ENTITY_FLAG_HIDDEN = 4;
+
+/** Linear heap texture width for the WebGL2 path (u32 texels). */
+export const HEAP_TEXTURE_WIDTH = 4096;
+
+export const SHADER_CONSTANTS = {
+  gridX: GRID_X,
+  gridY: GRID_Y,
+  gridZ: GRID_Z,
+  chunksX: CHUNKS_X,
+  chunksY: CHUNKS_Y,
+  chunksZ: CHUNKS_Z,
+  slotWords: SLOT_WORDS,
+  slotBits: SLOT_BITS_OFFSET,
+  slotAlbedo: SLOT_ALBEDO_OFFSET,
+  voxel: VOXEL_SIZE_M,
+  originX: WORLD_ORIGIN[0],
+  originY: WORLD_ORIGIN[1],
+  originZ: WORLD_ORIGIN[2],
+  maxEntities: MAX_ENTITIES,
+  maxExplosions: MAX_EXPLOSIONS,
+  maxSmokeCarves: 4,
+} as const;
+
+/** f32 literal formatting for shader source. */
+export const f = (v: number): string => {
+  const s = String(v);
+  return s.includes('.') || s.includes('e') ? s : `${s}.0`;
+};
+
+/**
+ * Frame uniform block layout (std140-compatible, 16-byte aligned vec4/mat4 only).
+ * Offsets in floats.
+ */
+export const FRAME = {
+  viewProj: 0,
+  invViewProj: 16,
+  prevViewProj: 32,
+  sunViewProj: 48,
+  camPos: 64, // xyz, time
+  prevCamPos: 68, // xyz, weatherPhase
+  sunDir: 72, // xyz (toward sun), sun intensity
+  sunColor: 76, // rgb, exposure
+  skyZenith: 80, // rgb, haze strength
+  skyHorizon: 84, // rgb, sun glow
+  fogColor: 88, // rgb, density
+  fogParams: 92, // height falloff, shaft strength, gi strength, reflection strength
+  resolution: 96, // w, h, 1/w, 1/h
+  frameInfo: 100, // frameIndex, entityCount, explosionCount, debug mode (as floats)
+  grade: 104, // contrast, saturation, warmth, vignette
+  ambient: 108, // rgb ground bounce colour, history cap
+  camBasis: 112, // forward xyz, tan(fov/2)
+  explosions: 116, // MAX_EXPLOSIONS * 2 vec4: (center xyz, radius), (age01, seed, intensity, smoke)
+  smokeCarves: 116 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
+} as const;
+export const MAX_SMOKE_CARVES = 4;
+export const FRAME_FLOATS = FRAME.smokeCarves + MAX_SMOKE_CARVES * 8;

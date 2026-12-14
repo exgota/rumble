@@ -1,0 +1,904 @@
+/**
+ * GLSL ES 3.00 pass shaders for the WebGL2 fallback ("WebGL2 3D-texture DDA fallback").
+ *
+ *   gbuffer      raster micro-voxel regions / entities / debris / water / wires into MRT
+ *   shadowmap    sun-space depth (volumetric sun shafts only; surface shadows are ray traced)
+ *   sunvis       full-res ray-traced sun visibility through the 3D-texture brickmap + entity volumes
+ *   indirect     half-res 1-ray voxel GI (+ secondary sun ray) and glossy reflections, temporally
+ *                accumulated with reprojection
+ *   composite    shading, sky + far field, volumetric shafts, blackbody fireballs, haze
+ *   bloom/post   warm bloom chain + ACES tonemap + grade + vignette + gamma
+ *
+ * Every function body mirrors its WGSL counterpart in wgsl.ts; differences are limited to GL window
+ * coordinates (bottom-left origin) and the depth convention described in glsl_common.ts.
+ */
+import { SHADER_CONSTANTS as C } from './shader_constants';
+import { GLSL_COMMON, GLSL_FRAME, GLSL_TRACE, glslHeader, type GlslOptions } from './glsl_common';
+
+export type GbufferVertexVariant = 'world' | 'entity' | 'debris' | 'water' | 'wire';
+export type GbufferFragmentVariant = 'voxel' | 'water' | 'wire';
+
+/** Indirect pass cost knobs (the WebGPU path uses 2 GI rays, 160 / 288 / 192 iterations). */
+export interface IndirectBudget {
+  giRays: number;
+  giIterations: number;
+  reflectionIterations: number;
+  secondaryShadowIterations: number;
+}
+
+const VARYINGS_OUT = /* glsl */ `
+out vec3 vWorldPos;
+out vec3 vVoxelPos;
+flat out uint vNormalId;
+flat out uint vMat;
+out float vAo;
+flat out vec3 vWorldNormal;
+flat out uint vKind;
+`;
+
+const VARYINGS_IN = /* glsl */ `
+in vec3 vWorldPos;
+in vec3 vVoxelPos;
+flat in uint vNormalId;
+flat in uint vMat;
+in float vAo;
+flat in vec3 vWorldNormal;
+flat in uint vKind;
+`;
+
+const GBUFFER_OUTPUTS = /* glsl */ `
+layout(location = 0) out vec4 oAlbedo;
+layout(location = 1) out vec4 oNormal;
+layout(location = 2) out vec4 oMaterial;
+`;
+
+const DECODE_CORNER = /* glsl */ `
+vec3 decodeCorner(uint w0) {
+  return vec3(float(w0 & 1023u), float((w0 >> 10u) & 511u), float((w0 >> 19u) & 1023u));
+}
+`;
+
+export function gbufferVertexShader(o: GlslOptions, variant: GbufferVertexVariant): string {
+  const head = `${glslHeader(o)}${GLSL_FRAME}${GLSL_COMMON}${VARYINGS_OUT}`;
+  switch (variant) {
+    case 'world':
+      return /* glsl */ `${head}${DECODE_CORNER}
+layout(location = 0) in uvec2 aPacked;
+void main() {
+  vec3 c = decodeCorner(aPacked.x);
+  vec3 wp = ORIGIN + c * VOXEL;
+  gl_Position = frame.viewProj * vec4(wp, 1.0);
+  vWorldPos = wp;
+  vVoxelPos = c;
+  vNormalId = aPacked.x >> 29u;
+  vMat = aPacked.y & 255u;
+  vAo = float((aPacked.y >> 8u) & 3u) / 3.0;
+  vWorldNormal = normalFromId(vNormalId);
+  vKind = 0u;
+}
+`;
+    case 'entity':
+      return /* glsl */ `${head}${DECODE_CORNER}
+layout(location = 0) in uvec2 aPacked;
+uniform int uEntity;
+void main() {
+  mat4 localToWorld = entityMat(uEntity, 4);
+  uint flags = uint(entityVec(uEntity, 9).w);
+  vec3 c = decodeCorner(aPacked.x);
+  vec3 wp = (localToWorld * vec4(c, 1.0)).xyz;
+  gl_Position = frame.viewProj * vec4(wp, 1.0);
+  vWorldPos = wp;
+  vVoxelPos = c;
+  vNormalId = aPacked.x >> 29u;
+  vMat = aPacked.y & 255u;
+  vAo = float((aPacked.y >> 8u) & 3u) / 3.0;
+  vWorldNormal = normalize((localToWorld * vec4(normalFromId(vNormalId), 0.0)).xyz);
+  vKind = (flags & 2u) != 0u ? 2u : 1u;
+}
+`;
+    case 'debris':
+      return /* glsl */ `${head}
+layout(location = 0) in vec4 aPosSize;
+layout(location = 1) in vec4 aRot;
+layout(location = 2) in vec4 aInfo;
+const vec2 CORNERS[6] = vec2[6](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
+vec3 quatRotate(vec4 q, vec3 v) {
+  vec3 t = 2.0 * cross(q.xyz, v);
+  return v + q.w * t + cross(q.xyz, t);
+}
+void main() {
+  int vi = gl_VertexID;
+  uint face = uint(vi / 6);
+  vec2 corner = CORNERS[vi % 6];
+  vec3 n = normalFromId(face);
+  int axis = int(face / 2u);
+  bool positive = (face & 1u) == 0u;
+  vec3 c = vec3(0.0);
+  int u = (axis + 1) % 3;
+  int v = (axis + 2) % 3;
+  c[axis] = positive ? 1.0 : 0.0;
+  if (positive) {
+    c[u] = corner.x;
+    c[v] = corner.y;
+  } else {
+    c[u] = corner.y;
+    c[v] = corner.x;
+  }
+  vec3 local = (c - 0.5) * aPosSize.w;
+  vec3 wp = aPosSize.xyz + quatRotate(aRot, local);
+  gl_Position = frame.viewProj * vec4(wp, 1.0);
+  vWorldPos = wp;
+  vVoxelPos = c;
+  vNormalId = face;
+  vMat = uint(aInfo.x);
+  vAo = 1.0;
+  vWorldNormal = quatRotate(aRot, n);
+  vKind = 3u;
+}
+`;
+    case 'water':
+      return /* glsl */ `${head}
+// Bay water: analytic plane at y = -1.2 from the seawall to the horizon.
+const vec2 QUAD[6] = vec2[6](vec2(-6000.0, -6000.0), vec2(-6000.0, -100.0), vec2(6000.0, -100.0), vec2(-6000.0, -6000.0), vec2(6000.0, -100.0), vec2(6000.0, -6000.0));
+void main() {
+  vec2 xz = QUAD[gl_VertexID];
+  vec3 wp = vec3(xz.x, -1.2, xz.y);
+  gl_Position = frame.viewProj * vec4(wp, 1.0);
+  vWorldPos = wp;
+  vVoxelPos = wp;
+  vNormalId = 2u;
+  vMat = 34u;
+  vAo = 1.0;
+  vWorldNormal = vec3(0.0, 1.0, 0.0);
+  vKind = 4u;
+}
+`;
+    case 'wire':
+      return /* glsl */ `${head}
+// Overhead wires: camera-facing ribbons, >= ~1 px wide.
+layout(location = 0) in vec4 aPoint;
+layout(location = 1) in vec4 aTangent;
+void main() {
+  vec3 toCam = normalize(frame.camPos.xyz - aPoint.xyz);
+  vec3 side = normalize(cross(aTangent.xyz, toCam));
+  float dist = length(frame.camPos.xyz - aPoint.xyz);
+  float pixelWorld = dist * frame.camBasis.w * 2.0 / frame.resolution.y;
+  float halfWidth = max(0.018, pixelWorld * 0.6);
+  vec3 wp = aPoint.xyz + side * halfWidth * aPoint.w;
+  gl_Position = frame.viewProj * vec4(wp, 1.0);
+  vWorldPos = wp;
+  vVoxelPos = vec3(0.5);
+  vNormalId = 2u;
+  vMat = 30u;
+  vAo = 1.0;
+  vWorldNormal = normalize(toCam + vec3(0.0, 0.6, 0.0));
+  vKind = 5u;
+}
+`;
+  }
+}
+
+export function gbufferFragmentShader(o: GlslOptions, variant: GbufferFragmentVariant): string {
+  const head = `${glslHeader(o)}${GLSL_FRAME}${GLSL_COMMON}${VARYINGS_IN}${GBUFFER_OUTPUTS}`;
+  if (variant === 'water') {
+    return /* glsl */ `${head}
+void main() {
+  float t = frame.camPos.w;
+  vec2 p = vWorldPos.xz;
+  float dist = length(vWorldPos - frame.camPos.xyz);
+  float fade = exp(-dist * 0.0025);
+  float dx = 0.0;
+  float dz = 0.0;
+  vec2 dirs[4] = vec2[4](vec2(0.8, 0.6), vec2(-0.3, 0.95), vec2(0.95, -0.3), vec2(-0.7, -0.7));
+  float freqs[4] = float[4](0.21, 0.37, 0.63, 1.1);
+  for (int k = 0; k < 4; k++) {
+    float ph = dot(dirs[k], p) * freqs[k] + t * (0.6 + float(k) * 0.35);
+    float a = 0.16 / (1.0 + float(k));
+    dx += dirs[k].x * cos(ph) * a;
+    dz += dirs[k].y * cos(ph) * a;
+  }
+  vec3 n = normalize(vec3(-dx * fade, 1.0, -dz * fade));
+  oAlbedo = vec4(sqrt(palette.entries[34 * 3].rgb), 1.0);
+  oNormal = vec4(n, 16.0);
+  oMaterial = vec4(34.0 / 255.0, 0.03, 0.0, 1.0);
+}
+`;
+  }
+  if (variant === 'wire') {
+    return /* glsl */ `${head}
+void main() {
+  oAlbedo = vec4(sqrt(vec3(0.03, 0.03, 0.032)), 1.0);
+  oNormal = vec4(vWorldNormal, 16.0);
+  oMaterial = vec4(30.0 / 255.0, 0.5, 0.4, 0.0);
+}
+`;
+  }
+  return /* glsl */ `${head}
+void main() {
+  vec3 nl = normalFromId(vNormalId);
+  ivec3 cell = ivec3(floor(vVoxelPos - nl * 0.5));
+  uint m = vMat & 63u;
+  int mi = int(m);
+  bool scorched = (vMat & 64u) != 0u;
+  vec4 p0 = palette.entries[mi * 3];
+  vec4 p1 = palette.entries[mi * 3 + 1];
+  uint flags = uint(palette.entries[mi * 3 + 2].x);
+  vec3 albedo = p0.rgb;
+  float rough = p0.a;
+  float metal = p1.a;
+  float wet = 0.0;
+  uint h = hash3i(cell);
+  float h1 = hashf(h);
+  float h2 = hashf(pcg(h));
+  // face uv inside the voxel
+  vec3 fp = fract(vVoxelPos);
+  vec2 uv;
+  uint axis = vNormalId / 2u;
+  if (axis == 0u) uv = fp.zy;
+  else if (axis == 1u) uv = fp.xz;
+  else uv = fp.xy;
+  float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  // World-scale surface patterns (siding rows, brick courses, timber grain, street wetness) are
+  // authored for 0.2 m world voxels; entity volumes (5 cm vehicles, 2.5 cm viewmodels) skip them.
+  bool worldVoxel = vKind == 0u;
+  bool asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u);
+  float bevel = mix(0.8, 1.0, smoothstep(0.0, 0.075, edge));
+  if (vKind == 2u) bevel = mix(0.86, 1.0, smoothstep(0.0, 0.1, edge));
+  if (asphaltTop) {
+    // Continuous asphalt on the road plane: aggregate grain + patch repairs in world space hide the
+    // 0.2 m grid (the shader owns wetness instead of the per-voxel dry/wet stamp).
+    vec3 wp = vWorldPos;
+    float patchNoise = fbm3(vec3(wp.x * 0.45, 3.1, wp.z * 0.45));
+    float grain = hashf(hash3i(ivec3(floor(wp * 40.0))));
+    albedo = palette.entries[3].rgb * (0.78 + 0.4 * patchNoise) * (0.9 + 0.2 * grain);
+    bevel = mix(0.94, 1.0, smoothstep(0.0, 0.05, edge));
+  } else {
+    // per-voxel colour jitter (the micro-voxel signature)
+    albedo *= (0.87 + 0.24 * h1) * vec3(1.0 + (h2 - 0.5) * 0.06, 1.0, 1.0 - (h2 - 0.5) * 0.05);
+  }
+  bool vertical = axis != 1u;
+  if ((flags & 1u) != 0u && vertical && worldVoxel) {
+    // clapboard siding rows
+    float fy = fract(vVoxelPos.y);
+    albedo *= mix(0.8, 1.0, smoothstep(0.0, 0.2, fy)) * (fy > 0.88 ? 1.05 : 1.0);
+  }
+  if ((flags & 2u) != 0u && vertical && worldVoxel) {
+    float courses = vVoxelPos.y * 2.5;
+    float course = floor(courses);
+    float hc = (axis == 0u ? vVoxelPos.z : vVoxelPos.x) * 1.25 + course * 0.5;
+    ivec3 brickId = ivec3(int(course), int(floor(hc)), cell.y);
+    albedo *= 0.86 + 0.24 * hashf(hash3i(brickId));
+    if (fract(courses) < 0.14 || fract(hc) < 0.07) albedo = mix(albedo, vec3(0.42, 0.38, 0.33), 0.55);
+  }
+  if ((flags & 64u) != 0u && worldVoxel) {
+    float g = vertical ? vVoxelPos.y : vVoxelPos.x + vVoxelPos.z;
+    albedo *= 0.9 + 0.1 * sin(g * 31.0 + h1 * 6.0);
+  }
+  if ((flags & 32u) != 0u) {
+    albedo *= 0.72 + 0.5 * h2;
+    rough = 0.95;
+  }
+  bool wetFlag = (flags & 4u) != 0u;
+  if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
+    // Damp street: the whole asphalt plane carries a glossy film, standing-water puddles sit in the
+    // low fbm basins with smooth sub-voxel edges; lane paint only wets inside puddles.
+    float n = fbm3(vec3(vWorldPos.x * 0.32, 0.0, vWorldPos.z * 0.32));
+    float puddle = smoothstep(0.55, 0.66, n);
+    wet = asphaltTop ? mix(0.4, 1.0, puddle) : puddle * 0.85;
+  } else if (wetFlag) {
+    wet = 1.0;
+  }
+  if (m == 4u && axis == 1u && worldVoxel) {
+    // Rail top face: a polished ~8 cm head down the middle of the cell, dull flangeway grooves.
+    if (abs(fp.x - 0.5) > 0.2) {
+      albedo *= 0.3;
+      rough = 0.55;
+      wet = 0.5;
+    } else {
+      rough = 0.16;
+    }
+  }
+  float emissive = 0.0;
+  if (length(p1.rgb) > 0.0) {
+    emissive = 0.72 + 0.56 * hashf(hash3i(ivec3(cell.x >> 1, cell.y >> 2, cell.z >> 1)));
+  }
+  // Cinders: a few scorched rim voxels keep glowing specks (4 cm sub-cells), not whole faces.
+  bool cinderSpeck = hashf(hash3i(ivec3(floor(vVoxelPos * 5.0)) + ivec3(17, 3, 5))) > 0.72 && edge > 0.12;
+  bool cinder = scorched && h1 > 0.975 && cinderSpeck;
+  if (scorched) {
+    albedo *= 0.2;
+    rough = 0.95;
+    wet = 0.0;
+    if (cinder) {
+      emissive = 0.0;
+      albedo = vec3(0.9, 0.32, 0.06);
+    }
+  }
+  albedo *= bevel;
+  // wet darkening (porous) + glossier response
+  albedo *= mix(1.0, 0.5, wet * (1.0 - metal));
+  // damp film stays slightly blurry; only standing water (and wet steel) approach mirror roughness
+  rough = mix(rough, metal > 0.5 ? 0.12 : 0.05, wet * wet);
+  float emisOut = cinder ? 1.6 : emissive;
+  float kindFlag = (vKind != 0u ? 16.0 : 0.0) + (vKind == 2u ? 32.0 : 0.0);
+  oAlbedo = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), vAo);
+  oNormal = vec4(normalize(vWorldNormal), emisOut + kindFlag);
+  oMaterial = vec4(float(cinder ? 33 : mi) / 255.0, rough, metal, wet);
+}
+`;
+}
+
+export function shadowVertexShader(o: GlslOptions, entity: boolean): string {
+  return /* glsl */ `${glslHeader(o)}${GLSL_FRAME}${DECODE_CORNER}
+layout(location = 0) in uvec2 aPacked;
+${entity ? 'uniform int uEntity;' : ''}
+void main() {
+  vec3 c = decodeCorner(aPacked.x);
+  vec3 wp = ${entity ? '(entityMat(uEntity, 4) * vec4(c, 1.0)).xyz' : 'ORIGIN + c * VOXEL'};
+  gl_Position = frame.sunViewProj * vec4(wp, 1.0);
+}
+`;
+}
+
+export function depthOnlyFragmentShader(o: GlslOptions): string {
+  return `${glslHeader(o)}
+void main() {}
+`;
+}
+
+export function fullscreenVertexShader(o: GlslOptions): string {
+  return `${glslHeader(o)}
+void main() {
+  vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0);
+  gl_Position = vec4(p, 0.0, 1.0);
+}
+`;
+}
+
+export function sunVisibilityShader(o: GlslOptions): string {
+  return /* glsl */ `${glslHeader(o)}${GLSL_FRAME}${GLSL_COMMON}${GLSL_TRACE}
+uniform highp sampler2D uDepth;
+uniform highp sampler2D uNormal;
+out vec4 oVisibility;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  float d = texelFetch(uDepth, p, 0).r;
+  if (d <= 0.0) {
+    oVisibility = vec4(1.0);
+    return;
+  }
+  vec4 nw = texelFetch(uNormal, p, 0);
+  vec3 wp = reconstructNdc(gl_FragCoord.xy, depthToNdc(d));
+  bool entity = nw.w >= 16.0;
+  oVisibility = vec4(sunVisibility(wp, nw.xyz, entity ? 0.035 : 0.105));
+}
+`;
+}
+
+export function indirectShader(o: GlslOptions, budget: IndirectBudget): string {
+  return /* glsl */ `${glslHeader(o)}${GLSL_FRAME}${GLSL_COMMON}${GLSL_TRACE}
+uniform highp sampler2D uDepth;
+uniform highp sampler2D uNormal;
+uniform highp sampler2D uMaterial;
+uniform highp sampler2D uGiPrev;
+uniform highp sampler2D uReflPrev;
+uniform highp sampler2D uDistPrev;
+layout(location = 0) out vec4 oGi;
+layout(location = 1) out vec4 oRefl;
+layout(location = 2) out vec4 oDist;
+
+vec3 cosineSample(vec3 n, float u1, float u2) {
+  float r = sqrt(u1);
+  float phi = 2.0 * PI * u2;
+  vec3 t = abs(n.x) > 0.5 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  vec3 b1 = normalize(cross(n, t));
+  vec3 b2 = cross(n, b1);
+  return normalize(b1 * (r * cos(phi)) + b2 * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+}
+
+vec3 ggxSample(vec3 n, float rough, float u1, float u2) {
+  float a = rough * rough;
+  float phi = 2.0 * PI * u1;
+  float cosT = sqrt((1.0 - u2) / (1.0 + (a * a - 1.0) * u2));
+  float sinT = sqrt(1.0 - cosT * cosT);
+  vec3 t = abs(n.x) > 0.5 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+  vec3 b1 = normalize(cross(n, t));
+  vec3 b2 = cross(n, b1);
+  return normalize(b1 * (sinT * cos(phi)) + b2 * (sinT * sin(phi)) + n * cosT);
+}
+
+void main() {
+  ivec2 halfRes = ivec2(frame.resolution.xy) / 2;
+  ivec2 q = ivec2(gl_FragCoord.xy);
+  ivec2 p = q * 2;
+  float d = texelFetch(uDepth, p, 0).r;
+  if (d <= 0.0) {
+    oGi = vec4(0.0);
+    oRefl = vec4(0.0);
+    oDist = vec4(-1.0);
+    return;
+  }
+  vec4 nw = texelFetch(uNormal, p, 0);
+  vec4 mt = texelFetch(uMaterial, p, 0);
+  vec3 n = normalize(nw.xyz);
+  bool entity = nw.w >= 16.0;
+  vec3 wp = reconstructNdc(vec2(p) + 0.5, depthToNdc(d));
+  vec3 ro = wp + n * (entity ? 0.035 : 0.105);
+  uint frameIndex = uint(frame.frameInfo.x);
+  uint rng = pcg(uint(q.x) * 1973u + uint(q.y) * 9277u + frameIndex * 26699u);
+
+  // ---- diffuse GI: cosine rays, 1 bounce with secondary sun visibility ----
+  vec3 gi = vec3(0.0);
+  for (int r = 0; r < ${budget.giRays}; r++) {
+    float u1 = rand(rng);
+    float u2 = rand(rng);
+    vec3 dir = cosineSample(n, u1, u2);
+    TraceHit h = traceScene(ro, dir, 30.0, ${budget.giIterations}, RAY_SECONDARY);
+    if (h.hit) gi += hitRadiance(h, ro, dir, ${budget.secondaryShadowIterations});
+    else gi += skyRadiance(dir, false) * (dir.y < 0.0 ? 0.55 : 1.0);
+  }
+  gi /= ${budget.giRays}.0;
+
+  // ---- glossy reflections for wet / metal / glass surfaces ----
+  float rough = mt.g;
+  float metal = mt.b;
+  float wet = mt.a;
+  vec3 refl = vec3(0.0);
+  vec3 V = normalize(frame.camPos.xyz - wp);
+  bool wantsRefl = rough < 0.55 || metal > 0.5 || wet > 0.25;
+  if (wantsRefl) {
+    float u1 = rand(rng);
+    float u2 = rand(rng);
+    vec3 hn = ggxSample(n, max(rough, 0.03), u1, u2);
+    vec3 R = reflect(-V, hn);
+    if (dot(R, n) < 0.0) R = reflect(R, n);
+    TraceHit h = traceScene(ro, R, 180.0, ${budget.reflectionIterations}, RAY_SECONDARY);
+    if (h.hit) refl = hitRadiance(h, ro, R, ${budget.secondaryShadowIterations});
+    else refl = skyRadiance(R, true);
+    refl = min(refl, vec3(60.0));
+  }
+
+  // ---- temporal accumulation with reprojection (GL window space: v grows upward) ----
+  float dist = length(wp - frame.camPos.xyz);
+  vec4 prevClip = frame.prevViewProj * vec4(wp, 1.0);
+  vec4 histGi = vec4(0.0);
+  vec4 histRefl = vec4(0.0);
+  if (prevClip.w > 0.0) {
+    vec2 puv = prevClip.xy / prevClip.w * 0.5 + 0.5;
+    ivec2 pq = ivec2(floor(puv * vec2(halfRes)));
+    if (all(greaterThanEqual(pq, ivec2(0))) && all(lessThan(pq, halfRes))) {
+      float pd = texelFetch(uDistPrev, pq, 0).r;
+      float expected = length(wp - frame.prevCamPos.xyz);
+      if (pd > 0.0 && abs(pd - expected) < expected * 0.03 + 0.05) {
+        histGi = texelFetch(uGiPrev, pq, 0);
+        histRefl = texelFetch(uReflPrev, pq, 0);
+      }
+    }
+  }
+  float cap = frame.ambient.w;
+  float nGi = min(histGi.a + 1.0, cap);
+  float nRefl = min(histRefl.a + 1.0, cap * 0.5);
+  oGi = vec4(mix(histGi.rgb, gi, 1.0 / nGi), nGi);
+  oRefl = vec4(mix(histRefl.rgb, refl, 1.0 / nRefl), nRefl);
+  oDist = vec4(dist);
+}
+`;
+}
+
+export function compositeShader(o: GlslOptions): string {
+  return /* glsl */ `${glslHeader(o)}${GLSL_FRAME}${GLSL_COMMON}
+uniform highp sampler2D uDepth;
+uniform highp sampler2D uNormal;
+uniform highp sampler2D uMaterial;
+uniform highp sampler2D uAlbedo;
+uniform highp sampler2D uSunVis;
+uniform highp sampler2D uGi;
+uniform highp sampler2D uRefl;
+uniform highp sampler2DShadow uShadowMap;
+out vec4 oColor;
+
+// Depth/normal-aware upsample of a half-res signal (3x3 or 5x5 half-res footprint).
+vec3 upsample(highp sampler2D tex, ivec2 p, float depthC, vec3 nC, bool wide) {
+  ivec2 halfRes = ivec2(frame.resolution.xy) / 2;
+  ivec2 base = p / 2;
+  vec3 sum = vec3(0.0);
+  float wsum = 0.0;
+  float zc = 1.0 / max(depthC, 1e-7);
+  int r = wide ? 2 : 1;
+  for (int j = -r; j <= r; j++) {
+    for (int i = -r; i <= r; i++) {
+      ivec2 q = clamp(base + ivec2(i, j), ivec2(0), halfRes - ivec2(1));
+      vec4 s = texelFetch(tex, q, 0);
+      if (s.a <= 0.0) continue;
+      float dq = depthToNdc(texelFetch(uDepth, q * 2, 0).r);
+      vec3 nq = texelFetch(uNormal, q * 2, 0).xyz;
+      float zq = 1.0 / max(dq, 1e-7);
+      float wd = exp(-abs(zq - zc) / (zc * 0.02 + 0.02));
+      float wn = pow(max(dot(nq, nC), 0.0), 16.0);
+      vec2 off = vec2(q * 2) + 1.0 - vec2(p);
+      float ws = exp(-dot(off, off) / (wide ? 14.0 : 6.0));
+      float w = wd * wn * ws * min(s.a, 8.0) + 1e-6 * wd;
+      sum += s.rgb * w;
+      wsum += w;
+    }
+  }
+  return wsum > 0.0 ? sum / wsum : vec3(0.0);
+}
+
+vec3 fresnelSchlick(float cosT, vec3 f0, float rough) {
+  return f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);
+}
+
+float ggxSpec(vec3 n, vec3 v, vec3 l, float rough) {
+  vec3 h = normalize(v + l);
+  float a = max(rough * rough, 0.002);
+  float ndh = max(dot(n, h), 0.0);
+  float dd = ndh * ndh * (a * a - 1.0) + 1.0;
+  float d = a * a / (PI * dd * dd);
+  float ndl = max(dot(n, l), 0.0);
+  float ndv = max(dot(n, v), 0.001);
+  float k = a * 0.5;
+  float g = ndl / (ndl * (1.0 - k) + k) * ndv / (ndv * (1.0 - k) + k);
+  return d * g / (4.0 * ndv + 0.001);
+}
+
+float hgPhase(float cosT, float g) {
+  float g2 = g * g;
+  return (1.0 - g2) / (4.0 * PI * pow(1.0 + g2 - 2.0 * g * cosT, 1.5));
+}
+
+float fogDensity(vec3 p) {
+  return frame.fogColor.a * exp(-max(p.y - 0.0, 0.0) * frame.fogParams.x);
+}
+
+float shadowLit(vec3 p) {
+  vec4 c = frame.sunViewProj * vec4(p, 1.0);
+  vec2 uv = c.xy * 0.5 + 0.5;
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || c.z > 1.0 || c.z < 0.0) return 1.0;
+#if DEPTH_ZERO_TO_ONE
+  float ref = c.z - 0.0015;
+#else
+  float ref = (c.z - 0.0015) * 0.5 + 0.5;
+#endif
+  return textureLod(uShadowMap, vec3(uv, ref), 0.0);
+}
+
+// Far field beyond the voxel slice: East Bay hills + distant suspension bridge silhouette.
+vec3 farField(vec3 ro, vec3 rd, vec3 col) {
+  vec3 c = col;
+  vec3 haze = frame.fogColor.rgb;
+  if (rd.y < 0.18 && rd.z < 0.0) {
+    float th = (-5200.0 - ro.z) / rd.z;
+    if (th > 0.0) {
+      vec3 hp = ro + rd * th;
+      float ridge = 90.0 + 110.0 * fbm3(vec3(hp.x * 0.0012, 0.0, 3.0)) + 60.0 * fbm3(vec3(hp.x * 0.004, 1.0, 7.0));
+      if (hp.y < ridge && hp.y > -2.0) c = mix(haze * 0.92, c, 0.42);
+    }
+    float tb = (-1150.0 - ro.z) / rd.z;
+    if (tb > 0.0) {
+      vec3 bp = ro + rd * tb;
+      float x = bp.x;
+      if (x > 120.0 && x < 2600.0) {
+        bool solid = false;
+        if (abs(bp.y - 58.0) < 3.2) solid = true;
+        float towers[3] = float[3](520.0, 1080.0, 1640.0);
+        for (int k = 0; k < 3; k++) {
+          float dx = abs(x - towers[k]);
+          if (bp.y > 0.0 && bp.y < 160.0 && dx < 7.0 && (dx > 3.2 || bp.y < 12.0 || fract(bp.y / 38.0) < 0.12)) solid = true;
+        }
+        for (int k = 0; k < 2; k++) {
+          float a = towers[k];
+          float b = towers[k + 1];
+          if (x > a && x < b) {
+            float s = (x - a) / (b - a);
+            float cy = 60.0 + 100.0 * (4.0 * (s - 0.5) * (s - 0.5));
+            if (abs(bp.y - cy) < 1.6) solid = true;
+            if (fract(x / 18.0) < 0.06 && bp.y > 58.0 && bp.y < cy) solid = true;
+          }
+        }
+        if (x < 520.0 && x > 120.0) {
+          float s = (x - 120.0) / 400.0;
+          float cy = 60.0 + 100.0 * s * s;
+          if (abs(bp.y - cy) < 1.6) solid = true;
+        }
+        if (solid) {
+          float fogAmt = 1.0 - exp(-tb * frame.fogColor.a * 0.55);
+          c = mix(vec3(0.05, 0.05, 0.06), haze, clamp(fogAmt, 0.55, 0.9));
+        }
+      }
+    }
+  }
+  return c;
+}
+
+// Blackbody (Planck locus approximation, warm range only: 900-3200 K) -> linear RGB.
+vec3 blackbody(float tempK) {
+  float t = clamp(tempK, 900.0, 3200.0) / 100.0;
+  float r = 1.0;
+  float g = clamp(0.39 * log(t) - 0.634, 0.0, 1.0);
+  float b = clamp(0.543 * log(t - 10.0) - 1.196, 0.0, 1.0) * 0.6;
+  vec3 c = srgbToLinear(vec3(r, g, min(b, g * 0.8)));
+  float lum = pow(t / 32.0, 4.0);
+  return c * lum;
+}
+
+float smokeCarve(vec3 p) {
+  float k = 1.0;
+  for (int i = 0; i < ${C.maxSmokeCarves}; i++) {
+    vec4 a = frame.smokeCarves[i * 2];
+    vec4 b = frame.smokeCarves[i * 2 + 1];
+    if (a.w <= 0.0) continue;
+    vec3 ab = b.xyz - a.xyz;
+    float t = clamp(dot(p - a.xyz, ab) / max(dot(ab, ab), 1e-4), 0.0, 1.0);
+    float d = length(p - a.xyz - ab * t);
+    k *= mix(1.0, smoothstep(a.w * 0.55, a.w, d), b.w);
+  }
+  return k;
+}
+
+// Fireball + soot + dust volumes. Returns premultiplied (rgb, transmittance).
+// Encoding: intensity >= 0 is a fireball (heat scale); intensity < 0 is a cold dust/plaster haze
+// whose density scale is -intensity (no emission, lit only where the sun shadow map is open, so
+// sunbeams through blast holes read as shafts inside the volume).
+vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
+  vec3 acc = vec3(0.0);
+  float trans = 1.0;
+  int count = int(frame.frameInfo.z);
+  vec3 sunE = frame.sunColor.rgb * frame.sunDir.w;
+  float cosSun = dot(rd, frame.sunDir.xyz);
+  for (int e = 0; e < count; e++) {
+    vec4 a = frame.explosions[e * 2];
+    vec4 b = frame.explosions[e * 2 + 1];
+    vec3 center = a.xyz;
+    float R = a.w;
+    float age = b.x;
+    float seed = b.y;
+    bool dustMode = b.z < 0.0;
+    float heatScale = max(b.z, 0.0);
+    float densScale = dustMode ? -b.z : 1.0;
+    float smoke = b.w;
+    float outer = R * 1.25;
+    vec3 oc = ro - center;
+    float bq = dot(oc, rd);
+    float cq = dot(oc, oc) - outer * outer;
+    float disc = bq * bq - cq;
+    if (disc <= 0.0) continue;
+    float sq = sqrt(disc);
+    float t0 = max(-bq - sq, 0.0);
+    float t1 = min(-bq + sq, maxT);
+    if (t1 <= t0) continue;
+    const int steps = 28;
+    float dt = (t1 - t0) / float(steps);
+    float t = t0 + dt * jitter;
+    // forward-scattering lobe for fine dust, near-isotropic for thick soot
+    float lobe = dustMode ? 0.35 + hgPhase(cosSun, 0.6) * 4.0 * PI * 0.65 : 0.55 + 0.45 * hgPhase(cosSun, 0.35) * 4.0 * PI;
+    for (int s = 0; s < steps; s++) {
+      vec3 p = ro + rd * t;
+      vec3 lp = (p - center) / R;
+      float r = length(lp);
+      vec3 rise = vec3(0.0, frame.camPos.w * 0.35 + age * 1.2, 0.0);
+      float n = fbm3(lp * 2.4 + vec3(seed) - rise);
+      float n2 = fbm3(lp * 5.1 + vec3(seed * 1.7) - rise * 1.6);
+      float dens = clamp((1.0 - r) * 1.9 + (n - 0.5) * 1.6 + (n2 - 0.5) * 0.6, 0.0, 1.0);
+      dens *= smokeCarve(p) * densScale;
+      if (dens > 0.0005) {
+        float core = clamp(1.0 - r * 1.15 + (n - 0.5) * 0.8, 0.0, 1.0);
+        float heat = core * pow(max(1.0 - age, 0.0), 1.6) * heatScale;
+        float tempK = 950.0 + 2300.0 * heat;
+        vec3 emission = blackbody(tempK) * heat * 3.2;
+        // soot / dust albedo darkens as the fireball cools, lit by the sun (through the shadow map) + sky
+        vec3 sootAlb = dustMode
+          ? vec3(0.62, 0.55, 0.46)
+          : mix(vec3(0.035, 0.032, 0.03), vec3(0.42, 0.36, 0.29), clamp(age * 1.4 - 0.2, 0.0, 1.0) * smoke);
+        float shadow = shadowLit(p);
+        float selfShade = 0.35 + 0.65 * clamp(dot(normalize(lp + vec3(0.0001)), frame.sunDir.xyz) * 0.5 + 0.5, 0.0, 1.0);
+        float sunLit = dustMode ? shadow : selfShade * mix(0.3, 1.0, shadow);
+        float ambientK = dustMode ? 0.35 : 0.7;
+        vec3 scatter = sootAlb * (sunE * sunLit * lobe * 0.35 + frame.ambient.rgb * ambientK);
+        float sigma = dens * (2.4 + smoke * 2.0) / R;
+        float stepT = exp(-sigma * dt);
+        acc += trans * (1.0 - stepT) * (scatter + emission);
+        trans *= stepT;
+        if (trans < 0.01) break;
+      }
+      t += dt;
+    }
+  }
+  return vec4(acc, trans);
+}
+
+void main() {
+  vec2 fc = gl_FragCoord.xy;
+  ivec2 p = ivec2(fc);
+  float depth = texelFetch(uDepth, p, 0).r;
+  vec3 cam = frame.camPos.xyz;
+  vec3 farP = reconstructNdc(fc, 1e-6);
+  vec3 rd = normalize(farP - cam);
+  float ign = fract(52.9829189 * fract(dot(fc, vec2(0.06711056, 0.00583715))) + float(uint(frame.frameInfo.x) % 64u) * 0.618034);
+  vec3 color;
+  float dist;
+  bool sky = depth <= 0.0;
+  if (sky) {
+    color = farField(cam, rd, skyRadiance(rd, true));
+    dist = 2000.0;
+  } else {
+    float ndcZ = depthToNdc(depth);
+    vec3 wp = reconstructNdc(fc, ndcZ);
+    dist = length(wp - cam);
+    vec4 ga = texelFetch(uAlbedo, p, 0);
+    vec4 gn = texelFetch(uNormal, p, 0);
+    vec4 gm = texelFetch(uMaterial, p, 0);
+    vec3 albedo = ga.rgb * ga.rgb;
+    float ao = ga.a;
+    vec3 n = normalize(gn.xyz);
+    float flags = gn.w;
+    float emisScale = flags - floor(flags / 16.0) * 16.0;
+    int mat = int(gm.r * 255.0 + 0.5);
+    float rough = gm.g;
+    float metal = gm.b;
+    float wet = gm.a;
+    vec3 V = -rd;
+    vec3 L = frame.sunDir.xyz;
+    float sunVis = texelFetch(uSunVis, p, 0).r;
+    vec3 gi = upsample(uGi, p, ndcZ, n, true) * frame.fogParams.z;
+    float ndl = max(dot(n, L), 0.0);
+    vec3 sunE = frame.sunColor.rgb * frame.sunDir.w;
+    vec3 f0 = mix(vec3(0.04 + wet * 0.02), albedo, metal);
+    float ndv = max(dot(n, V), 0.0);
+    vec3 F = fresnelSchlick(ndv, f0, rough);
+    vec3 kd = (1.0 - metal) * (1.0 - F * 0.5);
+    float aoTerm = mix(0.42, 1.0, ao);
+    vec3 c = albedo * kd * (sunE * ndl * sunVis + gi * aoTerm);
+    c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
+    if (rough < 0.55 || metal > 0.5 || wet > 0.25) {
+      vec3 refl = upsample(uRefl, p, ndcZ, n, false);
+      c += refl * F * frame.fogParams.w * mix(1.0, aoTerm, rough);
+    } else {
+      c += gi * F * 0.5 * aoTerm;
+    }
+    vec3 pe = palette.entries[(mat & 63) * 3 + 1].rgb;
+    c += pe * emisScale * 2.2;
+    // Fireball light on surfaces: active fireballs act as unshadowed blackbody point lights with a
+    // soft wrap, so facades, debris and the street pick up the warm blast glow.
+    int exCount = int(frame.frameInfo.z);
+    for (int e = 0; e < exCount; e++) {
+      vec4 ea = frame.explosions[e * 2];
+      vec4 eb = frame.explosions[e * 2 + 1];
+      if (eb.z <= 0.0) continue;
+      float heat = pow(max(1.0 - eb.x, 0.0), 1.6) * eb.z;
+      if (heat < 0.02) continue;
+      vec3 toL = ea.xyz - wp;
+      float d2 = dot(toL, toL);
+      vec3 Ld = toL * inversesqrt(max(d2, 1e-4));
+      float R = ea.w;
+      float wrap = max(dot(n, Ld) * 0.8 + 0.2, 0.0);
+      vec3 fireCol = blackbody(950.0 + 1700.0 * min(heat, 1.0));
+      c += albedo * kd * fireCol * heat * wrap * (R * R * 2.5) / (d2 + R * R);
+    }
+    color = c;
+  }
+
+  // ---- volumetric sun shafts through the sun shadow map + height fog ----
+  float marchLen = min(dist, 190.0);
+  const int steps = 30;
+  float ds = marchLen / float(steps);
+  float trans = 1.0;
+  vec3 inscatter = vec3(0.0);
+  float cosT = dot(rd, frame.sunDir.xyz);
+  float phase = hgPhase(cosT, 0.62) * 4.0 * PI * 0.35 + 0.65;
+  vec3 sunE = frame.sunColor.rgb * frame.sunDir.w;
+  vec3 ambientFog = frame.fogColor.rgb * 0.62;
+  for (int s = 0; s < steps; s++) {
+    float t = (float(s) + ign) * ds;
+    vec3 x = cam + rd * t;
+    float dens = fogDensity(x);
+    float lit = shadowLit(x);
+    float stepT = exp(-dens * ds);
+    vec3 src = sunE * phase * lit * frame.fogParams.y * 0.075 + ambientFog;
+    inscatter += trans * (1.0 - stepT) * src;
+    trans *= stepT;
+  }
+  if (dist > marchLen) {
+    float rest = min(dist, 3000.0) - marchLen;
+    float avgDens = fogDensity(cam + rd * (marchLen + rest * 0.3)) * 0.85;
+    float restT = exp(-avgDens * rest);
+    vec3 src = ambientFog + sunE * phase * frame.fogParams.y * 0.035;
+    inscatter += trans * (1.0 - restT) * src;
+    trans *= restT;
+  }
+  if (sky) {
+    trans = mix(1.0, trans, 0.35);
+    inscatter *= 0.35;
+  }
+  color = color * trans + inscatter;
+
+  // ---- blackbody fireballs, soot and dust ----
+  vec4 ex = explosions(cam, rd, sky ? 4000.0 : dist, ign);
+  color = color * ex.a + ex.rgb;
+  oColor = vec4(color, 1.0);
+}
+`;
+}
+
+export type PostVariant = 'threshold' | 'downsample' | 'upsample' | 'post';
+
+export function postShader(o: GlslOptions, variant: PostVariant): string {
+  const head = `${glslHeader(o)}${GLSL_FRAME}
+uniform highp sampler2D uSource;
+uniform highp sampler2D uBloom;
+out vec4 oColor;
+`;
+  switch (variant) {
+    case 'downsample':
+      return /* glsl */ `${head}
+void main() {
+  vec2 dims = vec2(textureSize(uSource, 0));
+  vec2 uv = gl_FragCoord.xy * 2.0 / dims;
+  vec2 o = 1.0 / dims;
+  vec3 c = textureLod(uSource, uv, 0.0).rgb * 0.5;
+  c += textureLod(uSource, uv + vec2(o.x, o.y), 0.0).rgb * 0.125;
+  c += textureLod(uSource, uv + vec2(-o.x, o.y), 0.0).rgb * 0.125;
+  c += textureLod(uSource, uv + vec2(o.x, -o.y), 0.0).rgb * 0.125;
+  c += textureLod(uSource, uv + vec2(-o.x, -o.y), 0.0).rgb * 0.125;
+  oColor = vec4(c, 1.0);
+}
+`;
+    case 'threshold':
+      return /* glsl */ `${head}
+void main() {
+  vec2 dims = vec2(textureSize(uSource, 0));
+  vec2 uv = gl_FragCoord.xy * 2.0 / dims;
+  vec3 c = textureLod(uSource, uv, 0.0).rgb * frame.sunColor.w;
+  float l = max(max(c.r, c.g), c.b);
+  float k = max(l - 1.1, 0.0) / max(l, 1e-4);
+  oColor = vec4(min(c * k, vec3(40.0)), 1.0);
+}
+`;
+    case 'upsample':
+      return /* glsl */ `${head}
+void main() {
+  vec2 dims = vec2(textureSize(uSource, 0));
+  vec2 uv = gl_FragCoord.xy / (dims * 2.0);
+  vec2 o = 1.0 / dims;
+  vec3 c = textureLod(uSource, uv, 0.0).rgb * 0.4;
+  c += textureLod(uSource, uv + vec2(o.x, 0.0), 0.0).rgb * 0.15;
+  c += textureLod(uSource, uv - vec2(o.x, 0.0), 0.0).rgb * 0.15;
+  c += textureLod(uSource, uv + vec2(0.0, o.y), 0.0).rgb * 0.15;
+  c += textureLod(uSource, uv - vec2(0.0, o.y), 0.0).rgb * 0.15;
+  oColor = vec4(c, 0.6);
+}
+`;
+    case 'post':
+      return /* glsl */ `${head}
+vec3 aces(vec3 x) {
+  float a = 2.51;
+  float b = 0.03;
+  float c = 2.43;
+  float d = 0.59;
+  float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3(0.0), vec3(1.0));
+}
+void main() {
+  vec2 fc = gl_FragCoord.xy;
+  ivec2 p = ivec2(fc);
+  vec2 res = frame.resolution.xy;
+  vec2 uv = fc / res;
+  vec3 c = texelFetch(uSource, p, 0).rgb * frame.sunColor.w;
+  vec3 bloom = textureLod(uBloom, uv, 0.0).rgb;
+  c += bloom * 0.11;
+  // warm grade: contrast / saturation / warmth (grade = contrast, saturation, warmth, vignette)
+  c = aces(c);
+  float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  c = mix(vec3(lum), c, frame.grade.y);
+  c = clamp((c - 0.5) * frame.grade.x + 0.5, vec3(0.0), vec3(1.0));
+  c *= vec3(1.0 + frame.grade.z * 0.06, 1.0 + frame.grade.z * 0.015, 1.0 - frame.grade.z * 0.07);
+  float vd = length((uv - 0.5) * vec2(res.x / res.y, 1.0));
+  c *= 1.0 - frame.grade.w * smoothstep(0.45, 1.25, vd);
+  // gamma (default framebuffer is non-sRGB) + blue-noise-ish dither
+  c = pow(clamp(c, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+  float dither = (fract(52.9829189 * fract(dot(fc, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
+  oColor = vec4(c + dither, 1.0);
+}
+`;
+  }
+}

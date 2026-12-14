@@ -1,0 +1,642 @@
+/// <reference types="@webgpu/types" />
+/**
+ * Native WebGPU backend: raster G-buffer + compute ray tracing through the voxel occupancy
+ * brickmap (sun shadows, 1-bounce GI with secondary sun rays, glossy reflections), temporal
+ * accumulation, volumetric composite, bloom and tonemap.
+ */
+import { CHUNK_COUNT } from '../../voxel/world';
+import { SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
+import { WORDS_PER_QUAD } from '../../voxel/mesher';
+import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
+import { FRAME_FLOATS, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
+import { compositeShader, directShader, gbufferShader, indirectShader, postShader, shadowMapShader } from './wgsl';
+
+const QUADS_PER_BATCH = 1 << 18;
+/** TS 5.9 typed-array generics vs @webgpu/types: all our views are backed by plain ArrayBuffers. */
+const src = (view: ArrayBufferView | ArrayBuffer): ArrayBufferView<ArrayBuffer> => view as unknown as ArrayBufferView<ArrayBuffer>;
+const BLOOM_LEVELS = 5;
+
+interface MeshBuffer {
+  buffer: GPUBuffer;
+  quads: number;
+  capacityBytes: number;
+}
+
+interface Targets {
+  width: number;
+  height: number;
+  albedo: GPUTexture;
+  normal: GPUTexture;
+  material: GPUTexture;
+  depth: GPUTexture;
+  sunVis: GPUTexture;
+  gi: [GPUTexture, GPUTexture];
+  refl: [GPUTexture, GPUTexture];
+  dist: [GPUTexture, GPUTexture];
+  hdr: GPUTexture;
+  bloom: GPUTexture[];
+}
+
+export class WebGpuBackend implements RenderBackend {
+  readonly kind = 'webgpu' as const;
+  description = 'webgpu';
+  private readonly context: GPUCanvasContext;
+  private readonly format: GPUTextureFormat;
+  private targets!: Targets;
+  private frameBuffer: GPUBuffer;
+  private paletteBuffer: GPUBuffer;
+  private chunkTableBuffer: GPUBuffer;
+  private poolBuffer: GPUBuffer;
+  private poolCapacityWords = 0;
+  private entityTableBuffer: GPUBuffer;
+  private heapBuffer: GPUBuffer;
+  private heapCapacityBytes = 0;
+  private debrisBuffer: GPUBuffer;
+  private indexBuffer: GPUBuffer;
+  private wireBuffer: GPUBuffer | null = null;
+  private wireVertexCount = 0;
+  private readonly regionMeshes = new Map<number, MeshBuffer>();
+  private readonly entityMeshes = new Map<number, MeshBuffer>();
+  private readonly bgl: Record<string, GPUBindGroupLayout> = {};
+  private readonly pipelines: Record<string, GPURenderPipeline> = {};
+  private readonly computes: Record<string, GPUComputePipeline> = {};
+  private group0!: GPUBindGroup;
+  private group1!: GPUBindGroup;
+  private debrisGroup!: GPUBindGroup;
+  private passGroups!: {
+    direct: GPUBindGroup;
+    indirect: [GPUBindGroup, GPUBindGroup];
+    composite: [GPUBindGroup, GPUBindGroup];
+    bloom: GPUBindGroup[];
+    post: GPUBindGroup;
+  };
+  private shadowMap: GPUTexture;
+  private readonly linearSampler: GPUSampler;
+  private readonly shadowSampler: GPUSampler;
+  private readonly placeholder: GPUTexture;
+  private parity = 0;
+  private querySet: GPUQuerySet | null = null;
+  private queryResolve: GPUBuffer | null = null;
+  private queryReadbacks: GPUBuffer[] = [];
+  private lastGpuMs: number | null = null;
+  private group1Dirty = true;
+
+  static async create(canvas: HTMLCanvasElement): Promise<WebGpuBackend | null> {
+    if (!('gpu' in navigator) || !navigator.gpu) return null;
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) return null;
+    const wantTimestamps = adapter.features.has('timestamp-query');
+    const requiredFeatures: GPUFeatureName[] = wantTimestamps ? ['timestamp-query'] : [];
+    const device = await adapter.requestDevice({
+      requiredFeatures,
+      requiredLimits: {
+        maxStorageBufferBindingSize: Math.min(adapter.limits.maxStorageBufferBindingSize, 1024 * 1024 * 1024),
+        maxBufferSize: Math.min(adapter.limits.maxBufferSize, 1024 * 1024 * 1024),
+        maxStorageBuffersPerShaderStage: Math.min(adapter.limits.maxStorageBuffersPerShaderStage, 8),
+      },
+    });
+    const context = canvas.getContext('webgpu');
+    if (!context) return null;
+    const info = (adapter as GPUAdapter & { info?: GPUAdapterInfo }).info;
+    device.addEventListener('uncapturederror', (event) => console.error(`[webgpu] ${(event as GPUUncapturedErrorEvent).error.message}`));
+    void device.lost.then((lost) => console.error(`[webgpu] device lost: ${lost.message}`));
+    device.pushErrorScope('validation');
+    const backend = new WebGpuBackend(device, context, wantTimestamps);
+    const error = await device.popErrorScope();
+    if (error) throw new Error(`WebGPU pipeline validation failed: ${error.message}`);
+    backend.description = `webgpu (${info?.vendor ?? 'unknown'} ${info?.architecture ?? ''})`.trim();
+    return backend;
+  }
+
+  private constructor(
+    private readonly device: GPUDevice,
+    context: GPUCanvasContext,
+    timestamps: boolean,
+  ) {
+    this.context = context;
+    this.format = navigator.gpu.getPreferredCanvasFormat();
+    context.configure({ device, format: this.format, alphaMode: 'opaque' });
+    const d = device;
+    this.frameBuffer = d.createBuffer({ size: Math.ceil((FRAME_FLOATS * 4) / 16) * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.paletteBuffer = d.createBuffer({ size: 192 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.chunkTableBuffer = d.createBuffer({ size: CHUNK_COUNT * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.poolBuffer = d.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.entityTableBuffer = d.createBuffer({ size: MAX_ENTITIES * ENTITY_FLOATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.heapBuffer = d.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.debrisBuffer = d.createBuffer({ size: MAX_DEBRIS * DEBRIS_FLOATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    // Shared quad index buffer (0,1,2, 0,2,3 per quad).
+    const indices = new Uint32Array(QUADS_PER_BATCH * 6);
+    for (let q = 0; q < QUADS_PER_BATCH; q++) {
+      const v = q * 4;
+      indices.set([v, v + 1, v + 2, v, v + 2, v + 3], q * 6);
+    }
+    this.indexBuffer = d.createBuffer({ size: indices.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    d.queue.writeBuffer(this.indexBuffer, 0, src(indices));
+    this.shadowMap = d.createTexture({ size: [SHADOW_MAP_SIZE, SHADOW_MAP_SIZE], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    this.linearSampler = d.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
+    this.shadowSampler = d.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' });
+    this.placeholder = d.createTexture({ size: [1, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING });
+    if (timestamps) {
+      this.querySet = d.createQuerySet({ type: 'timestamp', count: 2 });
+      this.queryResolve = d.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    }
+    this.createLayoutsAndPipelines();
+    this.resize(Math.max(1, context.canvas.width), Math.max(1, context.canvas.height));
+  }
+
+  private createLayoutsAndPipelines(): void {
+    const d = this.device;
+    const VFC = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE;
+    const FC = GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE;
+    this.bgl.g0 = d.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: VFC, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: VFC, buffer: { type: 'uniform' } },
+      ],
+    });
+    this.bgl.g1 = d.createBindGroupLayout({
+      entries: [0, 1, 2, 3].map((binding) => ({ binding, visibility: VFC, buffer: { type: 'read-only-storage' as const } })),
+    });
+    this.bgl.debris = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }] });
+    const tex = (binding: number, sampleType: GPUTextureSampleType = 'unfilterable-float'): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: FC,
+      texture: { sampleType },
+    });
+    const store = (binding: number, format: GPUTextureFormat): GPUBindGroupLayoutEntry => ({
+      binding,
+      visibility: GPUShaderStage.COMPUTE,
+      storageTexture: { access: 'write-only', format },
+    });
+    this.bgl.direct = d.createBindGroupLayout({ entries: [tex(0, 'depth'), tex(1), store(2, 'r32float')] });
+    this.bgl.indirect = d.createBindGroupLayout({
+      entries: [tex(0, 'depth'), tex(1), tex(2), tex(3), tex(4), tex(5), tex(6), store(7, 'rgba16float'), store(8, 'rgba16float'), store(9, 'r32float')],
+    });
+    this.bgl.composite = d.createBindGroupLayout({
+      entries: [
+        tex(0, 'depth'),
+        tex(1),
+        tex(2),
+        tex(3),
+        tex(4),
+        tex(5),
+        tex(6),
+        tex(7, 'depth'),
+        { binding: 8, visibility: FC, sampler: { type: 'comparison' } },
+      ],
+    });
+    this.bgl.post = d.createBindGroupLayout({
+      entries: [tex(0, 'float'), tex(1, 'float'), { binding: 2, visibility: FC, sampler: { type: 'filtering' } }],
+    });
+    const layout = (...groups: GPUBindGroupLayout[]) => d.createPipelineLayout({ bindGroupLayouts: groups });
+    const base = layout(this.bgl.g0, this.bgl.g1);
+    const debrisLayout = layout(this.bgl.g0, this.bgl.g1, this.bgl.debris);
+
+    const gbuf = d.createShaderModule({ code: gbufferShader(), label: 'gbuffer' });
+    const shadow = d.createShaderModule({ code: shadowMapShader(), label: 'shadowmap' });
+    const direct = d.createShaderModule({ code: directShader(), label: 'direct' });
+    const indirect = d.createShaderModule({ code: indirectShader(), label: 'indirect' });
+    const composite = d.createShaderModule({ code: compositeShader(), label: 'composite' });
+    const post = d.createShaderModule({ code: postShader(), label: 'post' });
+    for (const m of [gbuf, shadow, direct, indirect, composite, post]) {
+      void m.getCompilationInfo().then((info) => {
+        for (const msg of info.messages) if (msg.type === 'error') console.error(`[wgsl] ${msg.message} @${msg.lineNum}:${msg.linePos}`);
+      });
+    }
+    const voxelVertex: GPUVertexBufferLayout = { arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'uint32x2' }] };
+    const gTargets: GPUColorTargetState[] = [{ format: 'rgba8unorm' }, { format: 'rgba16float' }, { format: 'rgba8unorm' }];
+    const depthState: GPUDepthStencilState = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' };
+    const makeG = (label: string, vs: string, fs: string, buffers: GPUVertexBufferLayout[], cull: GPUCullMode, lay = base) =>
+      d.createRenderPipeline({
+        label,
+        layout: lay,
+        vertex: { module: gbuf, entryPoint: vs, buffers },
+        fragment: { module: gbuf, entryPoint: fs, targets: gTargets },
+        primitive: { topology: 'triangle-list', cullMode: cull, frontFace: 'ccw' },
+        depthStencil: depthState,
+      });
+    this.pipelines.world = makeG('g-world', 'vsWorld', 'fsVoxel', [voxelVertex], 'back');
+    this.pipelines.entity = makeG('g-entity', 'vsEntity', 'fsVoxel', [voxelVertex], 'back');
+    this.pipelines.debris = makeG('g-debris', 'vsDebris', 'fsVoxel', [], 'back', debrisLayout);
+    this.pipelines.water = makeG('g-water', 'vsWater', 'fsWater', [], 'none');
+    this.pipelines.wire = makeG(
+      'g-wire',
+      'vsWire',
+      'fsWire',
+      [{ arrayStride: 32, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }, { shaderLocation: 1, offset: 16, format: 'float32x4' }] }],
+      'none',
+    );
+    const shadowDepth: GPUDepthStencilState = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 };
+    this.pipelines.shadowWorld = d.createRenderPipeline({
+      label: 'shadow-world',
+      layout: base,
+      vertex: { module: shadow, entryPoint: 'vsShadowWorld', buffers: [voxelVertex] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: shadowDepth,
+    });
+    this.pipelines.shadowEntity = d.createRenderPipeline({
+      label: 'shadow-entity',
+      layout: base,
+      vertex: { module: shadow, entryPoint: 'vsShadowEntity', buffers: [voxelVertex] },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: shadowDepth,
+    });
+    this.computes.direct = d.createComputePipeline({ label: 'direct', layout: layout(this.bgl.g0, this.bgl.g1, this.bgl.direct), compute: { module: direct, entryPoint: 'main' } });
+    this.computes.indirect = d.createComputePipeline({ label: 'indirect', layout: layout(this.bgl.g0, this.bgl.g1, this.bgl.indirect), compute: { module: indirect, entryPoint: 'main' } });
+    this.pipelines.composite = d.createRenderPipeline({
+      label: 'composite',
+      layout: layout(this.bgl.g0, this.bgl.g1, this.bgl.composite),
+      vertex: { module: composite, entryPoint: 'vsFull' },
+      fragment: { module: composite, entryPoint: 'fsComposite', targets: [{ format: 'rgba16float' }] },
+      primitive: { topology: 'triangle-list' },
+    });
+    const postLayout = layout(this.bgl.g0, this.bgl.g1, this.bgl.post);
+    const fullscreen = (label: string, fs: string, format: GPUTextureFormat, blend?: GPUBlendState) =>
+      d.createRenderPipeline({
+        label,
+        layout: postLayout,
+        vertex: { module: post, entryPoint: 'vsFull' },
+        fragment: { module: post, entryPoint: fs, targets: [{ format, blend }] },
+        primitive: { topology: 'triangle-list' },
+      });
+    this.pipelines.threshold = fullscreen('bloom-threshold', 'fsThreshold', 'rgba16float');
+    this.pipelines.down = fullscreen('bloom-down', 'fsDownsample', 'rgba16float');
+    this.pipelines.up = fullscreen('bloom-up', 'fsUpsampleAdd', 'rgba16float', {
+      color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+      alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+    });
+    this.pipelines.post = fullscreen('post', 'fsPost', this.format);
+    this.group0 = d.createBindGroup({
+      layout: this.bgl.g0,
+      entries: [
+        { binding: 0, resource: { buffer: this.frameBuffer } },
+        { binding: 1, resource: { buffer: this.paletteBuffer } },
+      ],
+    });
+    this.debrisGroup = d.createBindGroup({ layout: this.bgl.debris, entries: [{ binding: 0, resource: { buffer: this.debrisBuffer } }] });
+  }
+
+  private ensureGroup1(): void {
+    if (!this.group1Dirty) return;
+    this.group1 = this.device.createBindGroup({
+      layout: this.bgl.g1,
+      entries: [
+        { binding: 0, resource: { buffer: this.chunkTableBuffer } },
+        { binding: 1, resource: { buffer: this.poolBuffer } },
+        { binding: 2, resource: { buffer: this.entityTableBuffer } },
+        { binding: 3, resource: { buffer: this.heapBuffer } },
+      ],
+    });
+    this.group1Dirty = false;
+  }
+
+  resize(width: number, height: number): void {
+    const w = Math.max(2, width & ~1);
+    const h = Math.max(2, height & ~1);
+    if (this.targets && this.targets.width === w && this.targets.height === h) return;
+    const d = this.device;
+    if (this.targets) {
+      const t = this.targets;
+      for (const tex of [t.albedo, t.normal, t.material, t.depth, t.sunVis, ...t.gi, ...t.refl, ...t.dist, t.hdr, ...t.bloom]) tex.destroy();
+    }
+    const RA = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
+    const ST = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
+    const mk = (size: [number, number], format: GPUTextureFormat, usage: number) => d.createTexture({ size, format, usage });
+    const hw = w >> 1;
+    const hh = h >> 1;
+    const bloom: GPUTexture[] = [];
+    for (let i = 1; i <= BLOOM_LEVELS; i++) bloom.push(mk([Math.max(1, w >> i), Math.max(1, h >> i)], 'rgba16float', RA));
+    this.targets = {
+      width: w,
+      height: h,
+      albedo: mk([w, h], 'rgba8unorm', RA),
+      normal: mk([w, h], 'rgba16float', RA),
+      material: mk([w, h], 'rgba8unorm', RA),
+      depth: mk([w, h], 'depth32float', RA),
+      sunVis: mk([w, h], 'r32float', ST),
+      gi: [mk([hw, hh], 'rgba16float', ST), mk([hw, hh], 'rgba16float', ST)],
+      refl: [mk([hw, hh], 'rgba16float', ST), mk([hw, hh], 'rgba16float', ST)],
+      dist: [mk([hw, hh], 'r32float', ST), mk([hw, hh], 'r32float', ST)],
+      hdr: mk([w, h], 'rgba16float', RA),
+      bloom,
+    };
+    const t = this.targets;
+    const v = (tex: GPUTexture) => tex.createView();
+    const direct = d.createBindGroup({
+      layout: this.bgl.direct,
+      entries: [
+        { binding: 0, resource: v(t.depth) },
+        { binding: 1, resource: v(t.normal) },
+        { binding: 2, resource: v(t.sunVis) },
+      ],
+    });
+    const indirect = [0, 1].map((p) =>
+      d.createBindGroup({
+        layout: this.bgl.indirect,
+        entries: [
+          { binding: 0, resource: v(t.depth) },
+          { binding: 1, resource: v(t.normal) },
+          { binding: 2, resource: v(t.material) },
+          { binding: 3, resource: v(t.albedo) },
+          { binding: 4, resource: v(t.gi[p ^ 1]) },
+          { binding: 5, resource: v(t.refl[p ^ 1]) },
+          { binding: 6, resource: v(t.dist[p ^ 1]) },
+          { binding: 7, resource: v(t.gi[p]) },
+          { binding: 8, resource: v(t.refl[p]) },
+          { binding: 9, resource: v(t.dist[p]) },
+        ],
+      }),
+    ) as [GPUBindGroup, GPUBindGroup];
+    const composite = [0, 1].map((p) =>
+      d.createBindGroup({
+        layout: this.bgl.composite,
+        entries: [
+          { binding: 0, resource: v(t.depth) },
+          { binding: 1, resource: v(t.normal) },
+          { binding: 2, resource: v(t.material) },
+          { binding: 3, resource: v(t.albedo) },
+          { binding: 4, resource: v(t.sunVis) },
+          { binding: 5, resource: v(t.gi[p]) },
+          { binding: 6, resource: v(t.refl[p]) },
+          { binding: 7, resource: v(this.shadowMap) },
+          { binding: 8, resource: this.shadowSampler },
+        ],
+      }),
+    ) as [GPUBindGroup, GPUBindGroup];
+    const postGroup = (src: GPUTexture, bloomSrc: GPUTexture) =>
+      d.createBindGroup({
+        layout: this.bgl.post,
+        entries: [
+          { binding: 0, resource: v(src) },
+          { binding: 1, resource: v(bloomSrc) },
+          { binding: 2, resource: this.linearSampler },
+        ],
+      });
+    // bloom[0] = threshold(hdr); bloom[i] = down(bloom[i-1]); then up-add bloom[i] -> bloom[i-1]
+    const bloomGroups = [postGroup(t.hdr, this.placeholder)];
+    for (let i = 1; i < BLOOM_LEVELS; i++) bloomGroups.push(postGroup(t.bloom[i - 1], this.placeholder));
+    for (let i = BLOOM_LEVELS - 1; i >= 1; i--) bloomGroups.push(postGroup(t.bloom[i], this.placeholder));
+    this.passGroups = { direct, indirect, composite, bloom: bloomGroups, post: postGroup(t.hdr, t.bloom[0]) };
+    const canvas = this.context.canvas as HTMLCanvasElement;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+  }
+
+  uploadPalette(palette: Float32Array): void {
+    this.device.queue.writeBuffer(this.paletteBuffer, 0, src(palette));
+  }
+
+  private uploadMesh(map: Map<number, MeshBuffer>, id: number, words: Uint32Array | undefined): void {
+    const existing = map.get(id);
+    if (!words || words.length === 0) {
+      if (existing) {
+        existing.buffer.destroy();
+        map.delete(id);
+      }
+      return;
+    }
+    const bytes = words.byteLength;
+    if (existing && existing.capacityBytes >= bytes) {
+      this.device.queue.writeBuffer(existing.buffer, 0, src(words));
+      existing.quads = words.length / WORDS_PER_QUAD;
+      return;
+    }
+    existing?.buffer.destroy();
+    const capacityBytes = Math.ceil((bytes * 1.25) / 256) * 256;
+    const buffer = this.device.createBuffer({ size: capacityBytes, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(buffer, 0, src(words));
+    map.set(id, { buffer, quads: words.length / WORDS_PER_QUAD, capacityBytes });
+  }
+
+  uploadRegion(region: number, words: Uint32Array | undefined): void {
+    this.uploadMesh(this.regionMeshes, region, words);
+  }
+
+  setEntityMesh(meshId: number, words: Uint32Array): void {
+    this.uploadMesh(this.entityMeshes, meshId, words);
+  }
+
+  deleteEntityMesh(meshId: number): void {
+    this.uploadMesh(this.entityMeshes, meshId, undefined);
+  }
+
+  uploadOccupancy(grid: VoxelOccupancyGrid, uploads: OccupancyUploads): void {
+    const q = this.device.queue;
+    const neededWords = grid.capacity * SLOT_WORDS;
+    if (uploads.poolReallocated || neededWords > this.poolCapacityWords) {
+      this.poolBuffer.destroy();
+      this.poolCapacityWords = neededWords;
+      this.poolBuffer = this.device.createBuffer({ size: neededWords * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      q.writeBuffer(this.poolBuffer, 0, src(grid.pool), 0, grid.highWater * SLOT_WORDS);
+      q.writeBuffer(this.chunkTableBuffer, 0, src(grid.table));
+      this.group1Dirty = true;
+      return;
+    }
+    // Coalesce contiguous dirty slots into ranged writes.
+    const slots = uploads.slots.sort((a, b) => a - b);
+    let i = 0;
+    while (i < slots.length) {
+      let j = i;
+      while (j + 1 < slots.length && slots[j + 1] === slots[j] + 1) j++;
+      q.writeBuffer(this.poolBuffer, slots[i] * SLOT_WORDS * 4, src(grid.pool), slots[i] * SLOT_WORDS, (slots[j] - slots[i] + 1) * SLOT_WORDS);
+      i = j + 1;
+    }
+    if (uploads.tableRange) {
+      const [a, b] = uploads.tableRange;
+      q.writeBuffer(this.chunkTableBuffer, a * 4, src(grid.table), a, b - a + 1);
+    }
+  }
+
+  uploadEntityHeap(heap: Uint8Array, byteStart: number, byteEnd: number, reallocated: boolean): void {
+    if (reallocated || heap.byteLength > this.heapCapacityBytes) {
+      this.heapBuffer.destroy();
+      this.heapCapacityBytes = heap.byteLength;
+      this.heapBuffer = this.device.createBuffer({ size: Math.max(16, heap.byteLength), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      this.device.queue.writeBuffer(this.heapBuffer, 0, src(heap));
+      this.group1Dirty = true;
+      return;
+    }
+    const a = byteStart & ~3;
+    const b = Math.min(heap.byteLength, (byteEnd + 3) & ~3);
+    if (b > a) this.device.queue.writeBuffer(this.heapBuffer, a, src(heap), a, b - a);
+  }
+
+  setWires(vertices: Float32Array): void {
+    this.wireBuffer?.destroy();
+    this.wireBuffer = null;
+    this.wireVertexCount = vertices.length / 8;
+    if (this.wireVertexCount === 0) return;
+    this.wireBuffer = this.device.createBuffer({ size: vertices.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    this.device.queue.writeBuffer(this.wireBuffer, 0, src(vertices));
+  }
+
+  private drawMesh(pass: GPURenderPassEncoder, mesh: MeshBuffer, firstInstance: number): void {
+    pass.setVertexBuffer(0, mesh.buffer);
+    for (let q = 0; q < mesh.quads; q += QUADS_PER_BATCH) {
+      const quads = Math.min(QUADS_PER_BATCH, mesh.quads - q);
+      pass.drawIndexed(quads * 6, 1, 0, q * 4, firstInstance);
+    }
+  }
+
+  render(s: FrameSubmission): void {
+    const d = this.device;
+    const t = this.targets;
+    this.ensureGroup1();
+    d.queue.writeBuffer(this.frameBuffer, 0, src(s.frame));
+    d.queue.writeBuffer(this.entityTableBuffer, 0, src(s.entityTable), 0, Math.max(1, s.entityCount) * ENTITY_FLOATS * 4);
+    if (s.debrisCount > 0) d.queue.writeBuffer(this.debrisBuffer, 0, src(s.debris), 0, s.debrisCount * DEBRIS_FLOATS);
+    const enc = d.createCommandEncoder({ label: 'rumble-v4-frame' });
+    const p = this.parity;
+
+    // ---- G-buffer ----
+    const gpass = enc.beginRenderPass({
+      label: 'gbuffer',
+      colorAttachments: [
+        { view: t.albedo.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+        { view: t.normal.createView(), clearValue: { r: 0, g: 1, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+        { view: t.material.createView(), clearValue: { r: 0, g: 1, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+      ],
+      depthStencilAttachment: { view: t.depth.createView(), depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+      timestampWrites: this.querySet ? { querySet: this.querySet, beginningOfPassWriteIndex: 0 } : undefined,
+    });
+    gpass.setBindGroup(0, this.group0);
+    gpass.setBindGroup(1, this.group1);
+    gpass.setIndexBuffer(this.indexBuffer, 'uint32');
+    gpass.setPipeline(this.pipelines.world);
+    for (const r of s.visibleRegions) {
+      const mesh = this.regionMeshes.get(r);
+      if (mesh) this.drawMesh(gpass, mesh, 0);
+    }
+    gpass.setPipeline(this.pipelines.entity);
+    for (const draw of s.entityDraws) {
+      const mesh = this.entityMeshes.get(draw.meshId);
+      if (mesh) this.drawMesh(gpass, mesh, draw.tableIndex);
+    }
+    if (s.debrisCount > 0) {
+      gpass.setPipeline(this.pipelines.debris);
+      gpass.setBindGroup(2, this.debrisGroup);
+      gpass.draw(36, s.debrisCount);
+    }
+    gpass.setPipeline(this.pipelines.water);
+    gpass.draw(6);
+    if (s.drawWires && this.wireBuffer) {
+      gpass.setPipeline(this.pipelines.wire);
+      gpass.setVertexBuffer(0, this.wireBuffer);
+      gpass.draw(this.wireVertexCount);
+    }
+    gpass.end();
+
+    // ---- sun shadow map (volumetric shafts) ----
+    const spass = enc.beginRenderPass({
+      label: 'sun-shadow-map',
+      colorAttachments: [],
+      depthStencilAttachment: { view: this.shadowMap.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
+    });
+    spass.setBindGroup(0, this.group0);
+    spass.setBindGroup(1, this.group1);
+    spass.setIndexBuffer(this.indexBuffer, 'uint32');
+    spass.setPipeline(this.pipelines.shadowWorld);
+    for (const r of s.shadowRegions) {
+      const mesh = this.regionMeshes.get(r);
+      if (mesh) this.drawMesh(spass, mesh, 0);
+    }
+    spass.setPipeline(this.pipelines.shadowEntity);
+    for (const draw of s.entityDraws) {
+      if (!draw.castsShadowMap) continue;
+      const mesh = this.entityMeshes.get(draw.meshId);
+      if (mesh) this.drawMesh(spass, mesh, draw.tableIndex);
+    }
+    spass.end();
+
+    // ---- ray-traced direct sun + indirect ----
+    const cpass = enc.beginComputePass({ label: 'voxel-raytrace' });
+    cpass.setBindGroup(0, this.group0);
+    cpass.setBindGroup(1, this.group1);
+    cpass.setPipeline(this.computes.direct);
+    cpass.setBindGroup(2, this.passGroups.direct);
+    cpass.dispatchWorkgroups(Math.ceil(t.width / 8), Math.ceil(t.height / 8));
+    cpass.setPipeline(this.computes.indirect);
+    cpass.setBindGroup(2, this.passGroups.indirect[p]);
+    cpass.dispatchWorkgroups(Math.ceil(t.width / 2 / 8), Math.ceil(t.height / 2 / 8));
+    cpass.end();
+
+    // ---- composite ----
+    const comp = enc.beginRenderPass({
+      label: 'composite',
+      colorAttachments: [{ view: t.hdr.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+    });
+    comp.setBindGroup(0, this.group0);
+    comp.setBindGroup(1, this.group1);
+    comp.setPipeline(this.pipelines.composite);
+    comp.setBindGroup(2, this.passGroups.composite[p]);
+    comp.draw(3);
+    comp.end();
+
+    // ---- bloom chain ----
+    let g = 0;
+    const fullscreenPass = (target: GPUTexture, pipeline: GPURenderPipeline, group: GPUBindGroup, load: GPULoadOp) => {
+      const pass = enc.beginRenderPass({
+        colorAttachments: [{ view: target.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: load, storeOp: 'store' }],
+      });
+      pass.setBindGroup(0, this.group0);
+      pass.setBindGroup(1, this.group1);
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(2, group);
+      pass.draw(3);
+      pass.end();
+    };
+    fullscreenPass(t.bloom[0], this.pipelines.threshold, this.passGroups.bloom[g++], 'clear');
+    for (let i = 1; i < BLOOM_LEVELS; i++) fullscreenPass(t.bloom[i], this.pipelines.down, this.passGroups.bloom[g++], 'clear');
+    for (let i = BLOOM_LEVELS - 1; i >= 1; i--) fullscreenPass(t.bloom[i - 1], this.pipelines.up, this.passGroups.bloom[g++], 'load');
+
+    // ---- post to swapchain ----
+    const swap = this.context.getCurrentTexture();
+    const ppass = enc.beginRenderPass({
+      label: 'post',
+      colorAttachments: [{ view: swap.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
+      timestampWrites: this.querySet ? { querySet: this.querySet, endOfPassWriteIndex: 1 } : undefined,
+    });
+    ppass.setBindGroup(0, this.group0);
+    ppass.setBindGroup(1, this.group1);
+    ppass.setPipeline(this.pipelines.post);
+    ppass.setBindGroup(2, this.passGroups.post);
+    ppass.draw(3);
+    ppass.end();
+
+    let readback: GPUBuffer | null = null;
+    if (this.querySet && this.queryResolve) {
+      enc.resolveQuerySet(this.querySet, 0, 2, this.queryResolve, 0);
+      readback = this.queryReadbacks.pop() ?? d.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      enc.copyBufferToBuffer(this.queryResolve, 0, readback, 0, 16);
+    }
+    d.queue.submit([enc.finish()]);
+    if (readback) {
+      const rb = readback;
+      rb.mapAsync(GPUMapMode.READ).then(
+        () => {
+          const ts = new BigUint64Array(rb.getMappedRange());
+          const ns = Number(ts[1] - ts[0]);
+          if (ns > 0 && ns < 1e9) this.lastGpuMs = ns / 1e6;
+          rb.unmap();
+          this.queryReadbacks.push(rb);
+        },
+        () => undefined,
+      );
+    }
+    this.parity ^= 1;
+  }
+
+  gpuFrameMs(): number | null {
+    return this.lastGpuMs;
+  }
+
+  finish(): Promise<void> {
+    return this.device.queue.onSubmittedWorkDone();
+  }
+
+  dispose(): void {
+    this.device.destroy();
+  }
+}

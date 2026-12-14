@@ -1,0 +1,863 @@
+/**
+ * RumbleV4Renderer: WebGPU-first real-time voxel ray tracing renderer for the ~20 cm micro-voxel
+ * world, with automatic WebGL2 fallback.
+ *
+ * Owns the GPU-facing mirrors of the voxel world (greedy-meshed region batches + occupancy
+ * brickmap), oriented voxel entities (hero vehicles, ragdoll parts, viewmodels, detached islands),
+ * cosmetic debris, blackbody explosion volumes, overhead wires and the seamless weather cycle.
+ */
+import { VOXEL_SIZE_M, type DynamicVoxelIslandDesc, type Quat, type Vec3, type VoxelCarveBeamOp, type VoxelCarveSphereOp } from '../../shared/v4_protocol';
+import { VOXEL_MATERIAL_MASK, assertWarmEmissivePalette, buildGpuPalette, materialSpec } from '../../voxel/materials';
+import { REGION_COUNT, WorldMeshCache, meshVolume } from '../../voxel/mesher';
+import { VoxelOccupancyGrid } from '../../voxel/occupancy';
+import { VoxelVolume } from '../../voxel/sculpt';
+import { WORLD_ORIGIN, VoxelWorld } from '../../voxel/world';
+import { carveBeam, carveSphere, type VoxelCarveResultEx } from '../../voxel/carve';
+import { mulberry32 } from '../../voxel/noise';
+import type { WireSpan } from '../../voxel/city_layout';
+import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend, type RenderBackendKind } from './backend';
+import {
+  ENTITY_FLAG_CASTS,
+  ENTITY_FLAG_HIDDEN,
+  ENTITY_FLAG_VIEWMODEL,
+  FRAME,
+  FRAME_FLOATS,
+  MAX_DEBRIS,
+  MAX_ENTITIES,
+  MAX_EXPLOSIONS,
+  MAX_SMOKE_CARVES,
+  SHADOW_MAP_HALF_EXTENT_M,
+} from './shader_constants';
+import {
+  add,
+  fromRotationTranslationScale,
+  invert,
+  lookAt,
+  multiply,
+  normalize,
+  orthographic,
+  perspectiveReversedInfinite,
+  quatFromAxisAngle,
+  quatMultiply,
+  quatRotate,
+  scale,
+  sub,
+  transformPoint,
+  translation,
+  type Mat4,
+} from './math';
+import { VFX_GLOW_COLORS, weatherAt, type WeatherState } from './weather';
+import { WebGpuBackend } from './webgpu_backend';
+import { WebGl2Backend } from './webgl2_backend';
+
+export interface RumbleV4RendererOptions {
+  /** Force a backend (default: WebGPU when navigator.gpu yields an adapter, else WebGL2). */
+  forceBackend?: RenderBackendKind;
+  /** Temporal accumulation cap for GI history (frames). */
+  historyCap?: number;
+}
+
+export interface VoxelEntityOptions {
+  /** Local voxel-space point mapped to `position` (default: bottom centre). */
+  pivot?: Vec3;
+  position?: Vec3;
+  rotation?: Quat;
+  /** Participates in ray-traced shadows / GI / reflections (default true). */
+  castsShadow?: boolean;
+  viewmodel?: boolean;
+  velocity?: Vec3;
+  angularVelocity?: Vec3;
+  /** Simple ballistic motion with ground bounce (used for detached islands in previews). */
+  ballistic?: boolean;
+}
+
+interface EntityRecord {
+  id: number;
+  volume: VoxelVolume;
+  meshId: number;
+  heapOffset: number;
+  heapBytes: number;
+  pivot: Vec3;
+  position: Vec3;
+  rotation: Quat;
+  flags: number;
+  velocity: Vec3;
+  angularVelocity: Vec3;
+  ballistic: boolean;
+  /** Viewmodel: camera-space offset. */
+  viewOffset?: Vec3;
+  viewRotation?: Quat;
+}
+
+interface DebrisParticle {
+  p: Vec3;
+  v: Vec3;
+  q: Quat;
+  w: Vec3;
+  size: number;
+  mat: number;
+  life: number;
+  resting: boolean;
+}
+
+interface ExplosionInstance {
+  center: Vec3;
+  radiusM: number;
+  age: number;
+  lifetime: number;
+  seed: number;
+  intensity: number;
+  smoke: number;
+  /** Fixed age override (for stills). */
+  frozenAge01?: number;
+  /** Cold plaster/dust haze: no emission, no blast growth, density scale in `intensity`. */
+  dust?: boolean;
+}
+
+export interface RendererStats {
+  backend: RenderBackendKind;
+  backendDescription: string;
+  solidVoxels: number;
+  allocatedChunks: number;
+  quads: number;
+  occupancyBytes: number;
+  occupancySlots: number;
+  lastChunkRebuildMs: number;
+  lastChunksRebuilt: number;
+  lastOccupancyUpdateMs: number;
+  lastOccupancyChunks: number;
+  initialMeshMs: number;
+  initialOccupancyMs: number;
+  gpuFrameMs: number | null;
+  entities: number;
+  /** Visible entities that did not fit the MAX_ENTITIES table this frame (farthest first). */
+  entitiesOverBudget: number;
+  debris: number;
+  visibleRegions: number;
+}
+
+const GRAVITY = -9.81;
+/** Detached fragments with fewer solid voxels than this become debris instances, not entities. */
+const SMALL_ISLAND_VOXELS = 32;
+
+export class RumbleV4Renderer {
+  readonly canvas: HTMLCanvasElement;
+  private readonly backend: RenderBackend;
+  private world: VoxelWorld | null = null;
+  private readonly meshes = new WorldMeshCache();
+  private readonly occupancy = new VoxelOccupancyGrid(16384);
+  private readonly entities = new Map<number, EntityRecord>();
+  private nextEntityId = 1;
+  private nextMeshId = 1;
+  private heap = new Uint8Array(8 * 1024 * 1024);
+  private heapUsed = 0;
+  private heapDirtyStart = Number.POSITIVE_INFINITY;
+  private heapDirtyEnd = 0;
+  private heapReallocated = true;
+  private readonly debris: DebrisParticle[] = [];
+  private readonly explosions: ExplosionInstance[] = [];
+  private readonly smokeCarves: Array<{ a: Vec3; b: Vec3; radius: number; strength: number }> = [];
+  private readonly frame = new Float32Array(FRAME_FLOATS);
+  private readonly entityTable = new ArrayBuffer(MAX_ENTITIES * ENTITY_FLOATS * 4);
+  private readonly debrisData = new Float32Array(MAX_DEBRIS * DEBRIS_FLOATS);
+  private weather: WeatherState = weatherAt(0.85);
+  private camPos: Vec3 = [0, 20, 70];
+  private camTarget: Vec3 = [0, 10, 0];
+  private fovDeg = 64;
+  private prevViewProj: Mat4 | null = null;
+  private prevCamPos: Vec3 = [0, 20, 70];
+  private frameIndex = 0;
+  private timeSec = 0;
+  private historyCap: number;
+  private resetHistoryNext = true;
+  private wiresUploaded = false;
+  private regionBounds: Float32Array;
+  private readonly statsState = {
+    lastChunkRebuildMs: 0,
+    lastChunksRebuilt: 0,
+    lastOccupancyUpdateMs: 0,
+    lastOccupancyChunks: 0,
+    initialMeshMs: 0,
+    initialOccupancyMs: 0,
+    visibleRegions: 0,
+    entitiesOverBudget: 0,
+  };
+  private viewmodelId: number | null = null;
+
+  private constructor(canvas: HTMLCanvasElement, backend: RenderBackend, options: RumbleV4RendererOptions) {
+    this.canvas = canvas;
+    this.backend = backend;
+    this.historyCap = options.historyCap ?? 48;
+    assertWarmEmissivePalette(VFX_GLOW_COLORS as Array<{ name: string; rgb: [number, number, number] }>);
+    backend.uploadPalette(buildGpuPalette());
+    this.regionBounds = new Float32Array(REGION_COUNT * 6);
+    for (let r = 0; r < REGION_COUNT; r++) {
+      const b = WorldMeshCache.regionBoundsVoxels(r);
+      for (let a = 0; a < 3; a++) {
+        this.regionBounds[r * 6 + a] = WORLD_ORIGIN[a] + b[a] * VOXEL_SIZE_M;
+        this.regionBounds[r * 6 + 3 + a] = WORLD_ORIGIN[a] + b[a + 3] * VOXEL_SIZE_M;
+      }
+    }
+  }
+
+  /** Create a renderer: WebGPU (native WGSL) first, WebGL2 3D-texture DDA fallback otherwise. */
+  static async create(canvas: HTMLCanvasElement, options: RumbleV4RendererOptions = {}): Promise<RumbleV4Renderer> {
+    let backend: RenderBackend | null = null;
+    if (options.forceBackend !== 'webgl2') {
+      try {
+        backend = await WebGpuBackend.create(canvas);
+      } catch (error) {
+        console.warn('[rumble-v4] WebGPU init failed, falling back to WebGL2:', error);
+        backend = null;
+      }
+    }
+    if (!backend) {
+      if (options.forceBackend === 'webgpu') throw new Error('WebGPU requested but unavailable');
+      backend = WebGl2Backend.create(canvas);
+    }
+    return new RumbleV4Renderer(canvas, backend, options);
+  }
+
+  get backendKind(): RenderBackendKind {
+    return this.backend.kind;
+  }
+
+  resize(width: number, height: number): void {
+    this.backend.resize(width, height);
+    this.resetHistoryNext = true;
+  }
+
+  // ---------------------------------------------------------------- world
+
+  setWorld(world: VoxelWorld): void {
+    this.world = world;
+    const t0 = performance.now();
+    this.meshes.rebuildAll(world);
+    const t1 = performance.now();
+    this.occupancy.buildAll(world);
+    const t2 = performance.now();
+    this.statsState.initialMeshMs = t1 - t0;
+    this.statsState.initialOccupancyMs = t2 - t1;
+    for (let r = 0; r < REGION_COUNT; r++) this.backend.uploadRegion(r, this.meshes.regionMeshes[r]);
+    this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
+    this.resetHistoryNext = true;
+  }
+
+  /** Re-mesh and re-upload every dirty chunk (call after any world mutation). */
+  syncWorld(): { chunks: number; meshMs: number; occupancyMs: number } {
+    if (!this.world) return { chunks: 0, meshMs: 0, occupancyMs: 0 };
+    const dirty = this.world.takeDirtyChunks();
+    if (dirty.length === 0) return { chunks: 0, meshMs: 0, occupancyMs: 0 };
+    const meshStats = this.meshes.rebuild(this.world, dirty);
+    const occStats = this.occupancy.updateChunks(this.world, dirty);
+    const touchedRegions = new Set<number>();
+    for (const ci of dirty) {
+      const cx = ci % 60;
+      const rest = (ci - cx) / 60;
+      const cy = rest % 32;
+      const cz = (rest - cy) / 32;
+      touchedRegions.add((cx >> 2) + 15 * ((cy >> 2) + 8 * (cz >> 2)));
+    }
+    for (const r of touchedRegions) this.backend.uploadRegion(r, this.meshes.regionMeshes[r]);
+    this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
+    this.statsState.lastChunkRebuildMs = meshStats.ms;
+    this.statsState.lastChunksRebuilt = meshStats.chunksMeshed;
+    this.statsState.lastOccupancyUpdateMs = occStats.ms;
+    this.statsState.lastOccupancyChunks = occStats.chunks;
+    return { chunks: dirty.length, meshMs: meshStats.ms, occupancyMs: occStats.ms };
+  }
+
+  /**
+   * Carve + sync + lift detached islands into oriented entities + spawn debris and a fireball.
+   * Returns the carve result with timing.
+   */
+  blast(
+    op: VoxelCarveSphereOp | VoxelCarveBeamOp,
+    effects: { fireball?: boolean; debrisEnergy?: number; islandImpulse?: number } = {},
+  ): VoxelCarveResultEx & { meshMs: number; occupancyMs: number; islandEntityIds: number[]; islandEntityVoxels: number[] } {
+    if (!this.world) throw new Error('setWorld first');
+    const result = op.kind === 'sphere' ? carveSphere(this.world, op) : carveBeam(this.world, op);
+    const sync = this.syncWorld();
+    const center: Vec3 = op.kind === 'sphere' ? op.center : scale(add(op.start, op.end), 0.5);
+    const radius = op.radiusM;
+    const energy = effects.debrisEnergy ?? 9;
+    const random = mulberry32(((op as VoxelCarveSphereOp).seed ?? 7) * 7919 + this.frameIndex);
+    for (const sample of result.removedSamples) {
+      if (this.debris.length >= MAX_DEBRIS) break;
+      const dir = normalize(add(sub(sample.position, center), [0, radius * 0.6, 0]));
+      const speed = energy * (0.4 + random() * 0.9);
+      this.debris.push({
+        p: [...sample.position] as Vec3,
+        v: add(scale(dir, speed), [(random() - 0.5) * 2, random() * 3, (random() - 0.5) * 2]),
+        q: quatFromAxisAngle([random(), random(), random()], random() * 6),
+        w: [(random() - 0.5) * 14, (random() - 0.5) * 14, (random() - 0.5) * 14],
+        size: VOXEL_SIZE_M * (0.55 + random() * 0.45),
+        mat: sample.material,
+        life: 8 + random() * 4,
+        resting: false,
+      });
+    }
+    const impulse = effects.islandImpulse ?? 6;
+    const islandEntityIds: number[] = [];
+    const islandEntityVoxels: number[] = [];
+    for (const island of result.detachedIslands) {
+      const away = normalize(add(sub(island.position, center), [0, 0.8, 0]));
+      if (this.spillSmallIsland(island, away, impulse, random)) continue;
+      let solid = 0;
+      for (let n = 0; n < island.voxels.length; n++) if (island.voxels[n] !== 0) solid++;
+      islandEntityVoxels.push(solid);
+      islandEntityIds.push(this.addIsland(island, {
+        ballistic: true,
+        velocity: scale(away, impulse / Math.max(1, Math.cbrt(island.massKg / 200))),
+        angularVelocity: [(random() - 0.5) * 1.6, (random() - 0.5) * 1.2, (random() - 0.5) * 1.6],
+      }));
+    }
+    if (effects.fireball !== false) this.spawnExplosion(center, radius * 1.6, { seed: (op as VoxelCarveSphereOp).seed ?? 7 });
+    return { ...result, meshMs: sync.meshMs, occupancyMs: sync.occupancyMs, islandEntityIds, islandEntityVoxels };
+  }
+
+  /**
+   * Fragments below SMALL_ISLAND_VOXELS solid voxels (hanging single voxels, lath slivers) become
+   * debris instances instead of oriented entities: the entity table (MAX_ENTITIES rows, each
+   * traced by every secondary ray) stays reserved for slabs that read as structure.
+   */
+  private spillSmallIsland(island: DynamicVoxelIslandDesc, away: Vec3, impulse: number, random: () => number): boolean {
+    const [dx, dy, dz] = island.dims;
+    let solid = 0;
+    for (let n = 0; n < island.voxels.length && solid < SMALL_ISLAND_VOXELS; n++) if (island.voxels[n] !== 0) solid++;
+    if (solid >= SMALL_ISLAND_VOXELS) return false;
+    const vs = island.voxelSizeM;
+    for (let z = 0; z < dz; z++)
+      for (let y = 0; y < dy; y++)
+        for (let x = 0; x < dx; x++) {
+          const m = island.voxels[x + dx * (y + dy * z)];
+          if (m === 0 || this.debris.length >= MAX_DEBRIS) continue;
+          const p: Vec3 = [
+            island.position[0] + (x + 0.5 - dx / 2) * vs,
+            island.position[1] + (y + 0.5 - dy / 2) * vs,
+            island.position[2] + (z + 0.5 - dz / 2) * vs,
+          ];
+          const speed = impulse * (0.5 + random() * 0.6);
+          this.debris.push({
+            p,
+            v: add(scale(away, speed), [(random() - 0.5) * 1.5, random() * 2, (random() - 0.5) * 1.5]),
+            q: quatFromAxisAngle([random(), random(), random()], random() * 6),
+            w: [(random() - 0.5) * 10, (random() - 0.5) * 10, (random() - 0.5) * 10],
+            size: vs * 0.98,
+            mat: m & VOXEL_MATERIAL_MASK,
+            life: 9 + random() * 4,
+            resting: false,
+          });
+        }
+    return true;
+  }
+
+  // ---------------------------------------------------------------- entities
+
+  private allocateHeap(bytes: number): number {
+    const aligned = (this.heapUsed + 3) & ~3;
+    if (aligned + bytes > this.heap.length) {
+      // Compact live entities into a (possibly larger) heap.
+      let live = 0;
+      for (const e of this.entities.values()) live += (e.heapBytes + 3) & ~3;
+      let capacity = this.heap.length;
+      while (live + bytes > capacity * 0.75) capacity *= 2;
+      const next = new Uint8Array(capacity);
+      let cursor = 0;
+      for (const e of this.entities.values()) {
+        next.set(this.heap.subarray(e.heapOffset, e.heapOffset + e.heapBytes), cursor);
+        e.heapOffset = cursor;
+        cursor = (cursor + e.heapBytes + 3) & ~3;
+      }
+      this.heap = next;
+      this.heapUsed = cursor;
+      this.heapReallocated = true;
+      return this.allocateHeap(bytes);
+    }
+    this.heapUsed = aligned + bytes;
+    return aligned;
+  }
+
+  addVoxelEntity(volume: VoxelVolume, options: VoxelEntityOptions = {}): number {
+    const id = this.nextEntityId++;
+    const bytes = volume.data.length;
+    const offset = this.allocateHeap(bytes);
+    this.heap.set(volume.data, offset);
+    this.heapDirtyStart = Math.min(this.heapDirtyStart, offset);
+    this.heapDirtyEnd = Math.max(this.heapDirtyEnd, offset + bytes);
+    const meshId = this.nextMeshId++;
+    this.backend.setEntityMesh(meshId, meshVolume(volume));
+    let flags = 0;
+    if (options.castsShadow !== false && !options.viewmodel) flags |= ENTITY_FLAG_CASTS;
+    if (options.viewmodel) flags |= ENTITY_FLAG_VIEWMODEL;
+    this.entities.set(id, {
+      id,
+      volume,
+      meshId,
+      heapOffset: offset,
+      heapBytes: bytes,
+      pivot: options.pivot ?? [volume.sx / 2, 0, volume.sz / 2],
+      position: options.position ?? [0, 0, 0],
+      rotation: options.rotation ?? [0, 0, 0, 1],
+      flags,
+      velocity: options.velocity ?? [0, 0, 0],
+      angularVelocity: options.angularVelocity ?? [0, 0, 0],
+      ballistic: options.ballistic ?? false,
+    });
+    this.resetHistoryNext = true;
+    return id;
+  }
+
+  /** Add a detached island (pivot = grid centre, matching DynamicVoxelIslandDesc.position). */
+  addIsland(desc: DynamicVoxelIslandDesc, options: VoxelEntityOptions = {}): number {
+    const volume = VoxelVolume.fromIslandDesc(desc);
+    return this.addVoxelEntity(volume, {
+      ...options,
+      pivot: [desc.dims[0] / 2, desc.dims[1] / 2, desc.dims[2] / 2],
+      position: desc.position,
+      rotation: desc.rotation,
+    });
+  }
+
+  setEntityTransform(id: number, position: Vec3, rotation: Quat): void {
+    const e = this.entities.get(id);
+    if (!e) return;
+    e.position = position;
+    e.rotation = rotation;
+  }
+
+  /** Ballistic motion for an entity (detached islands, thrown props): velocity m/s, angular rad/s. */
+  setEntityMotion(id: number, velocity: Vec3, angularVelocity: Vec3): void {
+    const e = this.entities.get(id);
+    if (!e) return;
+    e.velocity = velocity;
+    e.angularVelocity = angularVelocity;
+    e.ballistic = true;
+  }
+
+  setEntityVisible(id: number, visible: boolean): void {
+    const e = this.entities.get(id);
+    if (!e) return;
+    e.flags = visible ? e.flags & ~ENTITY_FLAG_HIDDEN : e.flags | ENTITY_FLAG_HIDDEN;
+  }
+
+  removeEntity(id: number): void {
+    const e = this.entities.get(id);
+    if (!e) return;
+    this.backend.deleteEntityMesh(e.meshId);
+    this.entities.delete(id);
+    if (this.viewmodelId === id) this.viewmodelId = null;
+  }
+
+  /** First-person viewmodel: camera-space offset (x right, y up, z back) and rotation. */
+  setViewmodel(volume: VoxelVolume | null, pivot: Vec3 = [0, 0, 0], cameraOffset: Vec3 = [0.3, -0.28, -0.62], cameraRotation: Quat = [0, 0, 0, 1]): void {
+    if (this.viewmodelId !== null) this.removeEntity(this.viewmodelId);
+    this.viewmodelId = null;
+    if (!volume) return;
+    const id = this.addVoxelEntity(volume, { pivot, viewmodel: true });
+    const e = this.entities.get(id)!;
+    e.viewOffset = cameraOffset;
+    e.viewRotation = cameraRotation;
+    this.viewmodelId = id;
+  }
+
+  // ---------------------------------------------------------------- effects
+
+  spawnExplosion(center: Vec3, radiusM: number, options: { seed?: number; lifetime?: number; intensity?: number; smoke?: number; frozenAge01?: number } = {}): void {
+    if (this.explosions.length >= MAX_EXPLOSIONS) this.explosions.shift();
+    this.explosions.push({
+      center,
+      radiusM,
+      age: 0,
+      lifetime: options.lifetime ?? 4.5,
+      seed: options.seed ?? this.explosions.length * 131 + 7,
+      intensity: options.intensity ?? 1,
+      smoke: options.smoke ?? 1,
+      frozenAge01: options.frozenAge01,
+    });
+  }
+
+  /**
+   * Cold dust / plaster haze hanging after a blast: lit only where the sun shadow map is open, so
+   * sunbeams through blast holes read as volumetric shafts. Packed as a negative intensity.
+   */
+  spawnDust(center: Vec3, radiusM: number, options: { seed?: number; density?: number; lifetime?: number; frozen?: boolean } = {}): void {
+    if (this.explosions.length >= MAX_EXPLOSIONS) this.explosions.shift();
+    this.explosions.push({
+      center,
+      radiusM,
+      age: 0,
+      lifetime: options.lifetime ?? 12,
+      seed: options.seed ?? this.explosions.length * 17 + 3,
+      intensity: options.density ?? 0.12,
+      smoke: 0,
+      frozenAge01: options.frozen === false ? undefined : 0.5,
+      dust: true,
+    });
+  }
+
+  clearExplosions(): void {
+    this.explosions.length = 0;
+  }
+
+  /** Carvable smoke hook: a projectile / beam capsule that tunnels through fireball and dust volumes. */
+  carveSmoke(a: Vec3, b: Vec3, radius: number, strength = 1): void {
+    if (this.smokeCarves.length >= MAX_SMOKE_CARVES) this.smokeCarves.shift();
+    this.smokeCarves.push({ a, b, radius, strength });
+  }
+
+  clearDebris(): void {
+    this.debris.length = 0;
+  }
+
+  setOverheadWires(spans: WireSpan[], segments = 18): void {
+    const verts: number[] = [];
+    for (const span of spans) {
+      const pts: Vec3[] = [];
+      for (let i = 0; i <= segments; i++) {
+        const t = i / segments;
+        const p = add(span.a, scale(sub(span.b, span.a), t));
+        p[1] -= span.sagM * 4 * t * (1 - t);
+        pts.push(p);
+      }
+      for (let i = 0; i < segments; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const tan = normalize(sub(b, a));
+        const quad: Array<[Vec3, number]> = [
+          [a, -1],
+          [b, -1],
+          [b, 1],
+          [a, -1],
+          [b, 1],
+          [a, 1],
+        ];
+        for (const [p, side] of quad) verts.push(p[0], p[1], p[2], side, tan[0], tan[1], tan[2], 0);
+      }
+    }
+    this.backend.setWires(new Float32Array(verts));
+    this.wiresUploaded = verts.length > 0;
+  }
+
+  // ---------------------------------------------------------------- camera / weather
+
+  setCamera(position: Vec3, target: Vec3, fovDeg = this.fovDeg): void {
+    this.camPos = position;
+    this.camTarget = target;
+    this.fovDeg = fovDeg;
+  }
+
+  setWeatherPhase(phase: number): void {
+    this.weather = weatherAt(phase);
+  }
+
+  get weatherPhase(): number {
+    return this.weather.phase;
+  }
+
+  /** Drop temporal history (call on camera cuts). */
+  resetTemporal(): void {
+    this.resetHistoryNext = true;
+  }
+
+  // ---------------------------------------------------------------- simulation of cosmetic motion
+
+  update(dtSec: number): void {
+    const dt = Math.min(dtSec, 1 / 20);
+    this.timeSec += dt;
+    for (const e of this.explosions) e.age += dt;
+    for (let i = this.explosions.length - 1; i >= 0; i--) {
+      const e = this.explosions[i];
+      if (e.frozenAge01 === undefined && e.age > e.lifetime) this.explosions.splice(i, 1);
+    }
+    for (const e of this.entities.values()) {
+      if (!e.ballistic) continue;
+      e.velocity = [e.velocity[0], e.velocity[1] + GRAVITY * dt, e.velocity[2]];
+      e.position = add(e.position, scale(e.velocity, dt));
+      const w = e.angularVelocity;
+      const wl = Math.hypot(w[0], w[1], w[2]);
+      if (wl > 1e-5) e.rotation = normalizeQuat(quatMultiply(quatFromAxisAngle(w, wl * dt), e.rotation));
+      // Cosmetic landing: once the lowest point of the island's inscribed sphere enters solid
+      // voxels while falling, the island comes to rest (gameplay physics lives in the sim).
+      if (this.world && e.velocity[1] < 0) {
+        const half = 0.5 * Math.min(e.volume.sx, e.volume.sy, e.volume.sz) * e.volume.voxelSizeM;
+        const [i0, j0, k0] = VoxelWorld.toVoxel(e.position[0], e.position[1] - half, e.position[2]);
+        if (this.world.get(i0, j0, k0) !== 0) {
+          e.velocity = [0, 0, 0];
+          e.angularVelocity = [0, 0, 0];
+          e.ballistic = false;
+        }
+      }
+    }
+    for (let i = this.debris.length - 1; i >= 0; i--) {
+      const d = this.debris[i];
+      d.life -= dt;
+      if (d.life <= 0) {
+        this.debris.splice(i, 1);
+        continue;
+      }
+      if (d.resting) continue;
+      d.v[1] += GRAVITY * dt;
+      d.v = scale(d.v, 1 - 0.35 * dt);
+      const previous = d.p;
+      d.p = add(d.p, scale(d.v, dt));
+      const wl = Math.hypot(d.w[0], d.w[1], d.w[2]);
+      if (wl > 1e-4) d.q = normalizeQuat(quatMultiply(quatFromAxisAngle(d.w, wl * dt), d.q));
+      if (this.world) {
+        const [i0, j0, k0] = [
+          Math.floor((d.p[0] - WORLD_ORIGIN[0]) / VOXEL_SIZE_M),
+          Math.floor((d.p[1] - WORLD_ORIGIN[1]) / VOXEL_SIZE_M),
+          Math.floor((d.p[2] - WORLD_ORIGIN[2]) / VOXEL_SIZE_M),
+        ];
+        if (this.world.get(i0, j0, k0) !== 0) {
+          if (d.v[1] < 0 && this.world.get(i0, j0 + 1, k0) === 0) {
+            // floor: land on top of the cell
+            d.p[1] = WORLD_ORIGIN[1] + (j0 + 1) * VOXEL_SIZE_M + d.size * 0.5;
+            d.v = [d.v[0] * 0.4, -d.v[1] * 0.25, d.v[2] * 0.4];
+            d.w = scale(d.w, 0.5);
+            if (Math.abs(d.v[1]) < 0.6) d.resting = true;
+          } else {
+            // wall or ceiling: step back out and bounce off horizontally
+            d.p = previous;
+            d.v = [-d.v[0] * 0.3, Math.min(d.v[1], 0), -d.v[2] * 0.3];
+          }
+        }
+      }
+      if (d.p[1] < -1.2 && d.p[2] < -100) d.life = Math.min(d.life, 0.2);
+    }
+  }
+
+  /** Advance cosmetic simulation to a deterministic still: islands + debris integrate `seconds`. */
+  simulate(seconds: number, step = 1 / 60): void {
+    for (let t = 0; t < seconds; t += step) this.update(step);
+  }
+
+  // ---------------------------------------------------------------- render
+
+  private buildFrame(width: number, height: number): { viewProj: Mat4 } {
+    const F = this.frame;
+    const aspect = width / height;
+    const fovY = (this.fovDeg * Math.PI) / 180;
+    const view = lookAt(this.camPos, this.camTarget);
+    const proj = perspectiveReversedInfinite(fovY, aspect, 0.05);
+    const viewProj = multiply(new Float32Array(16), proj, view);
+    const invViewProj = invert(new Float32Array(16), viewProj);
+    const w = this.weather;
+    // Sun ortho frustum centred ahead of the camera.
+    const fwd = normalize(sub(this.camTarget, this.camPos));
+    const center = add(this.camPos, scale([fwd[0], 0, fwd[2]], SHADOW_MAP_HALF_EXTENT_M * 0.55));
+    const sunEye = add(center, scale(w.sunDir, 400));
+    const sunUp: Vec3 = Math.abs(w.sunDir[1]) > 0.95 ? [0, 0, 1] : [0, 1, 0];
+    const sunView = lookAt(sunEye, center, sunUp);
+    const sunProj = orthographic(-SHADOW_MAP_HALF_EXTENT_M, SHADOW_MAP_HALF_EXTENT_M, -SHADOW_MAP_HALF_EXTENT_M, SHADOW_MAP_HALF_EXTENT_M, 1, 900);
+    const sunViewProj = multiply(new Float32Array(16), sunProj, sunView);
+    F.set(viewProj, FRAME.viewProj);
+    F.set(invViewProj, FRAME.invViewProj);
+    F.set(this.prevViewProj ?? viewProj, FRAME.prevViewProj);
+    F.set(sunViewProj, FRAME.sunViewProj);
+    F.set([...this.camPos, this.timeSec], FRAME.camPos);
+    F.set([...this.prevCamPos, w.phase], FRAME.prevCamPos);
+    F.set([...w.sunDir, w.sunIntensity], FRAME.sunDir);
+    F.set([...w.sunColor, w.exposure], FRAME.sunColor);
+    F.set([...w.skyZenith, w.hazeStrength], FRAME.skyZenith);
+    F.set([...w.skyHorizon, w.sunGlow], FRAME.skyHorizon);
+    F.set([...w.fogColor, w.fogDensity], FRAME.fogColor);
+    F.set([w.fogHeightFalloff, w.shaftStrength, w.giStrength, w.reflectionStrength], FRAME.fogParams);
+    F.set([width, height, 1 / width, 1 / height], FRAME.resolution);
+    F.set([w.grade.contrast, w.grade.saturation, w.grade.warmth, w.grade.vignette], FRAME.grade);
+    const cap = this.resetHistoryNext ? 1 : this.historyCap;
+    F.set([...w.ambientGround, cap], FRAME.ambient);
+    F.set([...fwd, Math.tan(fovY / 2)], FRAME.camBasis);
+    let n = 0;
+    F.fill(0, FRAME.explosions, FRAME.explosions + MAX_EXPLOSIONS * 8);
+    for (const e of this.explosions) {
+      const age01 = e.frozenAge01 ?? Math.min(1, e.age / e.lifetime);
+      const o = FRAME.explosions + n * 8;
+      if (e.dust) {
+        F.set([e.center[0], e.center[1], e.center[2], e.radiusM, age01, e.seed, -Math.max(e.intensity, 1e-3), 0], o);
+        n++;
+        continue;
+      }
+      // Fireball expands fast then slows (blast-wave-like), plume keeps rising.
+      const growth = 1 - Math.pow(1 - Math.min(1, age01 * 2.2), 3);
+      const r = e.radiusM * (0.45 + 0.75 * growth + age01 * 0.5);
+      const rise = age01 * e.radiusM * 1.1;
+      F.set([e.center[0], e.center[1] + rise, e.center[2], r, age01, e.seed, Math.max(e.intensity, 0), e.smoke], o);
+      n++;
+    }
+    F.fill(0, FRAME.smokeCarves, FRAME.smokeCarves + MAX_SMOKE_CARVES * 8);
+    this.smokeCarves.forEach((c, i) => F.set([...c.a, c.radius, ...c.b, c.strength], FRAME.smokeCarves + i * 8));
+    F.set([this.frameIndex, 0, n, 0], FRAME.frameInfo);
+    return { viewProj };
+  }
+
+  private frustumRegions(viewProj: Mat4): number[] {
+    // Planes from the combined matrix (reversed-Z: near plane z <= w, far at infinity).
+    const m = viewProj;
+    const planes = [
+      [m[3] + m[0], m[7] + m[4], m[11] + m[8], m[15] + m[12]],
+      [m[3] - m[0], m[7] - m[4], m[11] - m[8], m[15] - m[12]],
+      [m[3] + m[1], m[7] + m[5], m[11] + m[9], m[15] + m[13]],
+      [m[3] - m[1], m[7] - m[5], m[11] - m[9], m[15] - m[13]],
+      [m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]],
+    ];
+    const out: number[] = [];
+    const B = this.regionBounds;
+    for (let r = 0; r < REGION_COUNT; r++) {
+      if (!this.meshes.regionMeshes[r]) continue;
+      let inside = true;
+      for (const p of planes) {
+        const x = p[0] >= 0 ? B[r * 6 + 3] : B[r * 6];
+        const y = p[1] >= 0 ? B[r * 6 + 4] : B[r * 6 + 1];
+        const z = p[2] >= 0 ? B[r * 6 + 5] : B[r * 6 + 2];
+        if (p[0] * x + p[1] * y + p[2] * z + p[3] < 0) {
+          inside = false;
+          break;
+        }
+      }
+      if (inside) out.push(r);
+    }
+    return out;
+  }
+
+  render(): void {
+    const width = this.canvas.width;
+    const height = this.canvas.height;
+    this.backend.resize(width, height);
+    const { viewProj } = this.buildFrame(width, height);
+    // Entities -> table
+    const f32 = new Float32Array(this.entityTable);
+    const u32 = new Uint32Array(this.entityTable);
+    const draws: FrameSubmission['entityDraws'] = [];
+    let row = 0;
+    const camView = lookAt(this.camPos, this.camTarget);
+    const camWorld = invert(new Float32Array(16), camView);
+    // Table rows are a fixed budget: the viewmodel first, then the nearest entities. Anything past
+    // MAX_ENTITIES is reported in stats().entitiesOverBudget rather than dropped silently.
+    const candidates: EntityRecord[] = [];
+    for (const e of this.entities.values()) if (!(e.flags & ENTITY_FLAG_HIDDEN)) candidates.push(e);
+    if (candidates.length > MAX_ENTITIES) {
+      const key = (e: EntityRecord) => (e.viewOffset ? -1 : (e.position[0] - this.camPos[0]) ** 2 + (e.position[1] - this.camPos[1]) ** 2 + (e.position[2] - this.camPos[2]) ** 2);
+      candidates.sort((a, b) => key(a) - key(b));
+    }
+    this.statsState.entitiesOverBudget = Math.max(0, candidates.length - MAX_ENTITIES);
+    for (const e of candidates) {
+      if (row >= MAX_ENTITIES) break;
+      let model: Mat4;
+      if (e.viewOffset) {
+        const local = fromRotationTranslationScale(e.viewRotation ?? [0, 0, 0, 1], e.viewOffset, e.volume.voxelSizeM);
+        model = multiply(new Float32Array(16), camWorld, multiply(new Float32Array(16), local, translation(scale(e.pivot, -1))));
+      } else {
+        model = multiply(
+          new Float32Array(16),
+          fromRotationTranslationScale(e.rotation, e.position, e.volume.voxelSizeM),
+          translation(scale(e.pivot, -1)),
+        );
+      }
+      const inv = invert(new Float32Array(16), model);
+      const base = row * ENTITY_FLOATS;
+      f32.set(inv, base);
+      f32.set(model, base + 16);
+      u32[base + 32] = e.volume.sx;
+      u32[base + 33] = e.volume.sy;
+      u32[base + 34] = e.volume.sz;
+      u32[base + 35] = e.heapOffset;
+      let min: Vec3 = [Infinity, Infinity, Infinity];
+      let max: Vec3 = [-Infinity, -Infinity, -Infinity];
+      for (let c = 0; c < 8; c++) {
+        const p = transformPoint(model, [c & 1 ? e.volume.sx : 0, c & 2 ? e.volume.sy : 0, c & 4 ? e.volume.sz : 0]);
+        min = [Math.min(min[0], p[0]), Math.min(min[1], p[1]), Math.min(min[2], p[2])];
+        max = [Math.max(max[0], p[0]), Math.max(max[1], p[1]), Math.max(max[2], p[2])];
+      }
+      f32.set([...min, e.flags], base + 36);
+      f32.set([...max, e.volume.voxelSizeM], base + 40);
+      draws.push({ meshId: e.meshId, tableIndex: row, castsShadowMap: (e.flags & ENTITY_FLAG_CASTS) !== 0 });
+      row++;
+    }
+    this.frame[FRAME.frameInfo + 1] = row;
+    if (this.heapDirtyEnd > 0 || this.heapReallocated) {
+      this.backend.uploadEntityHeap(this.heap, this.heapDirtyStart === Infinity ? 0 : this.heapDirtyStart, this.heapDirtyEnd, this.heapReallocated);
+      this.heapDirtyStart = Number.POSITIVE_INFINITY;
+      this.heapDirtyEnd = 0;
+      this.heapReallocated = false;
+    }
+    // Debris
+    const D = this.debrisData;
+    const count = Math.min(this.debris.length, MAX_DEBRIS);
+    for (let i = 0; i < count; i++) {
+      const d = this.debris[i];
+      const o = i * DEBRIS_FLOATS;
+      D[o] = d.p[0]; D[o + 1] = d.p[1]; D[o + 2] = d.p[2]; D[o + 3] = d.size;
+      D[o + 4] = d.q[0]; D[o + 5] = d.q[1]; D[o + 6] = d.q[2]; D[o + 7] = d.q[3];
+      D[o + 8] = d.mat; D[o + 9] = 0; D[o + 10] = 0; D[o + 11] = 0;
+    }
+    const visible = this.frustumRegions(viewProj);
+    this.statsState.visibleRegions = visible.length;
+    const shadowRegions: number[] = [];
+    const reach = SHADOW_MAP_HALF_EXTENT_M * 1.6;
+    for (let r = 0; r < REGION_COUNT; r++) {
+      if (!this.meshes.regionMeshes[r]) continue;
+      const cx = (this.regionBounds[r * 6] + this.regionBounds[r * 6 + 3]) / 2;
+      const cz = (this.regionBounds[r * 6 + 2] + this.regionBounds[r * 6 + 5]) / 2;
+      if (Math.hypot(cx - this.camPos[0], cz - this.camPos[2]) < reach) shadowRegions.push(r);
+    }
+    this.backend.render({
+      frame: this.frame,
+      entityTable: this.entityTable,
+      entityCount: row,
+      entityDraws: draws,
+      visibleRegions: visible,
+      shadowRegions,
+      debris: D,
+      debrisCount: count,
+      drawWires: this.wiresUploaded,
+    });
+    this.prevViewProj = viewProj;
+    this.prevCamPos = [...this.camPos] as Vec3;
+    this.frameIndex++;
+    this.resetHistoryNext = false;
+  }
+
+  finish(): Promise<void> {
+    return this.backend.finish();
+  }
+
+  stats(): RendererStats {
+    return {
+      backend: this.backend.kind,
+      backendDescription: this.backend.description,
+      solidVoxels: this.world?.solidVoxelCount ?? 0,
+      allocatedChunks: this.world?.allocatedChunkCount ?? 0,
+      quads: this.meshes.totalQuads,
+      occupancyBytes: this.occupancy.usedSlots * 194 * 4 + this.occupancy.table.byteLength + this.occupancy.chunkAlbedo.byteLength,
+      occupancySlots: this.occupancy.usedSlots,
+      lastChunkRebuildMs: this.statsState.lastChunkRebuildMs,
+      lastChunksRebuilt: this.statsState.lastChunksRebuilt,
+      lastOccupancyUpdateMs: this.statsState.lastOccupancyUpdateMs,
+      lastOccupancyChunks: this.statsState.lastOccupancyChunks,
+      initialMeshMs: this.statsState.initialMeshMs,
+      initialOccupancyMs: this.statsState.initialOccupancyMs,
+      gpuFrameMs: this.backend.gpuFrameMs(),
+      entities: this.entities.size,
+      entitiesOverBudget: this.statsState.entitiesOverBudget,
+      debris: this.debris.length,
+      visibleRegions: this.statsState.visibleRegions,
+    };
+  }
+
+  dispose(): void {
+    this.backend.dispose();
+  }
+
+  /** Material lookup passthrough for tools. */
+  static materialName(mat: number): string {
+    return materialSpec(mat).name;
+  }
+}
+
+function normalizeQuat(q: Quat): Quat {
+  const l = Math.hypot(q[0], q[1], q[2], q[3]) || 1;
+  return [q[0] / l, q[1] / l, q[2] / l, q[3] / l];
+}
+
+export { quatRotate };

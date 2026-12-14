@@ -1,0 +1,310 @@
+/**
+ * Greedy voxel mesher with hidden-face culling, per-corner ambient-occlusion baking, AO-aware
+ * diagonal flipping, and material/emissive packing.
+ *
+ * Packed vertex (2 x u32, 4 vertices per quad, drawn with a shared quad index buffer):
+ *   word0 = x | y << 10 | z << 19 | normalId << 29        (voxel-corner coordinates, y < 512)
+ *   word1 = voxelByte (material | scorch flag) | ao << 8   (ao 0 = fully occluded .. 3 = open)
+ * normalId: 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z.
+ */
+import {
+  CHUNK_DIM,
+  CHUNK_MASK,
+  CHUNK_SHIFT,
+  CHUNKS_X,
+  CHUNKS_Y,
+  CHUNKS_Z,
+  chunkCoordsOf,
+  chunkIndexOf,
+  type VoxelWorld,
+} from './world';
+import type { VoxelVolume } from './sculpt';
+
+export const WORDS_PER_VERTEX = 2;
+export const VERTICES_PER_QUAD = 4;
+export const WORDS_PER_QUAD = WORDS_PER_VERTEX * VERTICES_PER_QUAD;
+
+/** Region = 4x4x4 chunks (12.8 m cube) batched into one draw. */
+export const REGION_CHUNKS = 4;
+export const REGIONS_X = Math.ceil(CHUNKS_X / REGION_CHUNKS);
+export const REGIONS_Y = Math.ceil(CHUNKS_Y / REGION_CHUNKS);
+export const REGIONS_Z = Math.ceil(CHUNKS_Z / REGION_CHUNKS);
+export const REGION_COUNT = REGIONS_X * REGIONS_Y * REGIONS_Z;
+
+export const regionIndexOf = (rx: number, ry: number, rz: number): number => rx + REGIONS_X * (ry + REGIONS_Y * rz);
+export const regionOfChunk = (chunkIndex: number): number => {
+  const [cx, cy, cz] = chunkCoordsOf(chunkIndex);
+  return regionIndexOf(cx >> 2, cy >> 2, cz >> 2);
+};
+export const regionCoordsOf = (index: number): [number, number, number] => {
+  const rx = index % REGIONS_X;
+  const rest = (index - rx) / REGIONS_X;
+  const ry = rest % REGIONS_Y;
+  const rz = (rest - ry) / REGIONS_Y;
+  return [rx, ry, rz];
+};
+
+class QuadWriter {
+  words: Uint32Array;
+  length = 0;
+  constructor(initialQuads = 256) {
+    this.words = new Uint32Array(initialQuads * WORDS_PER_QUAD);
+  }
+  reset(): void {
+    this.length = 0;
+  }
+  ensure(extraWords: number): void {
+    if (this.length + extraWords <= this.words.length) return;
+    let cap = this.words.length * 2;
+    while (cap < this.length + extraWords) cap *= 2;
+    const next = new Uint32Array(cap);
+    next.set(this.words.subarray(0, this.length));
+    this.words = next;
+  }
+  push(w0: number, w1: number): void {
+    this.words[this.length++] = w0 >>> 0;
+    this.words[this.length++] = w1 >>> 0;
+  }
+  snapshot(): Uint32Array {
+    return this.words.slice(0, this.length);
+  }
+}
+
+const vertexAo = (side1: number, side2: number, corner: number): number =>
+  side1 && side2 ? 0 : 3 - (side1 + side2 + corner);
+
+let maskScratch = new Int32Array(64 * 64);
+
+/**
+ * Greedy-mesh a padded dense grid P of size (sx+2)(sy+2)(sz+2), index (x+1) + px*((y+1) + py*(z+1)).
+ * (ox, oy, oz) is added to every emitted vertex coordinate.
+ */
+export function greedyMeshPadded(
+  P: Uint8Array,
+  sx: number,
+  sy: number,
+  sz: number,
+  ox: number,
+  oy: number,
+  oz: number,
+  out: QuadWriter,
+): void {
+  const px = sx + 2;
+  const py = sy + 2;
+  const dims = [sx, sy, sz];
+  const strides = [1, px, px * py];
+  const pos = [0, 0, 0];
+  const corner = [0, 0, 0];
+  for (let d = 0; d < 3; d++) {
+    const u = (d + 1) % 3;
+    const v = (d + 2) % 3;
+    const du = dims[u];
+    const dv = dims[v];
+    const su = strides[u];
+    const sv = strides[v];
+    if (maskScratch.length < du * dv) maskScratch = new Int32Array(du * dv);
+    const mask = maskScratch;
+    for (let sign = 1; sign >= -1; sign -= 2) {
+      const normalId = d * 2 + (sign > 0 ? 0 : 1);
+      const nOff = strides[d] * sign;
+      for (let s = 0; s < dims[d]; s++) {
+        // Build the face mask for this slice.
+        let n = 0;
+        let any = false;
+        pos[d] = s;
+        for (let iv = 0; iv < dv; iv++) {
+          pos[v] = iv;
+          for (let iu = 0; iu < du; iu++) {
+            pos[u] = iu;
+            const idx = pos[0] + 1 + (pos[1] + 1) * strides[1] + (pos[2] + 1) * strides[2];
+            const a = P[idx];
+            const b = idx + nOff;
+            if (a === 0 || P[b] !== 0) {
+              mask[n++] = 0;
+              continue;
+            }
+            const smu = P[b - su] !== 0 ? 1 : 0;
+            const spu = P[b + su] !== 0 ? 1 : 0;
+            const smv = P[b - sv] !== 0 ? 1 : 0;
+            const spv = P[b + sv] !== 0 ? 1 : 0;
+            const cmm = P[b - su - sv] !== 0 ? 1 : 0;
+            const cpm = P[b + su - sv] !== 0 ? 1 : 0;
+            const cpp = P[b + su + sv] !== 0 ? 1 : 0;
+            const cmp = P[b - su + sv] !== 0 ? 1 : 0;
+            const ao0 = vertexAo(smu, smv, cmm);
+            const ao1 = vertexAo(spu, smv, cpm);
+            const ao2 = vertexAo(spu, spv, cpp);
+            const ao3 = vertexAo(smu, spv, cmp);
+            mask[n++] = a | (ao0 << 8) | (ao1 << 10) | (ao2 << 12) | (ao3 << 14);
+            any = true;
+          }
+        }
+        if (!any) continue;
+        // Greedy merge identical keys into rectangles.
+        const plane = s + (sign > 0 ? 1 : 0);
+        for (let iv = 0; iv < dv; iv++) {
+          for (let iu = 0; iu < du; ) {
+            const key = mask[iu + iv * du];
+            if (key === 0) {
+              iu++;
+              continue;
+            }
+            let w = 1;
+            while (iu + w < du && mask[iu + w + iv * du] === key) w++;
+            let h = 1;
+            outer: while (iv + h < dv) {
+              for (let k = 0; k < w; k++) if (mask[iu + k + (iv + h) * du] !== key) break outer;
+              h++;
+            }
+            for (let hh = 0; hh < h; hh++) for (let k = 0; k < w; k++) mask[iu + k + (iv + hh) * du] = 0;
+            const mat = key & 0xff;
+            const ao = [(key >> 8) & 3, (key >> 10) & 3, (key >> 12) & 3, (key >> 14) & 3];
+            // Corners in (u, v): c0 (iu, iv), c1 (iu+w, iv), c2 (iu+w, iv+h), c3 (iu, iv+h)
+            const cu = [iu, iu + w, iu + w, iu];
+            const cv = [iv, iv, iv + h, iv + h];
+            let order = sign > 0 ? [0, 1, 2, 3] : [0, 3, 2, 1];
+            if (ao[order[0]] + ao[order[2]] < ao[order[1]] + ao[order[3]]) order = [order[1], order[2], order[3], order[0]];
+            out.ensure(WORDS_PER_QUAD);
+            for (let c = 0; c < 4; c++) {
+              const ci = order[c];
+              corner[d] = plane;
+              corner[u] = cu[ci];
+              corner[v] = cv[ci];
+              const x = corner[0] + ox;
+              const y = corner[1] + oy;
+              const z = corner[2] + oz;
+              out.push(x | (y << 10) | (z << 19) | (normalId << 29), mat | (ao[ci] << 8));
+            }
+            iu += w;
+          }
+        }
+      }
+    }
+  }
+}
+
+const PADDED_CHUNK = CHUNK_DIM + 2;
+const paddedScratch = new Uint8Array(PADDED_CHUNK * PADDED_CHUNK * PADDED_CHUNK);
+const chunkWriter = new QuadWriter(4096);
+
+/** Mesh one world chunk (with neighbour-aware culling and AO). Returns packed vertex words. */
+export function meshWorldChunk(world: VoxelWorld, chunkIndex: number): Uint32Array {
+  const chunk = world.chunkAt(chunkIndex);
+  if (!chunk || chunk.solidCount === 0) return new Uint32Array(0);
+  const [cx, cy, cz] = chunkCoordsOf(chunkIndex);
+  const P = paddedScratch;
+  P.fill(0);
+  const bx = cx << CHUNK_SHIFT;
+  const by = cy << CHUNK_SHIFT;
+  const bz = cz << CHUNK_SHIFT;
+  // Interior copy.
+  const src = chunk.voxels;
+  for (let z = 0; z < CHUNK_DIM; z++)
+    for (let y = 0; y < CHUNK_DIM; y++) {
+      const s = CHUNK_DIM * (y + CHUNK_DIM * z);
+      const t = 1 + PADDED_CHUNK * (y + 1 + PADDED_CHUNK * (z + 1));
+      P.set(src.subarray(s, s + CHUNK_DIM), t);
+    }
+  // Border shell from neighbours.
+  for (let z = -1; z <= CHUNK_DIM; z++)
+    for (let y = -1; y <= CHUNK_DIM; y++)
+      for (let x = -1; x <= CHUNK_DIM; x++) {
+        if (x >= 0 && x < CHUNK_DIM && y >= 0 && y < CHUNK_DIM && z >= 0 && z < CHUNK_DIM) continue;
+        const value = world.get(bx + x, by + y, bz + z);
+        if (value !== 0) P[x + 1 + PADDED_CHUNK * (y + 1 + PADDED_CHUNK * (z + 1))] = value;
+      }
+  chunkWriter.reset();
+  greedyMeshPadded(P, CHUNK_DIM, CHUNK_DIM, CHUNK_DIM, bx, by, bz, chunkWriter);
+  return chunkWriter.snapshot();
+}
+
+/** Mesh a dense local volume (entity / island / viewmodel) in local voxel coordinates. */
+export function meshVolume(volume: VoxelVolume): Uint32Array {
+  const { sx, sy, sz } = volume;
+  if (sx > 1023 || sy > 511 || sz > 1023) throw new Error(`volume too large to pack: ${sx}x${sy}x${sz}`);
+  const px = sx + 2;
+  const py = sy + 2;
+  const P = new Uint8Array(px * py * (sz + 2));
+  for (let z = 0; z < sz; z++)
+    for (let y = 0; y < sy; y++) {
+      const s = sx * (y + sy * z);
+      P.set(volume.data.subarray(s, s + sx), 1 + px * (y + 1 + py * (z + 1)));
+    }
+  const writer = new QuadWriter(1024);
+  greedyMeshPadded(P, sx, sy, sz, 0, 0, 0, writer);
+  return writer.snapshot();
+}
+
+export interface MeshRebuildStats {
+  chunksMeshed: number;
+  regionsRebuilt: number;
+  ms: number;
+  quads: number;
+}
+
+/** Caches per-chunk meshes and concatenates them into 4x4x4-chunk region batches. */
+export class WorldMeshCache {
+  readonly chunkMeshes = new Map<number, Uint32Array>();
+  readonly regionMeshes: (Uint32Array | undefined)[] = new Array(REGION_COUNT);
+  readonly regionVersion = new Uint32Array(REGION_COUNT);
+  private readonly regionChunks: Set<number>[] = Array.from({ length: REGION_COUNT }, () => new Set<number>());
+  totalQuads = 0;
+
+  /** Re-mesh the given chunks and rebuild their regions. */
+  rebuild(world: VoxelWorld, chunkIndices: Iterable<number>): MeshRebuildStats {
+    const t0 = performance.now();
+    const touchedRegions = new Set<number>();
+    let meshed = 0;
+    for (const ci of chunkIndices) {
+      const words = meshWorldChunk(world, ci);
+      const previous = this.chunkMeshes.get(ci);
+      if (previous) this.totalQuads -= previous.length / WORDS_PER_QUAD;
+      const region = regionOfChunk(ci);
+      if (words.length > 0) {
+        this.chunkMeshes.set(ci, words);
+        this.regionChunks[region].add(ci);
+        this.totalQuads += words.length / WORDS_PER_QUAD;
+      } else {
+        this.chunkMeshes.delete(ci);
+        this.regionChunks[region].delete(ci);
+      }
+      touchedRegions.add(region);
+      meshed++;
+    }
+    for (const region of touchedRegions) {
+      let total = 0;
+      for (const ci of this.regionChunks[region]) total += this.chunkMeshes.get(ci)!.length;
+      if (total === 0) {
+        this.regionMeshes[region] = undefined;
+      } else {
+        const merged = new Uint32Array(total);
+        let offset = 0;
+        for (const ci of this.regionChunks[region]) {
+          const m = this.chunkMeshes.get(ci)!;
+          merged.set(m, offset);
+          offset += m.length;
+        }
+        this.regionMeshes[region] = merged;
+      }
+      this.regionVersion[region]++;
+    }
+    return { chunksMeshed: meshed, regionsRebuilt: touchedRegions.size, ms: performance.now() - t0, quads: this.totalQuads };
+  }
+
+  /** Mesh every allocated chunk of the world. */
+  rebuildAll(world: VoxelWorld): MeshRebuildStats {
+    const all: number[] = [];
+    for (let i = 0; i < world.chunks.length; i++) if (world.chunks[i]) all.push(i);
+    world.dirtyChunks.clear();
+    return this.rebuild(world, all);
+  }
+
+  /** World-space AABB (voxel units) of a region. */
+  static regionBoundsVoxels(region: number): [number, number, number, number, number, number] {
+    const [rx, ry, rz] = regionCoordsOf(region);
+    const s = REGION_CHUNKS * CHUNK_DIM;
+    return [rx * s, ry * s, rz * s, (rx + 1) * s, (ry + 1) * s, (rz + 1) * s];
+  }
+}
+
+export { chunkIndexOf, CHUNK_MASK };
