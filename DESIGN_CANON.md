@@ -8,23 +8,33 @@
 
 ## 1. Visual & World Identity (Non-Negotiable)
 
-- **100% uniform micro-voxel geometry** across architecture, vehicles, street furniture, trees, ragdolls, and first-person tools — paired with **photoreal client-side golden-hour ray-traced lighting** (warm 23° backlit California sunset, volumetric bay-fog god rays, baked voxel crevice occlusion, wet rail specular reflections, and future 1 MB 3D voxel occupancy bitgrid dynamic GI).
+- **True 3D micro-voxel geometry (`~20 cm`, Teardown + VisDev 1 & 2 style)**: every building, porch, stair, gabled roof, bay window, interior timber stud, vehicle, street prop, ragdoll, and tool is built from real ~20 cm 3D micro-voxels (NOT 2D voxel textures painted on flat slabs). Explosions carve jagged brick-by-brick craters exposing interior studs and allowing dynamic sunlight to stream straight through freshly blasted holes.
+- **WebGPU-First Real-Time Voxel Raytracing + 3D Occupancy GI (with WebGL2 fallback)**: inspired by Tuxedo Labs' 3D occupancy shadow volume + sparse `8×8×8` voxel chunks, running real-time sun raytracing, dynamic multi-bounce GI, wet-rail reflections, and volumetric sun shafts on desktop/Apple Silicon GPUs inside `pages.dev`, automatically scaling down to WebGL2 voxel-GI fallback on phones and older browsers.
 - **Seamless Weather / Time-of-Day Cycle (`Control` <-> `A`)**: continuously and smoothly blends between crisp Pacific coastal afternoon (`Control` sky & key lighting) and warm golden-hour sunset (`A · Golden-Hour Teardown` low backlit amber sun, golden bay haze, and open marine shade), while keeping the `0.000%` cool/neon-blue weapon and VFX glow fix locked across the entire cycle.
-- **San Francisco Compressed Arena ("California St Hill -> Transamerica Plaza -> Embarcadero Bayfront")**:
-  - Steep downhill avenue with gleaming twin steel rails, Painted Ladies pastel Victorians lining both sides, tapered Transamerica Pyramid anchoring the plaza, Bay Bridge silhouette in coastal mist.
+- **Multi-Block San Francisco Vertical Slice ("Tight Hill Canyon -> Flanking Alleys -> Wide Waterfront Boulevard")**:
+  - Upper California St: tight, steep 18% Painted Ladies corridor matching `TARGET_VOXEL_SF_REFERENCE` and `VisDev 1` shoulder-to-shoulder with porches, stairs, awnings, overhead wires, and twin gleaming steel rails.
+  - Multi-block flanking network: cross-streets, back alleys, and rooftop grapple lanes for 1v1/2v2 flanking.
+  - Lower Transamerica Plaza -> Embarcadero Waterfront: opens into a wide-open grand boulevard and bayfront plaza around the tapered Transamerica Pyramid for massive grapple slingshots, vehicle throws, and whole-tower collapses into the bay.
   - **Hard optics rule:** zero OpenAI, Anthropic, or tech-company HQ offices/branding anywhere on the map.
-- **No ugly neon-blue sci-fi glow & no Gojo spatial slash**: every tool (`Rocket Launcher`, `Structural Winch`, `Gravity Sling`, `Portal Ring Projector`, `Cutter`, `Vortex`, `Orbital Strike`) shares the unified matte gunmetal + brushed brass + terracotta + warm-amber industrial look from `visdev_3`.
+- **No ugly neon-blue sci-fi glow & no Gojo spatial slash**: every tool shares the unified matte gunmetal + brushed brass + terracotta + warm-amber industrial look from `visdev_3`.
 
-## 2. Vehicles, Characters & Destruction Split
+## 2. Vehicles, Characters, Destruction & Combat Loop
 
 - **Live driving traffic**: vehicles actively drive up and down California Street (not static parked props).
 - **Hero vehicles**:
-  - **Cybercab** (replaces generic white robotaxi): sleek metallic gold/silver micro-voxel 2-door wedge autonomous coupe with full-width lightbar and accurate real-world proportions (from `research/references/`).
+  - **Cybercab** (replaces generic white robotaxi): sleek metallic gold/silver micro-voxel 2-door wedge autonomous coupe with full-width lightbar and accurate real-world proportions (`1,754 mm × 1,408 mm`, `research/references/cybercab_and_sf/USD1151323.png`).
   - **SF Cable Car** (`visdev_3` #05): vermilion-and-cream open-running-board cable car with synthesized brass bell (`760 / 1216 / 2074 Hz`).
 - **Ragdolls**: **yellow-and-black articulated crash-test dummies** (`visdev_3` #08) — comedic, unmistakable silhouette against dark wet asphalt, zero optics concerns.
-- **Explosions vs. Physics calibration**:
+- **Destruction persistence & game feel**:
   - **Explosions as close to reality as possible**: authentic blackbody fireball expansion -> rapid cooling into turbulent dark soot + sunlit dust plumes + shockwave condensation + realistic multi-layered blast audio (grounded in real demolition reference clips in `research/references/`).
-  - **Physics tuned on the fun side (*The Finals*-esque)**: punchy directional support-graph collapses, playful chain reactions, exaggerated crash-test dummy flights, weighty yet exhilarating chaos.
+  - **Physics tuned on the fun side (*The Finals*-esque)**: punchy directional support-graph collapses, reactive carvable volumetric smoke, real street craters that derail cable cars, playable rubble cover, exaggerated crash-test dummy flights.
+- **Physics-first KOs & Match Pacing**:
+  - Players have an HP/shield bar chipped by blasts/debris PLUS ragdoll knockback launches where wall-slams, collapsing Victorian/Cybercab crushes, or Embarcadero bay ring-outs score instant KOs.
+  - **Continuous escalating destruction**: first to 5 KOs (1v1) / 8 KOs (2v2); the city stays wrecked across the entire 2–3 minute match and resets clean on the next match (1-click Rematch).
+- **RIVALS-Style 2-Second 4-Slot Loadout Loop** (verified from `research/references/rivals_gameplay_loop/RIVALS_LOOP_SPEC.md`):
+  - Everything unlocked immediately, zero logins.
+  - On match start, a lightweight centered 4-slot picker (`Primary · Secondary · Melee · Utility`, plus universal Hold `V` Grapple) overlays the live first-person spawn view: clicking a tile fills the slot and advances in place with **zero confirmation button** (~2 seconds total).
+  - Between deaths/rounds, your last kit stays equipped automatically with an optional quick `[M] Switch Loadout` prompt (zero clicks to return to play). Solo Explore keeps all toys freely hot-swappable.
 
 ## 3. Apex Legends / Titanfall 2 Movement & Zero-SaaS Kinetic HUD
 
