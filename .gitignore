@@ -1,0 +1,13 @@
+node_modules/
+dist/
+Runs/
+artifacts/
+target/
+.wrangler/
+.DS_Store
+research/x_clips/**/*.mp4
+research/x_clips/**/*.wav
+research/web_clips/**/*.mp4
+research/web_clips/**/*.wav
+research/official_clips/**/*.mp4
+research/official_clips/**/*.wav

@@ -1,0 +1,319 @@
+[
+  {
+    "handle": "pogorskii",
+    "url": "https://x.com/pogorskii/status/2131723350430953921",
+    "kind": "standalone",
+    "note": "Reports lag on an RTX 4080 Super, a temporary lobby return before a win, simplified destruction and little challenge. The clip is shorter than the reported match timeline.",
+    "source": "x_clips/2131723350430953921.json",
+    "files": [
+      "x_clips/pogorskii/audio.wav",
+      "x_clips/pogorskii/contact_sheet.jpg",
+      "x_clips/pogorskii/frame_01.jpg",
+      "x_clips/pogorskii/frame_02.jpg",
+      "x_clips/pogorskii/frame_03.jpg",
+      "x_clips/pogorskii/frame_04.jpg",
+      "x_clips/pogorskii/frame_05.jpg",
+      "x_clips/pogorskii/frame_06.jpg",
+      "x_clips/pogorskii/frame_07.jpg",
+      "x_clips/pogorskii/frame_08.jpg",
+      "x_clips/pogorskii/frame_09.jpg",
+      "x_clips/pogorskii/frame_10.jpg",
+      "x_clips/pogorskii/frame_11.jpg",
+      "x_clips/pogorskii/frame_12.jpg",
+      "x_clips/pogorskii/frame_13.jpg",
+      "x_clips/pogorskii/frame_14.jpg",
+      "x_clips/pogorskii/frame_15.jpg",
+      "x_clips/pogorskii/frame_16.jpg",
+      "x_clips/pogorskii/levels.txt",
+      "x_clips/pogorskii/metadata.json",
+      "x_clips/pogorskii/recording.mp4"
+    ],
+    "media_url": "https://video.twimg.com/amplify_video/2131723206067105792/vid/avc1/1920x1002/11CTJC16-IzVDJl_.mp4?tag=29",
+    "duration_seconds": 80.2,
+    "resolution": [
+      1920,
+      1002
+    ],
+    "fps": 30.0,
+    "audio": {
+      "mean_dbfs": -23.0,
+      "max_dbfs": -8.6,
+      "full_scale_samples": 0,
+      "absolute_peak_pcm16": 12170
+    }
+  },
+  {
+    "handle": "KittyCrew87",
+    "url": "https://x.com/KittyCrew87/status/2132217811627913566",
+    "kind": "reply",
+    "note": "Reports poor performance on iPhone 17 Pro Max.",
+    "source": "x_clips/2132217811627913566.json",
+    "files": [
+      "x_clips/KittyCrew87/audio.wav",
+      "x_clips/KittyCrew87/contact_sheet.jpg",
+      "x_clips/KittyCrew87/frame_01.jpg",
+      "x_clips/KittyCrew87/frame_02.jpg",
+      "x_clips/KittyCrew87/frame_03.jpg",
+      "x_clips/KittyCrew87/frame_04.jpg",
+      "x_clips/KittyCrew87/frame_05.jpg",
+      "x_clips/KittyCrew87/frame_06.jpg",
+      "x_clips/KittyCrew87/frame_07.jpg",
+      "x_clips/KittyCrew87/frame_08.jpg",
+      "x_clips/KittyCrew87/frame_09.jpg",
+      "x_clips/KittyCrew87/frame_10.jpg",
+      "x_clips/KittyCrew87/frame_11.jpg",
+      "x_clips/KittyCrew87/frame_12.jpg",
+      "x_clips/KittyCrew87/frame_13.jpg",
+      "x_clips/KittyCrew87/frame_14.jpg",
+      "x_clips/KittyCrew87/frame_15.jpg",
+      "x_clips/KittyCrew87/frame_16.jpg",
+      "x_clips/KittyCrew87/levels.txt",
+      "x_clips/KittyCrew87/metadata.json",
+      "x_clips/KittyCrew87/recording.mp4"
+    ],
+    "media_url": "https://video.twimg.com/amplify_video/2132217538255663104/vid/avc1/1320x2868/Tv46lFlZuxsLnNRw.mp4?tag=29",
+    "duration_seconds": 76.29,
+    "resolution": [
+      1320,
+      2868
+    ],
+    "fps": 56.52192905818627,
+    "audio": {
+      "mean_dbfs": -91.0,
+      "max_dbfs": -91.0,
+      "full_scale_samples": 0,
+      "absolute_peak_pcm16": 0
+    }
+  },
+  {
+    "handle": "CocoLoc79375202",
+    "url": "https://x.com/CocoLoc79375202/status/2131723467993047228",
+    "kind": "reply",
+    "note": "Estimates 5 to 10 seconds of solo lag. No device given.",
+    "source": "x_clips/2131723467993047228.json"
+  },
+  {
+    "handle": "FreeLeeValuers",
+    "url": "https://x.com/FreeLeeValuers/status/2131716954733900194",
+    "kind": "reply",
+    "note": "Mentions rapid iPhone crashes in a general complaint. Exact timing and applicability uncertain.",
+    "source": "x_clips/2131716954733900194.json"
+  },
+  {
+    "handle": "Dhruv_0K",
+    "url": "https://x.com/Dhruv_0K/status/2131611246386721105",
+    "kind": "reply",
+    "note": "Requests performance improvements without device details.",
+    "source": "x_clips/2131611246386721105.json"
+  },
+  {
+    "handle": "xrayv8",
+    "url": "https://x.com/xrayv8/status/2132265653705068646",
+    "kind": "quote",
+    "note": "Reports that rapidly alternating slots 1 and 4 while clicking bypasses cooldowns. Cause unverified.",
+    "source": "x_clips/2132265653705068646.json"
+  },
+  {
+    "handle": "teortaxesTex",
+    "url": "https://x.com/teortaxesTex/status/2131834514574131555",
+    "kind": "quote",
+    "note": "Says destruction feels artificial after playing.",
+    "source": "x_clips/2131834514574131555.json"
+  },
+  {
+    "handle": "tj_littlejohn",
+    "url": "https://x.com/tj_littlejohn/status/2131826363091091656",
+    "kind": "reply",
+    "note": "Mentions a white car atop rubble. Possibly sarcastic. Check object support before treating as a defect.",
+    "source": "x_clips/2131826363091091656.json"
+  },
+  {
+    "handle": "MarlonEttinger",
+    "url": "https://x.com/MarlonEttinger/status/2132288321191850487",
+    "kind": "quote",
+    "note": "Estimates three to five minutes of play value.",
+    "source": "x_clips/2132288321191850487.json"
+  },
+  {
+    "handle": "SquidHackerCity",
+    "url": "https://x.com/SquidHackerCity/status/2132235511783686437",
+    "kind": "reply",
+    "note": "Enjoyed playing but wanted more depth.",
+    "source": "x_clips/2132235511783686437.json"
+  },
+  {
+    "handle": "AlphaByPablo",
+    "url": "https://x.com/AlphaByPablo/status/2132047661528138151",
+    "kind": "standalone",
+    "note": "Praises instant browser access, the dam flood and rebuild options.",
+    "source": "x_clips/2132047661528138151.json",
+    "files": [
+      "x_clips/AlphaByPablo/contact_sheet.jpg",
+      "x_clips/AlphaByPablo/frame_01.jpg",
+      "x_clips/AlphaByPablo/frame_02.jpg",
+      "x_clips/AlphaByPablo/frame_03.jpg",
+      "x_clips/AlphaByPablo/frame_04.jpg",
+      "x_clips/AlphaByPablo/frame_05.jpg",
+      "x_clips/AlphaByPablo/frame_06.jpg",
+      "x_clips/AlphaByPablo/frame_07.jpg",
+      "x_clips/AlphaByPablo/frame_08.jpg",
+      "x_clips/AlphaByPablo/frame_09.jpg",
+      "x_clips/AlphaByPablo/frame_10.jpg",
+      "x_clips/AlphaByPablo/frame_11.jpg",
+      "x_clips/AlphaByPablo/frame_12.jpg",
+      "x_clips/AlphaByPablo/frame_13.jpg",
+      "x_clips/AlphaByPablo/frame_14.jpg",
+      "x_clips/AlphaByPablo/frame_15.jpg",
+      "x_clips/AlphaByPablo/frame_16.jpg",
+      "x_clips/AlphaByPablo/metadata.json",
+      "x_clips/AlphaByPablo/recording.mp4"
+    ],
+    "media_url": "https://video.twimg.com/amplify_video/2132046895308566528/vid/avc1/1512x720/Mt7ZwqHlj1tM71Co.mp4?tag=14",
+    "duration_seconds": 52.066667,
+    "resolution": [
+      1512,
+      720
+    ],
+    "fps": 30.0,
+    "audio": null
+  },
+  {
+    "handle": "indigox",
+    "url": "https://x.com/indigox/status/2131501771940069657",
+    "kind": "standalone",
+    "note": "Praises modeling detail and satisfying destruction (translated from Chinese).",
+    "source": "x_clips/2131501771940069657.json",
+    "files": [
+      "x_clips/indigox/audio.wav",
+      "x_clips/indigox/contact_sheet.jpg",
+      "x_clips/indigox/frame_01.jpg",
+      "x_clips/indigox/frame_02.jpg",
+      "x_clips/indigox/frame_03.jpg",
+      "x_clips/indigox/frame_04.jpg",
+      "x_clips/indigox/frame_05.jpg",
+      "x_clips/indigox/frame_06.jpg",
+      "x_clips/indigox/frame_07.jpg",
+      "x_clips/indigox/frame_08.jpg",
+      "x_clips/indigox/frame_09.jpg",
+      "x_clips/indigox/frame_10.jpg",
+      "x_clips/indigox/frame_11.jpg",
+      "x_clips/indigox/frame_12.jpg",
+      "x_clips/indigox/frame_13.jpg",
+      "x_clips/indigox/frame_14.jpg",
+      "x_clips/indigox/frame_15.jpg",
+      "x_clips/indigox/frame_16.jpg",
+      "x_clips/indigox/levels.txt",
+      "x_clips/indigox/metadata.json",
+      "x_clips/indigox/recording.mp4"
+    ],
+    "media_url": "https://video.twimg.com/amplify_video/2131501313129164800/vid/avc1/1302x1730/8l1ixQL0i-PBNE_X.mp4?tag=29",
+    "duration_seconds": 106.98,
+    "resolution": [
+      1302,
+      1730
+    ],
+    "fps": 30.02384328881547,
+    "audio": {
+      "mean_dbfs": -41.7,
+      "max_dbfs": -15.0,
+      "full_scale_samples": 0,
+      "absolute_peak_pcm16": 5811
+    }
+  },
+  {
+    "handle": "Vincentcqjt",
+    "url": "https://x.com/Vincentcqjt/status/2131545253442437568",
+    "kind": "standalone",
+    "note": "Praises visuals and explosions (translated from Chinese). Reuses the launch video.",
+    "source": "x_clips/2131545253442437568.json"
+  },
+  {
+    "handle": "NotInYourFeed",
+    "url": "https://x.com/NotInYourFeed/status/2132260529737809978",
+    "kind": "standalone",
+    "note": "Praises easy access and tool variety but questions retention. Reuses @AlphaByPablo footage.",
+    "source": "x_clips/2132260529737809978.json"
+  },
+  {
+    "handle": "NovazTech",
+    "url": "https://x.com/NovazTech/status/2132215962598310336",
+    "kind": "standalone",
+    "note": "Calls the graphics unreal. Tone uncertain without image review.",
+    "source": "x_clips/2132215962598310336.json",
+    "files": [
+      "x_clips/NovazTech/image.jpg"
+    ],
+    "media_url": "https://pbs.twimg.com/media/HZcnEcpWMAAf7Vs.jpg?name=orig"
+  },
+  {
+    "handle": "iansmithusa",
+    "url": "https://x.com/iansmithusa/status/2131687721781305575",
+    "kind": "standalone",
+    "note": "Praises the demo and shares a modified version. Exclude from baseline testing.",
+    "source": "x_clips/2131687721781305575.json",
+    "files": [
+      "x_clips/iansmithusa/audio.wav",
+      "x_clips/iansmithusa/contact_sheet.jpg",
+      "x_clips/iansmithusa/frame_01.jpg",
+      "x_clips/iansmithusa/frame_02.jpg",
+      "x_clips/iansmithusa/frame_03.jpg",
+      "x_clips/iansmithusa/frame_04.jpg",
+      "x_clips/iansmithusa/frame_05.jpg",
+      "x_clips/iansmithusa/frame_06.jpg",
+      "x_clips/iansmithusa/frame_07.jpg",
+      "x_clips/iansmithusa/frame_08.jpg",
+      "x_clips/iansmithusa/frame_09.jpg",
+      "x_clips/iansmithusa/frame_10.jpg",
+      "x_clips/iansmithusa/frame_11.jpg",
+      "x_clips/iansmithusa/frame_12.jpg",
+      "x_clips/iansmithusa/frame_13.jpg",
+      "x_clips/iansmithusa/frame_14.jpg",
+      "x_clips/iansmithusa/frame_15.jpg",
+      "x_clips/iansmithusa/frame_16.jpg",
+      "x_clips/iansmithusa/levels.txt",
+      "x_clips/iansmithusa/metadata.json",
+      "x_clips/iansmithusa/recording.mp4"
+    ],
+    "media_url": "https://video.twimg.com/amplify_video/2131687318939398145/vid/avc1/1280x720/uAeG4VXHtahRFwgl.mp4?tag=14",
+    "duration_seconds": 100.633333,
+    "resolution": [
+      1280,
+      720
+    ],
+    "fps": 60.0,
+    "audio": {
+      "mean_dbfs": -27.4,
+      "max_dbfs": -8.2,
+      "full_scale_samples": 0,
+      "absolute_peak_pcm16": 12681
+    }
+  },
+  {
+    "handle": "LiuZiyu1",
+    "url": "https://x.com/LiuZiyu1/status/2131809586877472977",
+    "kind": "reply",
+    "note": "Mentions a separate Opus project. Attachment excluded as unrelated.",
+    "source": "x_clips/2131809586877472977.json"
+  },
+  {
+    "handle": "AviatorJordan",
+    "url": "https://x.com/AviatorJordan/status/2132279130368463106",
+    "kind": "reply",
+    "note": "Compares favorably to GTA VI. Possible sarcasm.",
+    "source": "x_clips/2132279130368463106.json"
+  },
+  {
+    "handle": "alienpriors",
+    "url": "https://x.com/alienpriors/status/2132291130972660110",
+    "kind": "reply",
+    "note": "General enthusiasm.",
+    "source": "x_clips/2132291130972660110.json"
+  },
+  {
+    "handle": "steverockan",
+    "url": "https://x.com/steverockan/status/2132266453063631104",
+    "kind": "reply",
+    "note": "Positive reaction to the claimed one-shot build.",
+    "source": "x_clips/2132266453063631104.json"
+  }
+]

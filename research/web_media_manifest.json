@@ -1,0 +1,68 @@
+[
+  {
+    "path": "web_clips/city_collapse.mp4",
+    "source": "https://www.youtube.com/watch?v=YSTMONsqac4&t=180s",
+    "author": "NotTheAverageGamerz",
+    "upload_date": "20261213",
+    "start_seconds": 180,
+    "end_seconds": 204,
+    "inspection": "Dense debris and dust beside buildings",
+    "mean_volume_dBFS": -18.7,
+    "max_volume_dBFS": 0.0
+  },
+  {
+    "path": "web_clips/dam_water.mp4",
+    "source": "https://www.youtube.com/watch?v=YSTMONsqac4&t=245s",
+    "author": "NotTheAverageGamerz",
+    "upload_date": "20261213",
+    "start_seconds": 245,
+    "end_seconds": 269,
+    "inspection": "Waterline and partially submerged view",
+    "mean_volume_dBFS": -16.7,
+    "max_volume_dBFS": 0.0
+  },
+  {
+    "path": "web_clips/street_driving.mp4",
+    "source": "https://www.youtube.com/watch?v=YSTMONsqac4&t=480s",
+    "author": "NotTheAverageGamerz",
+    "upload_date": "20261213",
+    "start_seconds": 480,
+    "end_seconds": 504,
+    "inspection": "Third-person car and street geometry",
+    "mean_volume_dBFS": -16.3,
+    "max_volume_dBFS": 0.0
+  },
+  {
+    "path": "web_clips/winch_chapter.mp4",
+    "source": "https://www.youtube.com/watch?v=Z2BXd8CsTGI&t=240s",
+    "author": "offmylawn",
+    "upload_date": "20261213",
+    "start_seconds": 240,
+    "end_seconds": 264,
+    "inspection": "Uploader labels this chapter a winch split. Inspect attachment and separation.",
+    "mean_volume_dBFS": -21.8,
+    "max_volume_dBFS": -1.5
+  },
+  {
+    "path": "web_clips/construction_site.mp4",
+    "source": "https://www.youtube.com/watch?v=Z2BXd8CsTGI&t=658s",
+    "author": "offmylawn",
+    "upload_date": "20261213",
+    "start_seconds": 658,
+    "end_seconds": 682,
+    "inspection": "Bulldozer and crane chapter. Inspect camera visibility.",
+    "mean_volume_dBFS": -21.1,
+    "max_volume_dBFS": -1.6
+  },
+  {
+    "path": "web_clips/phone_comparison.mp4",
+    "source": "https://www.youtube.com/watch?v=QGWNaB3tPwk&t=125s",
+    "author": "КАМИФЛЕКС",
+    "upload_date": "20261212",
+    "start_seconds": 125,
+    "end_seconds": 149,
+    "inspection": "Phone footage intercut with desktop gameplay",
+    "mean_volume_dBFS": -12.7,
+    "max_volume_dBFS": -0.5
+  }
+]
