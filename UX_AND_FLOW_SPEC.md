@@ -40,10 +40,34 @@
 
 ---
 
-## Beat 2: First-Time Footing & Onboarding [IN PROGRESS]
-*(Pending lock)*
+## Beat 2: Lobby Queue, Smart Fallback, Bot DDA & Fade-Once Hints [LOCKED]
 
-## Beat 3: Entering a Match & 2-Click Loadout Picker [PENDING]
+### Continuous One-Shot Lobby -> Queue -> Spawn Transition
+- Because the lobby runs inside the live 3D WebGPU micro-voxel engine (no pre-rendered video or Gaussian splat stitching), the entire entry is one continuous unbroken camera take:
+  1. **Lobby Idle:** Classic blank-face Hybrid III crash-test ragdoll draped limp backwards across the Cybercab windshield/hood.
+  2. **Queueing Starts (Click `▶ PLAY`):** The yellow `▶ PLAY` wedge transforms in place into a live queue bar (`MATCHING 1V1 · 0:04   [×]`, zero modal). Simultaneously, the limp ragdoll **twitches / jolts awake with a subtle comedic shudder** on the Cybercab hood (tiny active-ragdoll boot-up shake + mechanical relay click).
+  3. **Match Found:** Crisp cable-car bell chime. The ragdoll **flops clumsily off the Cybercab hood onto the wet asphalt**, scrambles upright, turns around downhill, and takes 2–3 goofy active-ragdoll steps as the camera swoops seamlessly into first person at your frozen California St spawn point.
+
+### Simple Queue + Fallback Ladder (No Warm-Up Arena)
+- **No playable warm-up map:** keep queueing simple, snappy, and right on the live 3D lobby screen.
+- **~10s Timeout Fallback Ladder:**
+  - In `2V2`: if no match pops after ~10s, an inline one-click prompt appears directly above the queue bar: `TRY 1V1` (switches straight into `1V1` queue).
+  - In `1V1`: if no opponent connects after ~10s, an inline one-click prompt offers `PLAY 1V BOT` so a visitor never hits a dead end.
+- **Bot Intelligence (1v Bot):** Lightweight local 60 Hz behavior tree + **dynamic difficulty adjustment (DDA)** tracking player hit rate, downhill slide speed, and KO margin to scale bot aim spread, grapple timing, and destruction traps smoothly to the player's skill level (zero cloud-LLM latency).
+
+### Contextual Onboarding ("Fade-Once Hints" — Visit #1 Only)
+- **Zero tutorial modal or "How to Play" wall of text.**
+- On visit #1 only (persisted in `localStorage`), **one tiny `B1 Downhill` ghost-key prompt** floats near bottom-center at a time and vanishes permanently the exact frame the player performs that action:
+  1. `[LMB] BLAST` -> fire once -> fades out forever.
+  2. `[C] SLIDE` -> downhill slide once -> fades out forever.
+  3. `[V] GRAPPLE` -> grapple once -> fades out forever.
+  4. `[2] GADGET` -> trigger gadget once -> fades out forever.
+- Returning players never see any fade-once hints; the `?` lobby icon (and `ESC -> CONTROLS`) shows the clean visual keyboard/mouse diagram anytime.
+
+---
+
+## Beat 3: Entering a Match & Loadout Picker (`1 · 2` + `LOCK IN`, 30s -> 5s) [IN PROGRESS]
+*(Interactive prototype under review: frozen live California St spawn, `1` Primary + `2` Gadget with 1-line micro-spec per weapon, explicit `LOCK IN` confirm button, 30s timer that snaps straight to 5s once all players lock in)*
 ## Beat 4: Moment-to-Moment Game Feel [PENDING]
 ## Beat 5: Mid-Match Combat HUD & Readability [PENDING]
 ## Beat 6: KO Flow, Round End & Rematch Loop [PENDING]
