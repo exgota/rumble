@@ -161,7 +161,8 @@ export class Simulation {
     if (part === this.city.ground) return;
     if (part.descriptor.kind === 'hazard') {
       if (damage > 0.28 && !this.fuses.has(part))
-        this.fuses.set(part, this.tick + 4 + Math.floor(this.city.random() * 6));
+        // Stagger secondary detonations 0.18-0.33 s apart so a cascade reads as a domino run.
+        this.fuses.set(part, this.tick + 11 + Math.floor(this.city.random() * 10));
       return;
     }
     if (part.detached || part.descriptor.kind !== 'building_chunk') return;
@@ -186,8 +187,8 @@ export class Simulation {
       strength,
       hazard ? 1100 : 250
     );
-    this.carve('explosion', center, center, radius * 0.62, 1.7);
-    this.carve('shockwave', center, center, radius, 1.25);
+    this.carve('explosion', center, center, radius * 0.7, 1.9);
+    this.carve('shockwave', center, center, radius * 1.35, 1.4);
     for (const part of this.city.parts) {
       const { kind, isSupportColumn } = part.descriptor;
       if (kind === 'static_ground' || kind === 'projectile') continue;
@@ -197,9 +198,12 @@ export class Simulation {
       const pressure = 1 - distance / radius;
       this.fracture(part, (pressure * strength) / (isSupportColumn ? 24 : 15));
       if (!part.body.isDynamic()) continue;
-      const speed = pressure * strength * (kind === 'ragdoll_part' ? 1.48 : kind === 'building_chunk' ? 0.62 : 1);
+      if (kind === 'ragdoll_part' || kind === 'vehicle') {
+        this.launch(part, delta, pressure * strength);
+        continue;
+      }
+      const speed = pressure * strength * (kind === 'building_chunk' ? 0.66 : 1);
       accelerate(part, scale(unit(add(delta, [0, 2.4, 0])), speed));
-      if (speed > 6) this.dollByPart.get(part)?.soften();
     }
     const offset = subtract(this.player.camera, center);
     const proximity = clamp(1 - length(offset) / radius);
@@ -210,6 +214,30 @@ export class Simulation {
       );
     }
     this.player.kick = [0, 0.12, clamp(radius / (length(offset) + 1)) * 0.25];
+  }
+
+  // Deliberately unrealistic: people and cars leave on a steep arc and tumble
+  // end over end about the horizontal axis across the blast direction. A chain
+  // of blasts tops the launch up to one cap instead of stacking past it.
+  private launch(part: Part, delta: Vec3, energy: number) {
+    const doll = this.dollByPart.get(part);
+    const outward = unit([delta[0], 0, delta[2]]);
+    const [lift, gain, cap, spin] = doll ? [1.5, 1.5, 26, 0.55] : [0.4, 0.85, 27, 0.22];
+    const speed = Math.min(cap, energy * gain);
+    const heading = unit(add(outward, [0, lift, 0]));
+    const [vx, vy, vz] = tuple(part.body.linvel());
+    const deficit = speed - (vx * heading[0] + vy * heading[1] + vz * heading[2]);
+    if (deficit <= 0) return;
+    accelerate(part, scale(heading, deficit));
+    // Keep stacked launches inside the camera's frame: about 12 m apex for people.
+    const velocity = tuple(part.body.linvel());
+    velocity[1] = Math.min(velocity[1], doll ? 21 : 15);
+    const total = length(velocity);
+    part.body.setLinvel(vector(total > cap * 1.15 ? scale(velocity, (cap * 1.15) / total) : velocity), true);
+    const angular = tuple(part.body.angvel());
+    const twist = doll ? (part === doll.torso ? 0.35 : -0.6) : 0.12;
+    part.body.setAngvel(vector(add(angular, scale([outward[2], twist, -outward[0]], deficit * spin))), true);
+    if (doll && speed > 6) doll.soften();
   }
 
   private rocket(direction: Vec3) {
@@ -252,7 +280,7 @@ export class Simulation {
           const target = this.city.byCollider.get(hit.collider.handle);
           if (target) this.fracture(target, 1);
         }
-        this.blast(point, 9.2, 43);
+        this.blast(point, 10.5, 46);
       }
     }
   }
@@ -309,6 +337,9 @@ export class Simulation {
         state.snapped = true;
         cable.snappedAt = this.tick;
         this.sound('winch_snap', state.anchorB, 1, 28, 1600);
+        // The snap whips the loaded section free instead of leaving it hanging.
+        for (const part of [a.part, b.part]) this.fracture(part, 1);
+        this.carve('shockwave', state.anchorA, state.anchorB, 2.4, 1.1);
       }
     }
   }
@@ -330,15 +361,20 @@ export class Simulation {
       const force = 1 - distance / field.radius;
       this.fracture(part, force * 0.048);
       if (!part.body.isDynamic()) continue;
-      const tangent: Vec3 = [delta[2], 1, -delta[0]];
+      // Hold debris on a swirling ring that floats above the core, not in one clump.
+      const inward = unit([delta[0], 0, delta[2]]);
+      const ring = Math.hypot(delta[0], delta[2]) - 3.5 - field.charge * 2.5;
+      const height = delta[1] + 2.5 + Math.sin(this.tick * 0.11 + part.id) * 0.8;
       const target = release
-        ? add(scale(direction, 35 + field.charge * 48), [0, 9, 0])
-        : add(scale(delta, 4), scale(unit(tangent), 10 + field.charge * 5));
-      accelerate(part, scale(subtract(target, part.linVel), release ? 0.5 + 0.5 * force : 0.16 * force));
+        ? add(scale(direction, 35 + field.charge * 52), [0, 11, 0])
+        : add(add(scale(inward, ring * 3), [0, height * 3.2 + GRAVITY * 0.18, 0]), scale([inward[2], 0, -inward[0]], 11 + field.charge * 7));
+      accelerate(part, scale(subtract(target, part.linVel), release ? 0.5 + 0.5 * force : 0.18 * force));
+      if (release) this.dollByPart.get(part)?.soften();
     }
     if (release) {
       field.active = false;
-      this.carve('vortex_burst', field.origin, add(field.origin, scale(direction, 18)), 7, 2);
+      this.carve('vortex_burst', field.origin, add(field.origin, scale(direction, 22)), 8, 2);
+      this.carve('shockwave', field.origin, field.origin, field.radius * 1.2, 1.4);
       this.sound('vortex_fling', field.origin, 1, 75, 3000);
       this.cooldown('vortex');
     } else if (this.tick % 8 === 0) this.sound('vortex_hum', field.origin, 0.5 + field.charge, 14, 800);
@@ -354,8 +390,9 @@ export class Simulation {
       this.fracture(part, 2);
       if (part.body.isDynamic()) accelerate(part, [0, -48, 0]);
     }
-    this.carve('projectile_trail', start, end, 1.4, 2);
-    this.blast(end, 16, 65);
+    this.carve('projectile_trail', start, end, 2.6, 2);
+    this.blast(end, 20, 72);
+    for (const ring of [12, 26, 38]) this.carve('shockwave', end, end, ring, 2 - ring / 40);
     this.sound('orbital_strike', end, 1.5, 140, 9000);
     this.sound('hitstop_thump', end, 1, 80, 9000);
     this.strikeTick = this.tick;
@@ -457,8 +494,16 @@ export class Simulation {
     for (const [part, due] of this.fuses) {
       if (due > this.tick) continue;
       this.fuses.set(part, Infinity);
-      const tanker = part.descriptor.label === 'FUEL';
-      this.blast(part.pos, tanker ? 13 : 8, tanker ? 53 : 37, part.descriptor.kind === 'hazard');
+      const { label, material, kind } = part.descriptor;
+      const tanker = label === 'FUEL',
+        transformer = material === 'hazard_transformer';
+      const [radius, strength] = tanker ? [17, 60] : transformer ? [12, 46] : [9.5, 39];
+      this.blast(part.pos, radius, strength, kind === 'hazard');
+      if (tanker) {
+        // A fireball column and a second, slower ring sell the size of the fuel load.
+        this.carve('projectile_trail', part.pos, add(part.pos, [0, 16, 0]), 2.6, 2);
+        this.carve('shockwave', part.pos, part.pos, radius * 2, 1);
+      } else if (transformer) this.carve('shockwave', part.pos, add(part.pos, [0, 3, 0]), radius * 1.7, 1.2);
     }
     if (input.triggerTrain && !this.trainRunning) {
       this.trainRunning = true;
@@ -467,7 +512,12 @@ export class Simulation {
     }
     if (!this.trainRunning) return;
     for (const car of this.city.cars) {
-      if (this.derailed.has(car)) continue;
+      if (this.derailed.has(car)) {
+        // Derailed cars drag a smoke streak until they slow down inside the tower.
+        if (this.tick % 4 === 0 && length(car.linVel) > 18)
+          this.carve('projectile_trail', subtract(car.pos, scale(car.linVel, STEP * 4)), car.pos, 1.7, 1.5);
+        continue;
+      }
       const gap = this.city.chunks.find(
         (chunk) =>
           chunk.descriptor.buildingId === VIADUCT &&
@@ -481,11 +531,14 @@ export class Simulation {
         this.sound('metal_groan', car.pos, 1.2, 38, car.descriptor.mass);
         if (gap) {
           const target: Vec3 = [12, 11 + this.city.random() * 4, -8];
-          car.body.setLinvel(vector(scale(unit(subtract(target, car.pos)), 53)), true);
-          car.body.setAngvel({ x: this.city.random() * 2, y: 1.4, z: 1.8 }, true);
+          car.body.setLinvel(vector(scale(unit(subtract(target, car.pos)), 56)), true);
+          car.body.setAngvel({ x: this.city.random() * 2.4, y: 1.6, z: 2.4 }, true);
+          this.carve('explosion', car.pos, car.pos, 4.5, 2);
+          this.carve('projectile_trail', car.pos, target, 2.2, 1.7);
+          this.sound('explosion_big', car.pos, 0.8, 56, car.descriptor.mass);
         }
       } else {
-        car.body.setLinvel({ x: 0, y: car.linVel[1], z: -32 }, true);
+        car.body.setLinvel({ x: 0, y: car.linVel[1], z: -38 }, true);
       }
     }
   }
@@ -701,7 +754,7 @@ export class Simulation {
   step(input: PlayerInputState, spectator?: Vec3) {
     this.tick++;
     this.hitstop = Math.max(0, this.hitstop - STEP);
-    this.slowMoScale = 0.35 + 0.65 * clamp((this.tick - this.strikeTick) / 32);
+    this.slowMoScale = 0.35 + 0.65 * clamp((this.tick - this.strikeTick) / 42);
     let boost = false;
     if (spectator) {
       this.player.place(spectator);

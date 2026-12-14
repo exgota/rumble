@@ -18,28 +18,48 @@ export type { BodyDescriptor, PlayerInputState, RenderSnapshot } from '../shared
 let initialization: Promise<void> | undefined;
 
 // Camera keyframes are independent of physics. All actions use the same rays,
-// cooldowns, collisions, and forces as interactive play.
+// cooldowns, collisions, and forces as interactive play. The 15 s showcase runs
+// in four acts; each held pair of keyframes is a stationary aim for a shot.
 const shots: [number, Vec3, Vec3][] = [
-  [0, [0, 7, 30], [-18, 1.4, -5.5]],
-  [12, [0, 7, 30], [-18, 1.4, -5.5]],
-  [40, [-1, 7, 29], [-13, 1.4, -5.5]],
-  [46, [-1, 7, 29], [-13, 1.4, -5.5]],
-  [78, [7, 7, 24], [23, 2.85, 5]],
-  [85, [7, 7, 24], [23, 2.85, 5]],
-  [131, [4, 10, 23], [15, 9, -6]],
-  [210, [-3, 15, 30], [5, 8, -7]],
-  [315, [-9, 9, 29], [-13, 4, -6]],
-  [430, [-7, 5, 24], [-7, 2, 4]],
-  [490, [0, 4, 23], [4, 0.6, 12]],
-  [545, [0, 4, 23], [4, 0.6, 12]],
-  [577, [0, 4, 23], [12, 6, -7]],
-  [620, [0, 4, 23], [13, 3, -5]],
-  [665, [2, 5, 25], [23, 3, 25]],
-  [690, [2, 5, 25], [11, 0.1, 15]],
-  [750, [2, 7, 26], [0, 3, 8]],
-  [795, [-7, 9, 28], [-23, 1, 1]],
-  [840, [-10, 12, 28], [-18, 2, 0]],
-  [900, [0, 14, 36], [0, 3, -6]],
+  // Act I: rocket salvo and fuel tanker chain bring the Meridian down into the street.
+  [0, [2, 8, 32], [-13, 1.4, -5.5]],
+  [12, [2, 8, 32], [-13, 1.4, -5.5]],
+  [34, [-2, 7.5, 30], [-18, 1.4, -5.5]],
+  [46, [-2, 7.5, 30], [-18, 1.4, -5.5]],
+  [66, [-6, 3, 24], [2.9, 0, 14.35]],
+  [80, [-6, 3, 24], [2.9, 0, 14.35]],
+  [100, [-1, 6, 26], [0.5, 0, 6.8]],
+  [114, [-1, 6, 26], [0.5, 0, 6.8]],
+  [150, [-5, 9, 30], [-12, 7, -2]],
+  [196, [-2, 11, 31], [-4, 5, 0]],
+  // Act II: the Money Train runs the viaduct and the north pier goes under it.
+  [208, [6, 7, 26], [23, 2.85, 5]],
+  [222, [6, 7, 26], [23, 2.85, 5]],
+  [246, [4, 9, 23], [16, 8, -3]],
+  [300, [-1, 12, 27], [12, 9, -7]],
+  [380, [-4, 9, 27], [8, 4, -4]],
+  [455, [-6, 6, 24], [1, 1, 3]],
+  // Act III: the singularity lifts the street into a ring and flings it; the winch rips out a viaduct pier.
+  [500, [-6, 6, 24], [1, 1, 3]],
+  [560, [-5, 6, 23], [13, 3, -7]],
+  [580, [-5, 6, 23], [13, 3, -7]],
+  [606, [6, 4.5, 19], [23, 2.85, 25]],
+  [614, [6, 4.5, 19], [23, 2.85, 25]],
+  [626, [6, 4.5, 19], [11, 0, 14]],
+  [634, [6, 4.5, 19], [11, 0, 14]],
+  [680, [2, 7, 26], [17, 3, 16]],
+  // Act IV: an orbital rod into the Relay stub, then a slow pull back over the settling block.
+  [698, [-2, 13, 30], [13, 0.5, -8]],
+  [708, [-2, 13, 30], [13, 0.5, -8]],
+  [780, [-4, 12, 32], [8, 3, -6]],
+  [900, [0, 16, 40], [0, 3, -6]],
+];
+
+const acts: [number, string, string][] = [
+  [0, 'Act I · Meridian Falls', 'Rocket salvo, fuel tanker chain'],
+  [210, 'Act II · Money Train', 'North Pier goes under the train'],
+  [470, 'Act III · Singularity', 'Lift the street, fling it, rip out a pier'],
+  [690, 'Act IV · Orbital Strike', 'Kinetic rod from orbit'],
 ];
 
 function benchInput(tick: number) {
@@ -54,10 +74,10 @@ function benchInput(tick: number) {
     ...DEFAULT_INPUT,
     yaw: Math.atan2(-x, -z),
     pitch: Math.atan2(y, Math.hypot(x, z)),
-    triggerTrain: tick === 54,
-    primaryJustPressed: [6, 42, 78, 490, 665, 690, 795].includes(tick),
-    primaryDown: tick >= 490 && tick < 577,
-    selectedTool: tick < 480 ? 'rocket' : tick < 640 ? 'vortex' : tick < 760 ? 'winch' : 'strike',
+    triggerTrain: tick === 210,
+    primaryJustPressed: [6, 40, 74, 108, 216, 481, 610, 630, 704].includes(tick),
+    primaryDown: tick >= 481 && tick < 578,
+    selectedTool: tick < 470 ? 'rocket' : tick < 600 ? 'vortex' : tick < 690 ? 'winch' : 'strike',
   };
   return { position, input };
 }
@@ -171,6 +191,8 @@ export class RumbleSim {
 
   runScriptedBenchStep(tick = this.tick) {
     const { position, input } = benchInput(tick);
+    const act = acts.find(([start]) => start === tick);
+    if (act) Object.assign(this.simulation.objective, { title: act[1], subtitle: act[2] });
     this.simulation.step(input, position);
   }
 

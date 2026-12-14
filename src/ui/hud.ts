@@ -6,9 +6,10 @@
  *  - center        dynamic crosshair (spreads on blast / winch tension / vortex charge,
  *                  flashes on hitstop)
  *  - bottom-center 6-tool hotbar with persistent cooldown progress bars
- *  - bottom-right  single-line action strip (K, U, R, Enter, Share Replay)
- *  - Enter         minimal overlay: Free Play, Meridian Safe Heist, Money Train Derailment,
- *                  join/create PvP room, replay hash copy
+ *  - bottom-right  single-line action strip (K, U, R, T when a showcase is wired, Enter,
+ *                  Share Replay)
+ *  - Enter         minimal overlay: Auto Showcase, Free Play, Meridian Safe Heist,
+ *                  Money Train Derailment, join/create PvP room, replay hash copy
  *
  * Performance contract: `update()` never reads layout and only writes to the DOM when a
  * displayed value actually changes (quantized), so steady-state cost is a handful of number
@@ -33,6 +34,8 @@ export interface RumbleHudOptions {
   /** Current shareable replay hash (`#replay=...`). */
   getReplayHash?: () => string;
   onOverlayToggle?: (open: boolean) => void;
+  /** Start the scripted 15 s four-act showcase. Adds the overlay button and the T key. */
+  onRunShowcase?: () => void;
   /** Bind Enter / Escape on window. Default true. */
   bindKeys?: boolean;
 }
@@ -92,9 +95,16 @@ const CSS = `
   background:rgba(255,255,255,.12);color:#eef2f6;margin-right:4px}
 .rh-sep{color:#4a535d}
 .rh-button{pointer-events:auto;font:inherit;color:#eef2f6;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.14);
-  border-radius:6px;padding:3px 9px;cursor:pointer}
+  border-radius:6px;padding:3px 9px;cursor:pointer;transition-property:background-color,transform;
+  transition-duration:150ms;transition-timing-function:ease-out}
 .rh-button:hover{background:rgba(255,255,255,.18)}
-.rh-button:focus-visible{outline:2px solid #57c7ff;outline-offset:1px}
+.rh-button:active{transform:scale(.97)}
+.rh-button:focus-visible{outline:2px solid rgba(255,255,255,.9);outline-offset:1px}
+.rh-showcase{display:flex;width:100%;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;
+  padding:11px 12px;text-align:left;font-size:14px;font-weight:650;color:#14100c;background:#ff8a3d;border-color:transparent}
+.rh-showcase:hover{background:#ff9d5c}
+.rh-showcase small{font-size:11px;font-weight:600;color:rgba(20,16,12,.7)}
+.rh-showcase kbd{background:rgba(20,16,12,.16);color:#14100c;margin:0 0 0 6px}
 .rh-toast{position:absolute;left:50%;top:18px;transform:translateX(-50%);padding:6px 12px;font-size:12px;opacity:0;
   transition:opacity 160ms ease-out}
 .rh-toast.rh-show{opacity:1}
@@ -108,10 +118,10 @@ const CSS = `
 .rh-row{display:flex;gap:6px;margin-top:8px}
 .rh-input{flex:1;min-width:0;font:12px ui-monospace,Menlo,monospace;color:#eef2f6;background:rgba(0,0,0,.35);
   border:1px solid rgba(255,255,255,.14);border-radius:6px;padding:6px 8px}
-.rh-input:focus-visible{outline:2px solid #57c7ff;outline-offset:1px}
+.rh-input:focus-visible{outline:2px solid rgba(255,255,255,.9);outline-offset:1px}
 .rh-divider{height:1px;background:rgba(255,255,255,.08);margin:14px 0 12px}
 @media (max-width:1720px){.rh-actions{bottom:84px}}
-@media (prefers-reduced-motion:reduce){.rh-crosshair i,.rh-toast{transition:none}}
+@media (prefers-reduced-motion:reduce){.rh-crosshair i,.rh-toast,.rh-button{transition:none}.rh-button:active{transform:none}}
 `;
 
 interface SlotElements {
@@ -134,6 +144,14 @@ function element<K extends keyof HTMLElementTagNameMap>(
   if (text !== undefined) node.textContent = text;
   parent?.appendChild(node);
   return node;
+}
+
+function isTextEntry(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLElement && target.isContentEditable)
+  );
 }
 
 export class RumbleHud {
@@ -223,6 +241,7 @@ export class RumbleHud {
     hint('K', 'Detonate');
     hint('U', 'Money Train');
     hint('R', 'Instant Reset');
+    if (options.onRunShowcase) hint('T', 'Demo');
     hint('Enter', 'Stunts/PvP');
     const share = element('button', 'rh-button', actions, 'Share Replay');
     share.type = 'button';
@@ -241,6 +260,14 @@ export class RumbleHud {
     sheet.setAttribute('role', 'dialog');
     sheet.setAttribute('aria-modal', 'true');
     sheet.setAttribute('aria-label', 'Modes and PvP');
+    if (options.onRunShowcase) {
+      const showcase = element('button', 'rh-button rh-showcase', sheet);
+      showcase.type = 'button';
+      showcase.append(document.createTextNode('Auto Showcase'));
+      const detail = element('small', '', showcase, '15 s · four acts');
+      element('kbd', '', detail, 'T');
+      showcase.addEventListener('click', () => this.runShowcase());
+    }
     element('h2', '', sheet, 'Mode');
     const modes = element('div', 'rh-modes', sheet);
     const modeButton = (mode: Exclude<HudModeId, 'pvp_room'>, label: string, detail: string) => {
@@ -323,7 +350,7 @@ export class RumbleHud {
     if (open) {
       this.replayInput.value = this.options.getReplayHash?.() ?? '';
       if (document.pointerLockElement) document.exitPointerLock();
-      const first = this.overlay.querySelector<HTMLButtonElement>('.rh-mode');
+      const first = this.overlay.querySelector<HTMLButtonElement>('.rh-showcase, .rh-mode');
       first?.focus();
     }
     this.options.onOverlayToggle?.(open);
@@ -358,7 +385,25 @@ export class RumbleHud {
     } else if (event.key === 'Escape' && this.isOverlayOpen) {
       event.preventDefault();
       this.toggleOverlay(false);
+    } else if (
+      event.code === 'KeyT' &&
+      this.options.onRunShowcase &&
+      !event.repeat &&
+      !event.isComposing &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !isTextEntry(event.target)
+    ) {
+      event.preventDefault();
+      this.runShowcase();
     }
+  }
+
+  private runShowcase(): void {
+    this.toggleOverlay(false);
+    this.options.onRunShowcase?.();
+    this.showToast('Auto Showcase · 15 s');
   }
 
   private submitRoom(): void {

@@ -155,7 +155,12 @@ export class City {
     );
     const shape = kind === 'projectile' ? R.ColliderDesc.ball(0.09) : R.ColliderDesc.cuboid(...halfExtents);
     const collider = this.world.createCollider(
-      shape.setMass(mass).setFriction(0.87).setRestitution(0.04).setActiveEvents(R.ActiveEvents.COLLISION_EVENTS),
+      shape
+        .setMass(mass)
+        .setFriction(0.87)
+        // Bodies and cars bounce for show; structure stays dead so rubble settles.
+        .setRestitution(ragdoll ? 0.3 : kind === 'vehicle' ? 0.16 : 0.04)
+        .setActiveEvents(R.ActiveEvents.COLLISION_EVENTS),
       body
     );
     const state = { id, pos, rot: IDENTITY, linVel: ZERO, sleeping: fixed, detached: false, stressRatio: 0 };
