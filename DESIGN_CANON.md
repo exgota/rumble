@@ -38,14 +38,13 @@
 
 ## 3. First-Screen Flow, Viewmodels, Apex Movement, HUD & Audio
 
-- **First-Screen Entry (`rumble.pages.dev`)**:
-  - Live 3D California St fly-through running immediately behind a crisp Apex-style start overlay (zero login, zero accounts, everything unlocked): click **`1v1 DUEL`**, **`2v2 DUEL`**, or **`SOLO SANDBOX`** -> straight into the 2-second RIVALS 4-slot loadout picker -> drop into live play.
 - **First-Person Weapon Viewmodels**:
   - **100% sculpted micro-voxel hardware (`visdev_3` #01–#04)**: matte gunmetal, weathered brass, terracotta accents, warm amber indicators, animated mechanical recoil, sprint tilt, and slide cant. Zero neon-blue glow.
-- **Zero AI/SaaS UI — Respawn / Apex Kinetic Visor HUD**:
-  - NO dark frosted-glass rounded cards (`border-radius: 10px` / `backdrop-filter: blur`) or generic text pills anywhere.
-  - Sharp 45° chamfered corners (`clip-path`), subtle 3D helmet perspective tilt (`rotateY(±4deg)`), condensed geometric typography + tabular mono counters, bespoke inline SVG weapon silhouettes matching `visdev_3`, bottom-left segmented HP/shield bar, bottom-right 4-slot RIVALS strip (`Primary · Secondary · Melee · Utility` + `V Grapple`), top-center `score | clock | score` KO pips + minimal killfeed, red directional damage arcs, floating cumulative damage numbers (`30 -> 60 -> 90`), radial hitmarkers, and mechanical UI click SFX.
-  - **Kinetic HUD inertia**: subtle spring lag on fast camera whips, vertical micro-jolt on landing and recoil, dynamic FOV spring (`68° -> 76°`) on high-speed downhill slides and grapple launches.
+- **Locked UI Direction (`B1 Downhill` — Zero-SaaS, Zero-Steampunk, 97.9% Open Viewport)**:
+  - Reference spec & visual frames: `research/ui_bakeoff/candidate_b/PROPOSAL.md` (`Direction 1: Downhill`) and `research/ui_bakeoff/phone_frames/b1_{pick,hud,fight}.jpg`.
+  - **First-Screen Lobby (Start Screen)**: Live wide 3D California St lobby camera (NO first-person weapon blocking the menu — sweeping vista of your crash-test dummy character, Cable Car, Cybercab, and Transamerica Pyramid in live traffic/weather). Clean fractured `RUMBLE` mark top-left; clean mode selector (`1V1 DUEL` · `2V2 DUEL` · `SOLO SANDBOX`) directly above one bold unmistakable California-St yellow `▶ PLAY` trigger bottom-left (passes squint test instantly). Clicking `▶ PLAY` swoops the camera straight into first-person. Zero logins, zero accounts, zero store/battlepass clutter.
+  - **2-Second RIVALS 4-Slot Loadout Picker**: Centered floating 4-step progress strip (`1 · 2 · 3 · 4` = `Primary -> Secondary -> Melee -> Utility`) with clean horizontal icon tiles underneath (no dark modal backdrop, no descriptions, no confirm button). Clicking a tile locks that slot and advances immediately to the next slot; Solo Sandbox allows free hot-swapping across all toys anytime.
+  - **In-Game Combat HUD (`~98%` open viewport)**: Zero opaque dark cards, zero blurred CSS drop-shadows, zero redundant words (`HEALTH`, `SHIELD`, `PRIMARY`, `HOLD V` deleted). Top-center floating `score | clock | score` + skewed road-dash round pips; bottom-left crisp `+HP` + 4 horizontal road-dash shield/armor ticks; bottom-right whisper-light `3/4` ammo + active weapon silhouette + tiny `1 2 3 4 V` icon strip; top-right minimal `YOU [icon] KO` killfeed and clean floating damage numbers (`90`).
 - **Apex / Titanfall 2 Movement Suite** (grounded in real Source/Apex movement measurements in `research/references/apex_movement_numbers.md`):
   - **Downhill Slide-Hopping (`C`/`Ctrl`)** down California St's 18% grade (speed boost + low camera + FOV kick + rail sparks/scrape)
   - **Wall-Running & Wall-Bouncing (Wall-Kick)** off Painted Ladies facades and Transamerica ribs
