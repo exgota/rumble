@@ -10,6 +10,7 @@ const accents: Record<ToolId, number> = {
   vortex: 0xa184ff,
   sling: 0x66fcb2,
   strike: 0xff4646,
+  portal: 0x00daca,
 };
 
 function stencil() {

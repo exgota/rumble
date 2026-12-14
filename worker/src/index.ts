@@ -95,9 +95,10 @@ export const TOOL_SPECIFICATIONS: Record<ToolId, ToolSpecification> = {
   vortex: { cooldownSec: 4, radius: 10, force: 30, range: FIRE_RANGE, breaksChunks: true },
   sling: { cooldownSec: 2, radius: 4, force: 35, range: 60, breaksChunks: false },
   strike: { cooldownSec: 8, radius: 12, force: 40, range: 300, breaksChunks: true },
+  portal: { cooldownSec: 0.4, radius: 3, force: 0, range: FIRE_RANGE, breaksChunks: false },
 };
 
-const TOOL_IDS: ToolId[] = ['rocket', 'cutter', 'winch', 'vortex', 'sling', 'strike'];
+const TOOL_IDS: ToolId[] = ['rocket', 'cutter', 'winch', 'vortex', 'sling', 'strike', 'portal'];
 
 // ---------------------------------------------------------------------------
 // Deterministic gameplay layout (shared contract with the client sim: ids must match)
@@ -308,7 +309,7 @@ type SnapshotMessage = Extract<ServerNetMessage, { type: 'snapshot' }>;
 type RoomEvent = SnapshotMessage['events'][number];
 
 function freshCooldowns(): Record<ToolId, number> {
-  return { rocket: 0, cutter: 0, winch: 0, vortex: 0, sling: 0, strike: 0 };
+  return { rocket: 0, cutter: 0, winch: 0, vortex: 0, sling: 0, strike: 0, portal: 0 };
 }
 
 function randomPlayerId(): string {

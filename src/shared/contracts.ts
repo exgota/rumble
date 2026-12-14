@@ -17,7 +17,8 @@ export type ToolId =
   | 'winch'
   | 'vortex'
   | 'sling'
-  | 'strike';
+  | 'strike'
+  | 'portal';
 
 export type MaterialKind =
   | 'concrete'
@@ -36,7 +37,18 @@ export type MaterialKind =
   | 'hazard_transformer'
   | 'ragdoll_limb'
   | 'ragdoll_torso'
-  | 'ragdoll_head';
+  | 'ragdoll_head'
+  | 'victorian_cream'
+  | 'victorian_terracotta'
+  | 'victorian_sage'
+  | 'victorian_ochre'
+  | 'pyramid_ivory'
+  | 'cable_car_red'
+  | 'robotaxi_white'
+  | 'bay_water'
+  | 'voxel_foliage'
+  | 'voxel_bark'
+  | 'rail_steel';
 
 export type BodyKind =
   | 'static_ground'
@@ -86,6 +98,26 @@ export interface VortexFieldState {
   charge: number; // 0..1
 }
 
+export interface PortalEndpointState {
+  active: boolean;
+  pos: Vec3;
+  normal: Vec3;
+  radius: number;
+}
+
+export interface PortalPairState {
+  a: PortalEndpointState;
+  b: PortalEndpointState;
+  lastTeleportTick: number;
+}
+
+export interface GrappleBeamState {
+  active: boolean;
+  origin: Vec3;
+  target: Vec3;
+  tension: number; // 0..1
+}
+
 export interface SmokeCarveEvent {
   kind: 'projectile_trail' | 'explosion' | 'cutter_beam' | 'shockwave' | 'vortex_burst';
   start: Vec3;
@@ -112,7 +144,11 @@ export interface AudioEvent {
     | 'ragdoll_impact'
     | 'train_horn'
     | 'orbital_strike'
-    | 'hitstop_thump';
+    | 'hitstop_thump'
+    | 'cable_bell'
+    | 'portal_open'
+    | 'portal_warp'
+    | 'grapple_fire';
   position: Vec3;
   intensity: number; // 0..1+
   velocity?: number;
@@ -129,7 +165,7 @@ export interface ToolHudState {
 }
 
 export interface ObjectiveState {
-  mode: 'sandbox' | 'meridian_heist' | 'money_train' | 'pvp_room';
+  mode: 'sandbox' | 'meridian_heist' | 'money_train' | 'pvp_room' | 'explore' | 'deathmatch_1v1' | 'deathmatch_2v2';
   title: string;
   subtitle: string;
   score: number;
@@ -151,6 +187,7 @@ export interface PlayerInputState {
   primaryJustPressed: boolean;
   secondaryDown: boolean;
   secondaryJustPressed: boolean;
+  grappleDown?: boolean; // Hold V to grapple
   selectedTool: ToolId;
   triggerDemolition: boolean; // K
   triggerTrain: boolean; // U
@@ -173,6 +210,8 @@ export interface RenderSnapshot {
   bodies: BodyTransform[];
   winches: WinchBeamState[];
   vortex: VortexFieldState;
+  portals?: PortalPairState;
+  grapple?: GrappleBeamState;
   smokeCarves: SmokeCarveEvent[];
   audioEvents: AudioEvent[];
 }
@@ -202,21 +241,32 @@ export interface BenchTelemetryReport {
  * Authoritative PvP network messages for Cloudflare Workers Paid ($5) Durable Objects.
  * Only gameplay-critical state syncs over WebSockets; cosmetic rubble stays 100% client-side.
  */
+export type MatchMode = 'deathmatch_1v1' | 'deathmatch_2v2' | 'open_chaos';
+
+export interface MatchmakeResponse {
+  roomId: string;
+  mode: MatchMode;
+  team: 0 | 1;
+  maxPlayers: number;
+  wsPath: string;
+}
+
 export type ClientNetMessage =
-  | { type: 'join'; roomId: string; playerName: string }
+  | { type: 'join'; roomId: string; playerName: string; mode?: MatchMode; team?: 0 | 1 }
   | { type: 'input'; seq: number; tick: number; pos: Vec3; yaw: number; pitch: number; tool: ToolId; fire?: { origin: Vec3; dir: Vec3 } }
   | { type: 'request_reset' };
 
 export type ServerNetMessage =
-  | { type: 'welcome'; playerId: string; seed: number; tick: number; roomId: string }
+  | { type: 'welcome'; playerId: string; seed: number; tick: number; roomId: string; mode?: MatchMode; team?: 0 | 1 }
   | {
       type: 'snapshot';
       tick: number;
       ackSeq: Record<string, number>;
-      players: Array<{ id: string; name: string; pos: Vec3; yaw: number; pitch: number; knockbackVel: Vec3; ragdollSec: number }>;
+      players: Array<{ id: string; name: string; pos: Vec3; yaw: number; pitch: number; knockbackVel: Vec3; ragdollSec: number; team?: 0 | 1; kills?: number; deaths?: number; hp?: number }>;
       brokenChunkIds: number[];
       keyBodies: Array<{ id: number; pos: Vec3; rot: Quat; vel: Vec3 }>;
-      events: Array<{ kind: 'explosion' | 'knockback' | 'winch' | 'reset'; pos: Vec3; force: number }>;
+      events: Array<{ kind: 'explosion' | 'knockback' | 'winch' | 'reset' | 'ko' | 'portal'; pos: Vec3; force: number; actorId?: string; victimId?: string }>;
+      match?: { mode: MatchMode; timeLeftSec: number; teamScores: [number, number]; winner?: string | null };
     };
 
 export interface RumbleBenchBridge {

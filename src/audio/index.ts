@@ -32,6 +32,10 @@ const categoryOf: Record<Sound, Category> = {
   vortex_fling: 'launch',
   train_horn: 'horn',
   hitstop_thump: 'punch',
+  cable_bell: 'horn',
+  portal_open: 'field',
+  portal_warp: 'launch',
+  grapple_fire: 'cable',
 };
 
 class Voice {
@@ -397,6 +401,23 @@ export class RumbleAudioEngine {
         break;
       case 'hitstop_thump':
         voice.tone(112, 31, 0.64, 0.275, 0.005);
+        break;
+      case 'cable_bell':
+        voice.tone(760, 756, 0.24, 0.9, 0.004);
+        voice.tone(1216, 1210, 0.16, 0.45, 0.004);
+        voice.tone(2074, 2064, 0.1, 0.18, 0.003);
+        break;
+      case 'portal_open':
+        voice.tone(220, 440, 0.28, 0.36, 0.01);
+        voice.roar(620, 1400, 0.6, 0.3, 0.02, offset(), 0, 2.2);
+        break;
+      case 'portal_warp':
+        voice.tone(330, 220, 0.34, 0.22, 0.004);
+        voice.tone(220, 495, 0.26, 0.26, 0.006, 0.08);
+        break;
+      case 'grapple_fire':
+        voice.tone(540, 140, 0.26, 0.22, 0.003, 0, 240);
+        voice.roar(1600, 380, 0.72, 0.18, 0.004, offset(), 0, 1.4);
         break;
       default:
         kind satisfies never;

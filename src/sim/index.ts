@@ -122,6 +122,9 @@ export class RumbleSim {
       meridian_heist: ['Meridian Heist', 'Get the gold safe onto the street'],
       money_train: ['Money Train', 'Launch the train and break the north pier'],
       pvp_room: ['Rumble Live', 'Compete for the block'],
+      explore: ['SF Explore', 'California St Hill -> Transamerica Plaza'],
+      deathmatch_1v1: ['1v1 Deathmatch', 'First to 5 KOs'],
+      deathmatch_2v2: ['2v2 Deathmatch', 'First team to 8 KOs'],
     };
     const [title, subtitle] = labels[mode];
     Object.assign(this.simulation.objective, { mode, title, subtitle });

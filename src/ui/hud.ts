@@ -40,7 +40,7 @@ export interface RumbleHudOptions {
   bindKeys?: boolean;
 }
 
-const TOOL_ORDER: ToolId[] = ['rocket', 'cutter', 'winch', 'vortex', 'sling', 'strike'];
+const TOOL_ORDER: ToolId[] = ['rocket', 'cutter', 'winch', 'vortex', 'sling', 'strike', 'portal'];
 const TOOL_LABELS: Record<ToolId, string> = {
   rocket: 'Rocket',
   cutter: 'Cutter',
@@ -48,6 +48,7 @@ const TOOL_LABELS: Record<ToolId, string> = {
   vortex: 'Vortex',
   sling: 'Sling',
   strike: 'Strike',
+  portal: 'Portals',
 };
 const FPS_REFRESH_MS = 250;
 const STYLE_ELEMENT_ID = 'rumble-hud-style';
