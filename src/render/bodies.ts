@@ -1,156 +1,201 @@
 import * as THREE from 'three';
-import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { BodyDescriptor, BodyTransform, MaterialKind } from '../shared/contracts';
-import { asphalt, fractures, glazing, lettering, masonry } from './surfaces';
+import { asphalt, detailed, fractures, lettering, surface } from './surfaces';
+import { brokenBay, column, facade, figure, storefront, viaduct } from './architecture';
+import { Model } from './model';
+import { vehicle } from './vehicles';
+import { loadProp } from './street';
 import type { Effects } from './effects';
-
-// Assemble normalized models once. Every color section in a model shares one draw.
-export class Model {
-  private pieces: THREE.BufferGeometry[] = [];
-
-  add(geometry: THREE.BufferGeometry, color: number, x = 0, y = 0, z = 0) {
-    const part = geometry.index ? geometry.toNonIndexed() : geometry;
-    const tint = new THREE.Color(color);
-    const colors = new Float32Array(part.attributes.position.count * 3);
-    for (let offset = 0; offset < colors.length; offset += 3) tint.toArray(colors, offset);
-    part.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    part.translate(x, y, z);
-    this.pieces.push(part);
-  }
-
-  box(color: number, x: number, y: number, z: number, w: number, h: number, d: number, rounding = 0) {
-    this.add(rounding ? new RoundedBoxGeometry(w,h,d,1,rounding) : new THREE.BoxGeometry(w,h,d), color, x,y,z);
-  }
-
-  finish() { return mergeGeometries(this.pieces); }
-}
-
-function vehicle(kind: MaterialKind) {
-  const model = new Model();
-  const train = kind === 'train_engine' || kind === 'train_gold';
-  const taxi = kind === 'vehicle_taxi';
-  const ink = 0x17212c, glass = 0x29495a, trim = 0xc5d2d9;
-  const body = taxi ? 0xffffff : train ? kind === 'train_engine' ? 0x1c5b70 : 0xeb9f26 : 0xeceee1;
-  model.box(ink, 0,-.285,0, .89,.19,.95);
-  if (train) {
-    model.box(body, 0,.072,0, .98,.82,.98,.068);
-    model.box(ink, 0,.41,0, .73,.14,.83,.02);
-    model.box(0xffb52c, 0,-.148,0, 1,.06,.985);
-    for (let index = -3; index <= 3; index++) model.box(glass, 0,.176,index*.122, .99,.24,.105);
-    model.box(glass, 0,.143,0, .8,.29,.991);
-  } else if (taxi) {
-    model.box(body, 0,-.089,0, .98,.45,.99,.084);
-    model.box(glass, 0,.214,-.022, .86,.415,.57,.104);
-    model.box(body, 0,.399,-.022, .77,.06,.459,.025);
-    model.box(body, 0,.263,-.038, .871,.284,.026);
-    model.box(ink, 0,.006,0, .989,.088,.881);
-    for (let index = 0; index < 12; index++) {
-      model.box(0xeeeeee, 0,index%2 ? .025 : -.013,index*.061-.34, .994,.037,.058);
-    }
-    model.box(0xffcd48, 0,.461,0, .32,.082,.096,.016);
-  } else {
-    model.box(body, 0,.104,.116, .98,.775,.75,.031);
-    model.box(0x1e7293, 0,.158,.116, 1,.11,.76);
-    model.box(0xd65121, 0,.001,-.355, .91,.61,.275,.045);
-    model.box(glass, 0,.165,-.369, .921,.215,.265);
-  }
-  for (const side of [-1,1]) {
-    for (const end of [-1,1]) {
-      const wheel = new THREE.CylinderGeometry(.5,.5,1,16).rotateZ(Math.PI/2);
-      wheel.scale(.145,taxi ? .45 : .28,taxi ? .155 : .11);
-      model.add(wheel, 0x12151c, side*.428, taxi ? -.267 : -.36, end*.318);
-      model.box(end > 0 ? 0xfa341a : 0xfff9ca, side*.31,-.055,end*.494,.184,.101,.025);
-    }
-  }
-  return model.finish();
-}
 
 function prop(kind: MaterialKind) {
   const model = new Model();
   if (kind === 'hazard_barrel') {
-    model.add(new THREE.CylinderGeometry(.47,.47,1,20), 0xe33417);
-    for (const height of [-.45,-.23,.23,.45]) {
-      model.add(new THREE.CylinderGeometry(.5,.5,.076,20), 0x3b3440, 0,height,0);
+    model.add(new THREE.CylinderGeometry(0.47, 0.47, 1, 20), 0xe33417);
+    for (const height of [-0.45, -0.23, 0.23, 0.45]) {
+      model.add(new THREE.CylinderGeometry(0.5, 0.5, 0.076, 20), 0x3b3440, 0, height, 0);
     }
-    model.add(new THREE.CylinderGeometry(.48,.48,.185,20), 0xffc031);
+    model.add(new THREE.CylinderGeometry(0.48, 0.48, 0.185, 20), 0xffc031);
   } else if (kind === 'hazard_transformer') {
-    model.box(0x477477, 0,-.06,0, .88,.86,.86,.04);
-    for (let index = -3; index <= 3; index++) model.box(0x203844, 0,-.065,index*.114, 1,.73,.051);
-    for (const x of [-.29,0,.29]) model.add(new THREE.CylinderGeometry(.064,.073,.18,10),0xb3d8cf,x,.41,0);
-    model.box(0xffbd11, 0,0,0, .55,.32,.91);
+    model.box(0x477477, 0, -0.06, 0, 0.88, 0.86, 0.86, 0.04);
+    for (let index = -3; index <= 3; index++) model.box(0x203844, 0, -0.065, index * 0.114, 1, 0.73, 0.051);
+    for (const x of [-0.29, 0, 0.29])
+      model.add(new THREE.CylinderGeometry(0.064, 0.073, 0.18, 10), 0xb3d8cf, x, 0.41, 0);
+    model.box(0xffbd11, 0, 0, 0, 0.55, 0.32, 0.91);
   } else if (kind === 'gold_safe') {
-    model.box(0xf4ab27, 0,0,0, 1,1,.92,.064);
-    model.box(0x362526, 0,0,.459, .84,.84,.026);
-    model.box(0xe29619, 0,0,.476, .766,.766,.02);
-    model.add(new THREE.TorusGeometry(.167,.035,8,24),0xffefa3,0,0,.502);
+    model.box(0xf4ab27, 0, 0, 0, 1, 1, 0.92, 0.064);
+    model.box(0x362526, 0, 0, 0.459, 0.84, 0.84, 0.026);
+    model.box(0xe29619, 0, 0, 0.476, 0.766, 0.766, 0.02);
+    model.add(new THREE.TorusGeometry(0.167, 0.035, 8, 24), 0xffefa3, 0, 0, 0.502);
     for (let index = 0; index < 3; index++)
-      model.add(new THREE.BoxGeometry(.32,.028,.022).rotateZ(index*Math.PI/3),0x472e16,0,0,.509);
+      model.add(new THREE.BoxGeometry(0.32, 0.028, 0.022).rotateZ((index * Math.PI) / 3), 0x472e16, 0, 0, 0.509);
   } else {
-    model.add(new THREE.CylinderGeometry(.5,.5,1,32), 0x905636);
-    for (const y of [-.43,-.17,.17,.43]) model.add(new THREE.CylinderGeometry(.513,.513,.05,32),0x263842,0,y,0);
+    model.add(new THREE.CylinderGeometry(0.5, 0.5, 1, 32), 0x905636);
+    for (const y of [-0.43, -0.17, 0.17, 0.43])
+      model.add(new THREE.CylinderGeometry(0.513, 0.513, 0.05, 32), 0x263842, 0, y, 0);
   }
   return model.finish();
 }
 
-type Style = MaterialKind | 'water' | 'pier' | 'radio' | 'marquee' | 'cracks' | 'projectile' | 'fracture';
+type Style =
+  | MaterialKind
+  | 'water'
+  | 'pier'
+  | 'radio'
+  | 'marquee'
+  | 'cracks'
+  | 'projectile'
+  | 'fracture'
+  | 'breach'
+  | 'exchange'
+  | 'hotel'
+  | 'office'
+  | 'store'
+  | 'support'
+  | 'deck'
+  | 'leg'
+  | 'tank'
+  | 'sport'
+  | 'fuel';
+
 function style(body: BodyDescriptor): Style {
   if (body.kind === 'projectile') return 'projectile';
   if (body.label === 'WATER') return 'water';
+  if (body.label === 'SPORT') return 'sport';
+  if (body.label === 'FUEL') return 'fuel';
+  if (body.material === 'ragdoll_limb' && body.halfExtents[1] > 0.36) return 'leg';
+  if (body.buildingId === 3) return body.isSupportColumn ? 'support' : 'deck';
   if (body.material === 'signage') {
-    if (body.label === 'MERIDIAN') return 'marquee';
     if (body.label === 'RELAY FM') return 'radio';
+    if (body.label === 'MERIDIAN') return 'marquee';
+    if (!body.floorIndex && body.buildingId === 2) return 'exchange';
+    return 'signage';
+  }
+  if (body.kind === 'building_chunk' && Math.min(body.halfExtents[0], body.halfExtents[2]) < 0.12) {
+    if (body.halfExtents[2] < 0.1 || !body.floorIndex) return 'store';
+    return body.buildingId === 1 ? 'hotel' : 'office';
   }
   return body.material;
 }
 
-function surface(key: Style, reflection: THREE.Texture): THREE.Material {
+function material(key: Style, reflection: THREE.Texture): THREE.Material {
   switch (key) {
-    case 'asphalt': return asphalt(reflection);
-    case 'concrete': return masonry(false);
-    case 'rebar_concrete': return masonry(false, true);
-    case 'brick': return masonry(true);
-    case 'glass': return glazing();
-    case 'signage': return lettering('');
-    case 'marquee': return lettering('MERIDIAN');
-    case 'radio': return lettering('RELAY FM');
-    case 'pier': return lettering('NORTH PIER');
-    case 'cracks': return fractures();
-    case 'projectile': return new THREE.MeshBasicMaterial({ color: 0xffe084 });
-    case 'ragdoll_limb': case 'ragdoll_head': case 'ragdoll_torso':
-      return new THREE.MeshStandardMaterial({ roughness: .52 });
-    case 'steel': return new THREE.MeshStandardMaterial({ color: 0x506370, metalness: .69, roughness: .31 });
-    case 'fracture': return new THREE.MeshStandardMaterial({ color: 0x99472a, roughness: .78 });
-    default: return new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .31, metalness: .32 });
+    case 'breach': {
+      const broken = surface('rubble');
+      broken.vertexColors = true;
+      return broken;
+    }
+    case 'asphalt':
+      return asphalt(reflection);
+    case 'concrete':
+      return surface('concrete');
+    case 'steel':
+      return surface('steel', 0.94, 0.45);
+    case 'rebar_concrete':
+      return detailed('plaster');
+    case 'hotel':
+      return detailed('brick');
+    case 'office':
+      return detailed('plaster');
+    case 'signage':
+      return lettering('');
+    case 'marquee':
+      return lettering('THE MERIDIAN');
+    case 'exchange':
+      return lettering('EXCHANGE');
+    case 'radio':
+      return lettering('RELAY FM');
+    case 'pier':
+      return lettering('NORTH PIER');
+    case 'cracks':
+      return fractures();
+    case 'projectile':
+      return new THREE.MeshBasicMaterial({ color: new THREE.Color(12, 4, 0.32) });
+    case 'fracture':
+      return new THREE.MeshStandardMaterial({ color: 0x99472a, roughness: 0.78 });
+    case 'gold_safe':
+    case 'hazard_barrel':
+    case 'water':
+    case 'hazard_transformer':
+      return new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.46, metalness: 0.38 });
+    default:
+      return detailed('steel', 0.29, 0.36);
   }
 }
 
 function shape(key: Style) {
   switch (key) {
-    case 'train_gold': case 'train_engine': case 'vehicle_taxi': case 'vehicle_truck': return vehicle(key);
-    case 'gold_safe': case 'hazard_barrel': case 'hazard_transformer': return prop(key);
-    case 'water': return prop('steel');
-    case 'ragdoll_head': case 'projectile': return new THREE.SphereGeometry(.5,12,8);
-    case 'ragdoll_limb': case 'ragdoll_torso': return new RoundedBoxGeometry(1,1,1,1,.22);
-    case 'pier': return new THREE.BoxGeometry(1.97,.162,1.033).translate(0,.249,0);
+    case 'breach':
+      return brokenBay();
+    case 'tank':
+    case 'sport':
+    case 'fuel':
+    case 'train_gold':
+    case 'train_engine':
+    case 'vehicle_taxi':
+    case 'vehicle_truck':
+      return vehicle(key);
+    case 'gold_safe':
+    case 'hazard_barrel':
+    case 'hazard_transformer':
+      return prop(key);
+    case 'water':
+      return prop('steel');
+    case 'hotel':
+    case 'office':
+      return facade(key === 'hotel');
+    case 'deck':
+    case 'support':
+      return viaduct(key === 'support');
+    case 'store':
+      return storefront();
+    case 'rebar_concrete':
+      return column();
+    case 'projectile':
+      return new THREE.SphereGeometry(0.5, 12, 8);
+    case 'ragdoll_head':
+    case 'ragdoll_limb':
+    case 'ragdoll_torso':
+    case 'leg':
+      return figure(key);
+    case 'pier':
+      return new THREE.BoxGeometry(0.995, 0.123, 1.002).translate(0, 0.29, 0);
     case 'fracture': {
       const rods = new Model();
-      for (const sign of [-1,1]) rods.box(0xffffff,sign*.26,0,sign*.26,.047,1.11,.047);
+      for (const sign of [-1, 1]) rods.box(0xffffff, sign * 0.26, 0, sign * 0.26, 0.047, 1.11, 0.047);
       return rods.finish();
     }
-    case 'brick': case 'concrete': case 'rebar_concrete': return new RoundedBoxGeometry(1,1,1,1,.009);
-    default: return new THREE.BoxGeometry();
+    default:
+      return new THREE.BoxGeometry();
   }
 }
 
 class Pool {
   readonly mesh: THREE.InstancedMesh;
-  constructor(readonly key: Style, readonly capacity: number, scene: THREE.Scene, reflection: THREE.Texture) {
-    this.mesh = new THREE.InstancedMesh(shape(key), surface(key, reflection), capacity);
-    if (key === 'asphalt') this.mesh.layers.set(1);
+  constructor(
+    readonly key: Style,
+    readonly capacity: number,
+    scene: THREE.Scene,
+    reflection: THREE.Texture
+  ) {
+    this.mesh = new THREE.InstancedMesh(shape(key), material(key, reflection), capacity);
+    if (['asphalt', 'cracks', 'fracture', 'pier'].includes(key)) this.mesh.layers.set(1);
+    if (key === 'hazard_barrel')
+      loadProp('barrel', (geometry, material) => {
+        if (!this.mesh.parent) return false;
+        geometry.computeBoundingBox();
+        const bounds = geometry.boundingBox!;
+        const size = bounds.getSize(new THREE.Vector3());
+        geometry.center().scale(1 / size.x, 1 / size.y, 1 / size.z);
+        this.mesh.geometry.dispose();
+        (this.mesh.material as THREE.Material).dispose();
+        this.mesh.geometry = geometry;
+        this.mesh.material = material;
+        return true;
+      });
     this.mesh.count = 0;
+    this.mesh.visible = false;
     this.mesh.frustumCulled = false;
-    this.mesh.castShadow = key !== 'asphalt' && key !== 'cracks' && key !== 'pier';
+    this.mesh.castShadow = !['asphalt', 'cracks', 'pier', 'fracture', 'projectile'].includes(key);
     this.mesh.receiveShadow = true;
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.mesh.setColorAt(0, new THREE.Color());
@@ -176,19 +221,27 @@ export class CityBodies {
   private readonly entries = new Map<number, Entry>();
   private readonly active: Pool[] = [];
   private readonly matrix = new THREE.Matrix4();
+  private readonly sideWall = new THREE.Matrix4().makeRotationY(Math.PI / 2);
   private readonly rotation = new THREE.Quaternion();
   private readonly position = new THREE.Vector3();
   private readonly size = new THREE.Vector3();
   private readonly tint = new THREE.Color();
 
-  constructor(private scene: THREE.Scene, private reflection: THREE.Texture) {}
+  constructor(
+    private scene: THREE.Scene,
+    private reflection: THREE.Texture
+  ) {}
 
   sync(descriptors: BodyDescriptor[]) {
     this.entries.clear();
+    const tank = descriptors.filter((body) => body.material === 'train_gold')[1];
+    const select = (body: BodyDescriptor) => (body === tank ? 'tank' : style(body));
     const counts = new Map<Style, number>();
     const reserve = (key: Style) => counts.set(key, (counts.get(key) ?? 0) + 1);
     for (const body of descriptors) {
-      reserve(style(body));
+      const key = select(body);
+      reserve(key);
+      if (key === 'hotel' || key === 'office' || key === 'store') reserve('breach');
       if (body.label === 'NORTH PIER') reserve('pier');
       if (body.isSupportColumn) {
         reserve('cracks');
@@ -197,6 +250,7 @@ export class CityBodies {
     }
     for (const [key, pool] of this.pools) {
       pool.mesh.count = 0;
+      pool.mesh.visible = false;
       if ((counts.get(key) ?? 0) > pool.capacity) {
         releaseMesh(pool.mesh);
         this.scene.remove(pool.mesh);
@@ -209,12 +263,9 @@ export class CityBodies {
       this.active.push(this.pools.get(key)!);
     }
     for (const body of descriptors) {
-      const pool = this.pools.get(style(body))!;
-      const tint = body.material === 'ragdoll_head' ? 0xffbe53 :
-        body.material === 'ragdoll_limb' ? 0x263a46 : body.material === 'ragdoll_torso' ? 0xff6e22 :
-        body.material === 'vehicle_taxi' ? 0xffbe17 : 0xffffff;
-      const color = new THREE.Color(body.colorHex ?? tint);
-      if (body.kind === 'building_chunk') color.multiplyScalar(.86 + (body.id * 79 % 31) / 185);
+      const pool = this.pools.get(select(body))!;
+      const color = new THREE.Color(0xffffff);
+      if (body.kind === 'building_chunk') color.multiplyScalar(0.86 + ((body.id * 79) % 31) / 185);
       this.entries.set(body.id, { body, pool, color, detached: false });
     }
   }
@@ -222,34 +273,44 @@ export class CityBodies {
   update(bodies: BodyTransform[], effects: Effects, cameraPosition: THREE.Vector3) {
     for (let index = 0; index < this.active.length; index++) this.active[index].mesh.count = 0;
     for (let index = 0; index < bodies.length; index++) {
-      const state = bodies[index], entry = this.entries.get(state.id);
+      const state = bodies[index],
+        entry = this.entries.get(state.id);
       if (!entry) continue;
       const body = entry.body;
-      if (body.kind === 'projectile' && this.position.fromArray(state.pos).distanceToSquared(cameraPosition) < .49) continue;
-      this.matrix.compose(this.position.fromArray(state.pos), this.rotation.fromArray(state.rot),
-        this.size.fromArray(body.halfExtents).multiplyScalar(2));
+      if (body.kind === 'projectile' && this.position.fromArray(state.pos).distanceToSquared(cameraPosition) < 0.49)
+        continue;
+      this.matrix.compose(
+        this.position.fromArray(state.pos),
+        this.rotation.fromArray(state.rot),
+        this.size.fromArray(body.halfExtents).multiplyScalar(2)
+      );
+      if (body.halfExtents[0] < 0.12 && body.kind === 'building_chunk') this.matrix.multiply(this.sideWall);
       if (state.detached && !entry.detached && body.kind === 'building_chunk') {
         effects.fracture(state.pos, body.material === 'glass');
       }
       entry.detached = state.detached;
       this.tint.copy(entry.color);
       if (state.detached && (body.material === 'concrete' || body.material === 'rebar_concrete')) {
-        this.tint.multiplyScalar(.72);
-        this.tint.b *= .82;
+        this.tint.multiplyScalar(0.72);
+        this.tint.b *= 0.82;
       }
-      entry.pool.push(this.matrix, this.tint);
+      const key = entry.pool.key;
+      const broken = state.detached && (key === 'hotel' || key === 'office' || key === 'store');
+      const pool = broken ? this.pools.get('breach')! : entry.pool;
+      pool.push(this.matrix, this.tint);
       if (body.label === 'NORTH PIER') this.pools.get('pier')!.push(this.matrix, this.tint.setHex(0xffffff));
       if (body.isSupportColumn) {
         if (state.detached) this.pools.get('fracture')!.push(this.matrix, this.tint.setHex(0xffffff));
-        else if (state.stressRatio > .04) {
+        else if (state.stressRatio > 0.04) {
           const stress = state.stressRatio;
-          this.pools.get('cracks')!.push(this.matrix, this.tint.setRGB(2.4*stress,stress*stress,.36*stress));
+          this.pools.get('cracks')!.push(this.matrix, this.tint.setRGB(2.4 * stress, stress * stress, 0.36 * stress));
         }
       }
     }
     for (let index = 0; index < this.active.length; index++) {
       const mesh = this.active[index].mesh;
-      if (!mesh.count) continue;
+      mesh.visible = mesh.count > 0;
+      if (!mesh.visible) continue;
       mesh.instanceMatrix.needsUpdate = mesh.instanceColor!.needsUpdate = true;
     }
   }
