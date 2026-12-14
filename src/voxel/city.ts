@@ -1,0 +1,529 @@
+/**
+ * Multi-block San Francisco micro-voxel city generator (Rumble v4).
+ *
+ * Tight hill canyon -> flanking alleys -> wide waterfront boulevard:
+ *   Upper California St Blocks A (z 44..80) and B (z -12..32) at 18% with flat cross streets,
+ *   shoulder-to-shoulder Painted Ladies on both sides, back alleys, second and third Victorian rows
+ *   on parallel streets, Edwardian flats on the outer rows; Block C Financial District commercial
+ *   (8%); Transamerica Plaza with the pyramid, redwood grove, plaza hall and the reserved hero
+ *   showcase; the Embarcadero boulevard, promenade and seawall (bay water is analytic, z < -100).
+ *
+ * Deterministic for a given seed (mulberry32 / hash3 only).
+ *
+ * Pose conventions in `layout.placements`:
+ *   position = bottom-centre contact point on the voxel surface (metres).
+ *   yawRad about +Y, 0 = facing +Z (uphill), PI = facing -Z (downhill).
+ *   pitchRad: POSITIVE = NOSE UP. Facing +Z on an 18% block: +atan(0.18); facing -Z: -atan(0.18).
+ *   (A rotation about the vehicle's local +X axis by the right-hand rule tilts a +Z nose DOWN, so
+ *   build the quaternion with angle -pitchRad about local +X.)
+ */
+import { VoxelMat, type Vec3 } from '../shared/v4_protocol';
+import {
+  CALIFORNIA,
+  SEGMENTS,
+  californiaStreetSurfaceY,
+  type CameraAnchor,
+  type GroundPose,
+  type SanFranciscoCityLayout,
+  type WireSpan,
+} from './city_layout';
+import { buildMasonryBuilding, type MasonryBuildingSpec } from './city_blocks';
+import { CityContext, mm } from './city_grid';
+import { RAIL_TERMINUS_Z, buildGround } from './city_ground';
+import {
+  buildBollard,
+  buildHydrant,
+  buildLampPost,
+  buildPalm,
+  buildPromenadeRailing,
+  buildRedwood,
+  buildStreetTree,
+  buildTrackBumper,
+  buildUtilityPole,
+  scatterRubble,
+  wireSpan,
+  type UtilityPole,
+} from './city_furniture';
+import { buildTransamericaPyramid } from './city_transamerica';
+import { buildVictorianHouse, type ExposedSide, type VictorianStyle } from './city_victorian';
+import { mulberry32 } from './noise';
+import { VoxelWorld } from './world';
+
+export const TRANSAMERICA_CENTER = { x: -24, z: -68 } as const;
+export const HERO_SHOWCASE_CENTER_XZ = { x: 18, z: -69 } as const;
+export const HERO_SHOWCASE_HALF_EXTENTS: [number, number] = [10, 6];
+
+const PASTELS: readonly VoxelMat[] = [
+  VoxelMat.PlasterMint,
+  VoxelMat.PlasterTerracotta,
+  VoxelMat.PlasterOchre,
+  VoxelMat.PlasterCream,
+  VoxelMat.PlasterSlate,
+  VoxelMat.PlasterCoral,
+];
+
+interface LotSlot {
+  zMin: number;
+  zMax: number;
+  exposed: ExposedSide;
+}
+
+/** Lot subdivision of the two hill blocks (downhill to uphill). */
+const HILL_LOTS: readonly LotSlot[] = [
+  // Block B: corner (10.6 m), three 7.6 m lots, corner (10.6 m).
+  { zMin: -12, zMax: -1.4, exposed: 'low' },
+  { zMin: -1.4, zMax: 6.2, exposed: 'none' },
+  { zMin: 6.2, zMax: 13.8, exposed: 'none' },
+  { zMin: 13.8, zMax: 21.4, exposed: 'none' },
+  { zMin: 21.4, zMax: 32, exposed: 'high' },
+  // Block A: corner (10.6 m), three 7.6 m lots, a narrow infill at the world edge.
+  { zMin: 44, zMax: 54.6, exposed: 'low' },
+  { zMin: 54.6, zMax: 62.2, exposed: 'none' },
+  { zMin: 62.2, zMax: 69.8, exposed: 'none' },
+  { zMin: 69.8, zMax: 77.4, exposed: 'none' },
+  { zMin: 77.4, zMax: 80, exposed: 'none' },
+];
+
+interface VictorianRow {
+  street: 'california' | 'parallel';
+  /** |x| of the frontage line. */
+  frontAbsX: number;
+  /** +1: lot extends away from x = 0; -1: toward x = 0. */
+  outward: 1 | -1;
+  detail: 'full' | 'reduced';
+  turretChance: number;
+}
+
+const VICTORIAN_ROWS: readonly VictorianRow[] = [
+  { street: 'california', frontAbsX: CALIFORNIA.frontageM, outward: 1, detail: 'full', turretChance: 1 },
+  { street: 'parallel', frontAbsX: 42.4, outward: -1, detail: 'reduced', turretChance: 0.5 },
+  { street: 'parallel', frontAbsX: 54.4, outward: 1, detail: 'reduced', turretChance: 0.5 },
+];
+
+export function buildSanFranciscoVoxelWorld(seed: number): { world: VoxelWorld; layout: SanFranciscoCityLayout } {
+  const t0 = performance.now();
+  const world = new VoxelWorld();
+  const ctx = new CityContext(world, seed);
+  const rng = mulberry32((seed ^ 0x5f3759df) >>> 0);
+
+  buildGround(ctx);
+  buildVictorianRows(ctx, rng);
+  buildCommercialBlocks(ctx, rng);
+  buildFlats(ctx, rng);
+  buildDowntownTowers(ctx, rng);
+  const transamerica = buildTransamericaPyramid(ctx, TRANSAMERICA_CENTER.x, TRANSAMERICA_CENTER.z);
+  buildPlazaHall(ctx);
+  const overheadWires = buildStreetFurniture(ctx);
+
+  const terrain = ctx.terrain;
+  const showcaseY = mm(terrain.groundY(HERO_SHOWCASE_CENTER_XZ.z));
+  const heroCenter: Vec3 = [HERO_SHOWCASE_CENTER_XZ.x, showcaseY, HERO_SHOWCASE_CENTER_XZ.z];
+  const establishingY = californiaStreetSurfaceY(74) + 1.7;
+  const cameraAnchors: SanFranciscoCityLayout['cameraAnchors'] = {
+    upperCaliforniaEstablishing: anchor([1.6, establishingY, 74], [-3.5, establishingY + 2.6, -40], 62),
+    plazaWaterfrontWide: anchor([34, 24, -110], [-14, 34, -66], 64),
+    heroShowcase: anchor([heroCenter[0] + 9, heroCenter[1] + 3.2, heroCenter[2] + 11], [heroCenter[0], heroCenter[1] + 1, heroCenter[2]], 50),
+  };
+
+  const layout: SanFranciscoCityLayout = {
+    seed,
+    buildMs: Math.round(performance.now() - t0),
+    solidVoxelCount: world.solidVoxelCount,
+    chunkCount: world.allocatedChunkCount,
+    houses: ctx.houses,
+    transamerica,
+    placements: buildPlacements(ctx),
+    overheadWires,
+    cameraAnchors,
+    heroShowcaseArea: { center: heroCenter, halfExtents: [...HERO_SHOWCASE_HALF_EXTENTS] as [number, number] },
+  };
+  // Every generated chunk stays in world.dirtyChunks so the first mesh/occupancy pass sees it.
+  return { world, layout };
+}
+
+const anchor = (position: Vec3, target: Vec3, fovDeg: number): CameraAnchor => ({
+  position: position.map(mm) as Vec3,
+  target: target.map(mm) as Vec3,
+  fovDeg,
+});
+
+// ---------------------------------------------------------------------------------- Victorians
+
+function pickDifferent(rng: () => number, options: readonly VoxelMat[], avoid: ReadonlyArray<VoxelMat | undefined>): VoxelMat {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const m = options[Math.floor(rng() * options.length) % options.length];
+    if (!avoid.includes(m)) return m;
+  }
+  return options.find((m) => !avoid.includes(m)) ?? options[0];
+}
+
+function pickStyle(rng: () => number, previous: VictorianStyle | undefined, queenAnneShare: number): VictorianStyle {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const r = rng();
+    const style: VictorianStyle = r < queenAnneShare ? 'queen_anne' : r < queenAnneShare + (1 - queenAnneShare) * 0.6 ? 'italianate' : 'stick_eastlake';
+    if (style !== previous) return style;
+  }
+  return 'italianate';
+}
+
+function buildVictorianRows(ctx: CityContext, rng: () => number): void {
+  for (const row of VICTORIAN_ROWS) {
+    for (const side of [-1, 1] as const) {
+      let previousPlaster: VoxelMat | undefined;
+      let previousStyle: VictorianStyle | undefined;
+      for (const lot of HILL_LOTS) {
+        const corner = lot.exposed !== 'none';
+        const turret = corner && rng() < row.turretChance;
+        const style: VictorianStyle = turret ? 'corner_tower' : corner ? 'italianate' : pickStyle(rng, previousStyle, row.street === 'california' ? 0.45 : 0.3);
+        const plaster = pickDifferent(rng, PASTELS, [previousPlaster]);
+        const accent = pickDifferent(rng, PASTELS, [plaster, previousPlaster]);
+        const trim = plaster !== VoxelMat.PlasterCream && rng() < 0.3 ? VoxelMat.PlasterCream : VoxelMat.WoodTrim;
+        const house = buildVictorianHouse(ctx, {
+          style,
+          street: row.street,
+          frontX: side * row.frontAbsX,
+          dir: (side * row.outward) as 1 | -1,
+          zMin: lot.zMin,
+          zMax: lot.zMax,
+          depthM: CALIFORNIA.lotDepthM,
+          exposed: lot.exposed,
+          plaster,
+          accent,
+          trim,
+          garage: !turret && rng() < 0.4,
+          detail: row.detail,
+          turret,
+        });
+        ctx.houses.push(house);
+        previousPlaster = plaster;
+        previousStyle = style;
+      }
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------- masonry
+
+const BRICK_FACADES: ReadonlyArray<[VoxelMat, VoxelMat, VoxelMat]> = [
+  [VoxelMat.BrickRed, VoxelMat.BrickWarm, VoxelMat.PlasterCream],
+  [VoxelMat.BrickWarm, VoxelMat.BrickRed, VoxelMat.PlasterCream],
+  [VoxelMat.PlasterCream, VoxelMat.TransamericaStone, VoxelMat.WoodTrim],
+  [VoxelMat.PlasterOchre, VoxelMat.PlasterOchre, VoxelMat.PlasterCream],
+];
+const AWNINGS: readonly VoxelMat[] = [VoxelMat.PlasterTerracotta, VoxelMat.PlasterSlate, VoxelMat.PlasterMint, VoxelMat.BrickRed];
+
+function masonryDefaults(): Omit<MasonryBuildingSpec, 'style' | 'street' | 'frontX' | 'dir' | 'zMin' | 'zMax' | 'depthM' | 'storeys' | 'facade' | 'facadeAlt' | 'trim'> {
+  return {
+    groundStoreyCells: 22,
+    upperStoreyCells: 19,
+    glass: VoxelMat.GlassDark,
+    litFraction: 0.35,
+    storefront: false,
+    cornice: 'heavy',
+    allSides: false,
+    exposedLow: false,
+    exposedHigh: false,
+    windowW: 5,
+    pitch: 9,
+    ribbon: false,
+    slabEvery: 1,
+    stackedBays: false,
+    crown: false,
+  };
+}
+
+function buildCommercialBlocks(ctx: CityContext, rng: () => number): void {
+  const lots: ReadonlyArray<[number, number]> = [
+    [-56, -45.2],
+    [-45.2, -34.4],
+    [-34.4, -24],
+  ];
+  for (const side of [-1, 1] as const) {
+    lots.forEach(([zMin, zMax], idx) => {
+      const [facade, facadeAlt, trim] = BRICK_FACADES[Math.floor(rng() * BRICK_FACADES.length) % BRICK_FACADES.length];
+      // Keep the -X side low so the pyramid reads over it from the canyon.
+      const storeys = side < 0 ? 4 + Math.floor(rng() * 2) : 4 + Math.floor(rng() * 4);
+      ctx.houses.push(
+        buildMasonryBuilding(ctx, {
+          ...masonryDefaults(),
+          style: 'commercial',
+          street: 'california',
+          frontX: side * CALIFORNIA.frontageM,
+          dir: side,
+          zMin,
+          zMax,
+          depthM: CALIFORNIA.lotDepthM,
+          storeys,
+          facade,
+          facadeAlt,
+          trim,
+          storefront: true,
+          awning: AWNINGS[Math.floor(rng() * AWNINGS.length) % AWNINGS.length],
+          exposedLow: idx === 0,
+          exposedHigh: idx === lots.length - 1,
+        }),
+      );
+    });
+  }
+}
+
+function buildFlats(ctx: CityContext, rng: () => number): void {
+  const lots: ReadonlyArray<[number, number, ExposedSide]> = [
+    [-12, 3, 'low'],
+    [3, 18, 'none'],
+    [18, 32, 'high'],
+    [44, 62, 'low'],
+    [62, 80, 'none'],
+  ];
+  for (const side of [-1, 1] as const) {
+    let previous: VoxelMat | undefined;
+    for (const [zMin, zMax, exposed] of lots) {
+      const facade = pickDifferent(rng, PASTELS, [previous]);
+      previous = facade;
+      ctx.houses.push(
+        buildMasonryBuilding(ctx, {
+          ...masonryDefaults(),
+          style: 'flats',
+          street: 'alley',
+          frontX: side * 72.4,
+          dir: side,
+          zMin,
+          zMax,
+          depthM: 96 - 72.4,
+          storeys: 4 + Math.floor(rng() * 2),
+          groundStoreyCells: 18,
+          upperStoreyCells: 17,
+          facade,
+          facadeAlt: facade,
+          trim: VoxelMat.WoodTrim,
+          stackedBays: true,
+          slabEvery: 2,
+          exposedLow: exposed === 'low',
+          exposedHigh: exposed === 'high',
+        }),
+      );
+    }
+  }
+}
+
+function buildDowntownTowers(ctx: CityContext, rng: () => number): void {
+  interface TowerLot {
+    x0: number;
+    x1: number;
+    zMin: number;
+    zMax: number;
+    street: 'cross' | 'plaza';
+  }
+  const lots: TowerLot[] = [];
+  for (const side of [-1, 1] as const) {
+    const flip = (a: number, b: number): [number, number] => (side > 0 ? [a, b] : [-b, -a]);
+    const add = (a: number, b: number, zMin: number, zMax: number, street: TowerLot['street']): void => {
+      const [x0, x1] = flip(a, b);
+      lots.push({ x0, x1, zMin, zMax, street });
+    };
+    add(30, 46, -55, -42, 'cross');
+    add(30, 46, -39, -26, 'cross');
+    add(52, 70, -54, -28, 'cross');
+    add(74, 94, -54, -30, 'cross');
+    add(58, 76, -78, -60, 'plaza');
+    add(80, 94, -76, -62, 'plaza');
+  }
+  const skins: ReadonlyArray<[VoxelMat, VoxelMat, boolean]> = [
+    [VoxelMat.TransamericaStone, VoxelMat.TransamericaGlass, false],
+    [VoxelMat.PlasterCream, VoxelMat.GlassDark, false],
+    [VoxelMat.PlasterSlate, VoxelMat.TransamericaGlass, true],
+    [VoxelMat.BrickWarm, VoxelMat.GlassDark, false],
+    [VoxelMat.Sidewalk, VoxelMat.TransamericaGlass, true],
+  ];
+  for (const lot of lots) {
+    const [facade, glass, ribbon] = skins[Math.floor(rng() * skins.length) % skins.length];
+    const heightM = 30 + rng() * 40;
+    const storeys = Math.max(8, Math.round(heightM / 3.8));
+    ctx.houses.push(
+      buildMasonryBuilding(ctx, {
+        ...masonryDefaults(),
+        style: 'tower',
+        street: lot.street,
+        frontX: lot.x0,
+        dir: 1,
+        zMin: lot.zMin,
+        zMax: lot.zMax,
+        depthM: lot.x1 - lot.x0,
+        storeys,
+        groundStoreyCells: 24,
+        upperStoreyCells: 19,
+        facade,
+        facadeAlt: facade,
+        trim: facade,
+        glass,
+        litFraction: 0.18,
+        cornice: 'light',
+        allSides: true,
+        windowW: 3,
+        pitch: 5,
+        ribbon,
+        slabEvery: 4,
+        crown: true,
+      }),
+    );
+  }
+}
+
+function buildPlazaHall(ctx: CityContext): void {
+  ctx.houses.push(
+    buildMasonryBuilding(ctx, {
+      ...masonryDefaults(),
+      style: 'hall',
+      street: 'plaza',
+      frontX: 32,
+      dir: 1,
+      zMin: -79,
+      zMax: -59,
+      depthM: 18,
+      storeys: 3,
+      groundStoreyCells: 24,
+      upperStoreyCells: 20,
+      facade: VoxelMat.PlasterCream,
+      facadeAlt: VoxelMat.TransamericaStone,
+      trim: VoxelMat.TransamericaStone,
+      litFraction: 0.5,
+      allSides: true,
+      windowW: 6,
+      pitch: 10,
+      cornice: 'heavy',
+    }),
+  );
+}
+
+// ---------------------------------------------------------------------------------- furniture
+
+function buildStreetFurniture(ctx: CityContext): WireSpan[] {
+  const wires: WireSpan[] = [];
+  const poles: UtilityPole[] = [];
+  const poleAt = (x: number, z: number): UtilityPole => {
+    const p = buildUtilityPole(ctx, x, z);
+    poles.push(p);
+    return p;
+  };
+  // California St pole line on the +X curb (VisDev 2) with corner poles on the -X curb at each
+  // intersection; spans run along the curb, across each intersection and over the street.
+  const eastZ = [78, 62, 43, 33, 10, -13, -23];
+  const westZ = [43, 33, -13, -23];
+  const east = eastZ.map((z) => poleAt(7.6, z));
+  const west = westZ.map((z) => poleAt(-7.6, z));
+  for (let n = 0; n + 1 < east.length; n++) {
+    wires.push(wireSpan(east[n].armEnds[0], east[n + 1].armEnds[0]));
+    wires.push(wireSpan(east[n].armEnds[1], east[n + 1].armEnds[1]));
+  }
+  for (const [a, b] of [
+    [0, 1],
+    [2, 3],
+  ])
+    wires.push(wireSpan(west[a].armEnds[1], west[b].armEnds[1]));
+  westZ.forEach((z, n) => wires.push(wireSpan(west[n].cap, east[eastZ.indexOf(z)].cap)));
+  // Diagonal service drops from the mid-block +X poles to the -X corners.
+  wires.push(wireSpan(east[eastZ.indexOf(62)].cap, west[westZ.indexOf(43)].cap));
+  wires.push(wireSpan(east[eastZ.indexOf(10)].cap, west[westZ.indexOf(33)].cap));
+  wires.push(wireSpan(east[eastZ.indexOf(10)].cap, west[westZ.indexOf(-13)].cap));
+  // Cross-street pole lines (along X) on the downhill sidewalk of each intersection.
+  for (const zCross of [33, -23]) {
+    for (const side of [-1, 1] as const) {
+      let previous = side > 0 ? east[eastZ.indexOf(zCross)] : west[westZ.indexOf(zCross)];
+      for (const ax of [20, 36, 60, 84]) {
+        const p = poleAt(side * ax, zCross);
+        wires.push(wireSpan(previous.cap, p.cap));
+        previous = p;
+      }
+    }
+  }
+  const nearPole = (x: number, z: number): boolean => poles.some((p) => Math.abs(p.x - x) < 2 && Math.abs(p.z - z) < 1.8);
+
+  // Street trees and lamp posts along California St.
+  const blocks: ReadonlyArray<readonly [number, number]> = [SEGMENTS.blockA, SEGMENTS.blockB, SEGMENTS.blockC];
+  let salt = 1;
+  for (const [zLo, zHi] of blocks) {
+    for (const side of [-1, 1] as const) {
+      for (let z = zLo + 3 + (side > 0 ? 0 : 5); z < zHi - 2; z += 10.5) {
+        if (!nearPole(side * 8.2, z)) buildStreetTree(ctx, side * 8.2, z, salt++);
+        const lz = z + 5.25;
+        if (lz < zHi - 1.5 && !nearPole(side * 7.6, lz)) buildLampPost(ctx, side * 7.6, lz);
+      }
+    }
+  }
+  // Parallel streets.
+  for (const [zLo, zHi] of [SEGMENTS.blockA, SEGMENTS.blockB]) {
+    for (const side of [-1, 1] as const) {
+      for (const ax of [43.4, 53.4]) {
+        for (let z = zLo + 4 + (ax > 50 ? 6 : 0); z < zHi - 3; z += 12) {
+          buildStreetTree(ctx, side * ax, z, salt++);
+          if (z + 6 < zHi - 2) buildLampPost(ctx, side * (ax > 50 ? 53.0 : 43.8), z + 6);
+        }
+      }
+    }
+  }
+  // Hydrants at each California St corner.
+  for (const side of [-1, 1] as const) for (const z of [30.6, 45.4, -10.6, -25.4]) buildHydrant(ctx, side * 7.9, z);
+
+  // Plaza: lamps on the plaza edges, bollards protecting the plaza from the roadway.
+  for (const side of [-1, 1] as const) {
+    for (let z = SEGMENTS.plaza[0] + 1.2; z < SEGMENTS.plaza[1] - 0.6; z += 2.4) buildBollard(ctx, side * 7.7, z);
+    for (const z of [-58, -79]) buildLampPost(ctx, side * 8.4, z);
+  }
+  for (const x of [-56, -40, 40, 56]) buildLampPost(ctx, x, -57.6);
+  // Redwood grove west of the pyramid.
+  let redwoodSalt = 1;
+  for (let gz = -77; gz <= -59; gz += 4.5)
+    for (let gx = -48; gx <= -39; gx += 4.5) {
+      const jx = (ctx.hash(gx * 10, 1, gz * 10, 241) - 0.5) * 2.4;
+      const jz = (ctx.hash(gx * 10, 2, gz * 10, 243) - 0.5) * 2.4;
+      buildRedwood(ctx, gx + jx, gz + jz, redwoodSalt++);
+    }
+  // Embarcadero: median palms, promenade bollards and seawall railing.
+  let palmSalt = 1;
+  for (let x = -90; x <= 90; x += 12) if (Math.abs(x) > 10) buildPalm(ctx, x, -88, palmSalt++);
+  for (let x = -94.5; x < 95; x += 3) buildBollard(ctx, x, -96.3);
+  buildPromenadeRailing(ctx, SEGMENTS.seawallZ + 0.3);
+  // Cable car terminus bumpers.
+  for (const x of CALIFORNIA.trackCentersX) buildTrackBumper(ctx, x, RAIL_TERMINUS_Z - 0.8);
+  // Loose curbside rubble.
+  scatterRubble(ctx, [SEGMENTS.blockA, SEGMENTS.blockB, SEGMENTS.blockC], 70);
+  return wires;
+}
+
+// ---------------------------------------------------------------------------------- placements
+
+function gradeAt(z: number): number {
+  return (californiaStreetSurfaceY(z + 0.5) - californiaStreetSurfaceY(z - 0.5)) / 1.0;
+}
+
+function buildPlacements(ctx: CityContext): SanFranciscoCityLayout['placements'] {
+  const t = ctx.terrain;
+  const onRoad = (x: number, z: number, yaw: number): GroundPose => {
+    const grade = gradeAt(z);
+    const facingUphill = Math.abs(yaw) < 1e-6;
+    const pitch = Math.atan(grade) * (facingUphill ? 1 : -1);
+    return { position: [mm(x), mm(t.streetY(z)), mm(z)], yawRad: mm(yaw), pitchRad: mm(pitch) };
+  };
+  const onGround = (x: number, z: number, yaw: number): GroundPose => ({ position: [mm(x), mm(t.groundY(z)), mm(z)], yawRad: mm(yaw) });
+  const parkedX = CALIFORNIA.roadHalfWidthM - 0.877 - 0.25;
+  const cybercabsParked: GroundPose[] = [
+    // +X curb: downhill traffic side, facing -Z.
+    ...[52, 66, 74, -2, 12, 26, -40].map((z) => onRoad(parkedX, z, Math.PI)),
+    // -X curb: uphill traffic side, facing +Z.
+    ...[48, 60, 4, 18, -48].map((z) => onRoad(-parkedX, z, 0)),
+  ];
+  const laneX = 3.65;
+  const cybercabsDriving: GroundPose[] = [onRoad(laneX, 57, Math.PI), onRoad(laneX, 27, Math.PI), onRoad(-laneX, 38, 0), onRoad(-laneX, 4, 0), onRoad(laneX, -38, Math.PI)];
+  const cableCars: GroundPose[] = [
+    onRoad(CALIFORNIA.trackCentersX[1], 20, Math.PI),
+    onRoad(CALIFORNIA.trackCentersX[0], 56, 0),
+    onRoad(CALIFORNIA.trackCentersX[0], -70, 0),
+  ];
+  const dummies: GroundPose[] = [
+    onGround(-9.2, 58, Math.PI / 2),
+    onGround(8.9, 15, -Math.PI / 2),
+    onGround(12, -60, Math.PI),
+    onGround(-2, -98, 0),
+  ];
+  return { cybercabsParked, cybercabsDriving, cableCars, dummies };
+}

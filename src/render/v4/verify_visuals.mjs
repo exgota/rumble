@@ -1,0 +1,232 @@
+#!/usr/bin/env node
+// Rumble v4 visual + GPU verification harness.
+//
+// Serves the repo through Vite, drives the v4 proof page in Playwright Chromium on the real GPU
+// (Apple Metal WebGPU, or ANGLE Metal WebGL2 with --backend webgl2), renders every proof shot at
+// 1280x720 after temporal GI convergence, writes individual PNGs plus a labelled contact sheet,
+// measures frame time (rAF interval, GPU-bound, timestamp-query GPU time), and records backend,
+// voxel count, chunk rebuild time and occupancy update time.
+//
+// Usage (wrap GPU runs with the slot limiter):
+//   /Users/exgota/.t3/projects/rumble/run_slot -- node src/render/v4/verify_visuals.mjs [options]
+// Options:
+//   --scene sf|smoke        proof scene (default sf)
+//   --backend webgpu|webgl2 force backend (default: auto, WebGPU first)
+//   --shots a,b,c           subset of shot names (default all, in scene order)
+//   --out <dir>             output directory (default artifacts/v4_proof)
+//   --board <file>          contact sheet path (default artifacts/v4_voxel_proof_board.jpg)
+//   --settle <n>            override settle frame count
+//   --perf-frames <n>       frames for perf measurement (default 240; 0 skips)
+//   --headed                show the browser window
+import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+const { chromium } = await import(path.join(repoRoot, 'node_modules/playwright/index.mjs'));
+const { createServer } = await import(path.join(repoRoot, 'node_modules/vite/dist/node/index.js'));
+
+function parseArgs(argv) {
+  const o = { scene: 'sf', backend: '', shots: null, out: path.join(repoRoot, 'artifacts/v4_proof'), board: path.join(repoRoot, 'artifacts/v4_voxel_proof_board.jpg'), settle: 0, perfFrames: 240, headed: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => argv[++i];
+    if (a === '--scene') o.scene = next();
+    else if (a === '--backend') o.backend = next();
+    else if (a === '--shots') o.shots = next().split(',');
+    else if (a === '--out') o.out = path.resolve(next());
+    else if (a === '--board') o.board = path.resolve(next());
+    else if (a === '--settle') o.settle = Number(next());
+    else if (a === '--perf-frames') o.perfFrames = Number(next());
+    else if (a === '--headed') o.headed = true;
+    else throw new Error(`unknown argument ${a}`);
+  }
+  return o;
+}
+
+const opts = parseArgs(process.argv.slice(2));
+const log = (...m) => console.log('[v4-visuals]', ...m);
+mkdirSync(opts.out, { recursive: true });
+
+// Cross-origin isolation (COOP + COEP) lifts Chromium's coarse 100 us performance.now() clamp, so
+// sub-millisecond chunk-rebuild and occupancy-update timings are measured, not quantised.
+const server = await createServer({
+  root: repoRoot,
+  logLevel: 'error',
+  server: {
+    port: 0,
+    strictPort: false,
+    host: '127.0.0.1',
+    headers: { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' },
+  },
+});
+await server.listen();
+const address = server.httpServer.address();
+const origin = `http://localhost:${address.port}`;
+log('vite at', origin);
+
+const browser = await chromium.launch({
+  headless: !opts.headed,
+  channel: 'chromium',
+  args: [
+    '--enable-unsafe-webgpu',
+    '--enable-gpu',
+    '--ignore-gpu-blocklist',
+    '--use-angle=metal',
+    '--enable-features=WebGPUDeveloperFeatures',
+    '--disable-gpu-vsync',
+    '--disable-frame-rate-limit',
+    '--disable-background-timer-throttling',
+    '--disable-renderer-backgrounding',
+  ],
+});
+const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
+const page = await context.newPage();
+const consoleErrors = [];
+page.on('console', (m) => {
+  if (m.type() === 'error' || m.type() === 'warning') consoleErrors.push(`${m.type()}: ${m.text()}`);
+  if (m.type() === 'error') console.log('  [page error]', m.text());
+});
+page.on('pageerror', (e) => {
+  consoleErrors.push(`pageerror: ${e.message}`);
+  console.log('  [pageerror]', e.message);
+});
+
+const query = new URLSearchParams({ scene: opts.scene, w: '1280', h: '720' });
+if (opts.backend) query.set('backend', opts.backend);
+const url = `${origin}/src/render/v4/proof.html?${query}`;
+log('open', url);
+const bootT0 = Date.now();
+await page.goto(url);
+await page.waitForFunction(() => window.__rumbleV4Ready || window.__rumbleV4Error, null, { timeout: 600000, polling: 250 });
+const bootError = await page.evaluate(() => window.__rumbleV4Error ?? null);
+if (bootError) {
+  log('BOOT FAILED:', bootError);
+  await browser.close();
+  await server.close();
+  process.exit(2);
+}
+const bootMs = Date.now() - bootT0;
+const meta = await page.evaluate(() => ({ backend: window.__rumbleV4.backend, shots: window.__rumbleV4.shotNames, titles: window.__rumbleV4.shotTitles, buildMs: window.__rumbleV4.buildMs, info: window.__rumbleV4.sceneInfo, stats: window.__rumbleV4.stats(), glowAudit: window.__rumbleV4.glowAudit() }));
+log(`backend=${meta.backend} boot=${bootMs}ms sceneBuild=${meta.buildMs.toFixed(0)}ms voxels=${meta.stats.solidVoxels} chunks=${meta.stats.allocatedChunks} quads=${meta.stats.quads}`);
+const gpuInfo = await page.evaluate(async () => {
+  const out = { webgpu: 'gpu' in navigator };
+  if (navigator.gpu) {
+    const a = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    out.adapter = a ? { vendor: a.info?.vendor, architecture: a.info?.architecture, description: a.info?.description } : null;
+  }
+  const gl = document.createElement('canvas').getContext('webgl2');
+  if (gl) {
+    const d = gl.getExtension('WEBGL_debug_renderer_info');
+    out.webgl2Renderer = gl.getParameter(d ? d.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+  }
+  return out;
+});
+log('gpu', JSON.stringify(gpuInfo));
+
+const shots = opts.shots ?? meta.shots;
+const results = [];
+for (const name of shots) {
+  const t0 = Date.now();
+  const prep = await page.evaluate((n) => window.__rumbleV4.prepareShot(n), name);
+  const settle = opts.settle || prep.settleFrames;
+  await page.evaluate((n) => window.__rumbleV4.renderFrames(n, 0), settle);
+  const file = path.join(opts.out, `${name}.png`);
+  await page.locator('#view').screenshot({ path: file });
+  const stats = await page.evaluate(() => window.__rumbleV4.stats());
+  results.push({ name, title: meta.titles[name], file, settleFrames: settle, ms: Date.now() - t0, info: prep.info, stats });
+  log(`shot ${name}: ${Date.now() - t0} ms -> ${file}`);
+}
+
+let perf = null;
+let gpuBound = null;
+if (opts.perfFrames > 0) {
+  perf = await page.evaluate((n) => window.__rumbleV4.measurePerf(n), opts.perfFrames);
+  gpuBound = await page.evaluate((n) => window.__rumbleV4.measureGpuBound(n), Math.min(120, opts.perfFrames));
+  log('perf', JSON.stringify(perf), 'gpuBound', JSON.stringify(gpuBound));
+}
+const finalStats = await page.evaluate(() => window.__rumbleV4.stats());
+
+// ---- contact sheet (composited in-page) ----
+// Board order follows the shot number in the name (shotN_...), not the render order: shots that
+// carve the world render last so the earlier views see the intact city.
+const shotNumber = (name, i) => Number(/^shot(\d+)_/.exec(name)?.[1] ?? i + 1);
+const tiles = results
+  .map((r, i) => ({ n: shotNumber(r.name, i), title: r.title, data: `data:image/png;base64,${readFileSync(r.file).toString('base64')}` }))
+  .sort((a, b) => a.n - b.n);
+const fmt = (v, d = 1) => (typeof v === 'number' ? v.toFixed(d) : 'n/a');
+const crater = results.find((r) => r.info?.occupancyUpdateMs !== undefined)?.info;
+const destruction = results.find((r) => r.info?.blastTimings)?.info?.blastTimings;
+const footer = [
+  `${meta.backend} on ${gpuInfo.adapter?.vendor ?? ''} ${gpuInfo.adapter?.architecture ?? ''} | ${meta.stats.solidVoxels.toLocaleString('en-US')} voxels @ 0.20 m, ${meta.stats.allocatedChunks.toLocaleString('en-US')} chunks, ${meta.stats.quads.toLocaleString('en-US')} quads`,
+  `GPU-bound frame p50 ${fmt(gpuBound?.p50)} ms / p95 ${fmt(gpuBound?.p95)} ms | GPU timestamp p50 ${fmt(gpuBound?.gpuTimestampP50)} ms`,
+  destruction
+    ? `${destruction.blasts} blasts: chunk rebuild p50 ${fmt(destruction.meshMsP50, 2)} / p95 ${fmt(destruction.meshMsP95, 2)} ms, occupancy update p50 ${fmt(destruction.occupancyMsP50, 3)} / p95 ${fmt(destruction.occupancyMsP95, 3)} ms`
+    : crater
+      ? `crater: ${crater.voxelsRemoved} voxels carved, chunk rebuild ${fmt(crater.chunkRebuildMs, 2)} ms, occupancy update ${fmt(crater.occupancyUpdateMs, 3)} ms`
+      : '',
+].filter(Boolean).join('    ');
+const sheetPage = await context.newPage();
+await sheetPage.goto('about:blank');
+const jpgBase64 = await sheetPage.evaluate(async ({ tiles, header, footer }) => {
+  const cols = 3;
+  const tw = 1280;
+  const th = 720;
+  const label = 46;
+  const rows = Math.ceil(tiles.length / cols);
+  const c = document.createElement('canvas');
+  c.width = cols * tw;
+  c.height = rows * (th + label) + 70 + 52;
+  const g = c.getContext('2d');
+  g.fillStyle = '#16171a';
+  g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = '#e6d3ae';
+  g.font = '600 34px ui-sans-serif, system-ui, sans-serif';
+  g.fillText(header, 24, 48);
+  for (let i = 0; i < tiles.length; i++) {
+    const img = new Image();
+    img.src = tiles[i].data;
+    await img.decode();
+    const x = (i % cols) * tw;
+    const y = 70 + Math.floor(i / cols) * (th + label);
+    g.drawImage(img, x, y + label, tw, th);
+    g.fillStyle = '#c9b38a';
+    g.font = '500 24px ui-sans-serif, system-ui, sans-serif';
+    g.fillText(`${tiles[i].n}  ${tiles[i].title}`, x + 18, y + 32);
+  }
+  g.fillStyle = '#8f8a80';
+  g.font = '500 22px ui-monospace, monospace';
+  g.fillText(footer, 24, c.height - 20);
+  return c.toDataURL('image/jpeg', 0.9).split(',')[1];
+}, { tiles, footer, header: `RUMBLE v4 - true 3D micro-voxel ray-traced proof board (${meta.backend}, Apple M4)` });
+writeFileSync(opts.board, Buffer.from(jpgBase64, 'base64'));
+log('board', opts.board);
+
+const metrics = {
+  generatedAt: new Date().toISOString(),
+  url,
+  chromium: browser.version(),
+  gpu: gpuInfo,
+  backend: meta.backend,
+  backendDescription: finalStats.backendDescription,
+  bootMs,
+  sceneBuildMs: meta.buildMs,
+  sceneInfo: meta.info,
+  voxels: meta.stats.solidVoxels,
+  allocatedChunks: meta.stats.allocatedChunks,
+  quads: meta.stats.quads,
+  occupancyBytes: meta.stats.occupancyBytes,
+  initialMeshMs: meta.stats.initialMeshMs,
+  initialOccupancyMs: meta.stats.initialOccupancyMs,
+  glowAuditOffenders: meta.glowAudit,
+  perf,
+  gpuBound,
+  finalStats,
+  shots: results.map(({ name, title, file, settleFrames, ms, info, stats }) => ({ name, title, file, settleFrames, ms, info, chunkRebuildMs: stats.lastChunkRebuildMs, chunksRebuilt: stats.lastChunksRebuilt, occupancyUpdateMs: stats.lastOccupancyUpdateMs, occupancyChunks: stats.lastOccupancyChunks })),
+  consoleErrors,
+};
+writeFileSync(path.join(opts.out, 'metrics.json'), JSON.stringify(metrics, null, 2));
+log('metrics', path.join(opts.out, 'metrics.json'));
+await browser.close();
+await server.close();

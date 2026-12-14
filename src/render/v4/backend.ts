@@ -1,0 +1,45 @@
+/** Backend contract shared by the WebGPU (WGSL) and WebGL2 (GLSL ES 3.0) implementations. */
+import type { OccupancyUploads, VoxelOccupancyGrid } from '../../voxel/occupancy';
+
+export type RenderBackendKind = 'webgpu' | 'webgl2';
+
+export interface FrameSubmission {
+  /** FRAME_FLOATS floats (see shader_constants FRAME). */
+  frame: Float32Array;
+  /** Entity table: MAX_ENTITIES * ENTITY_FLOATS (u32 dims written through a Uint32Array view). */
+  entityTable: ArrayBuffer;
+  entityCount: number;
+  /** Raster draws: entity mesh id + its row in the entity table. */
+  entityDraws: Array<{ meshId: number; tableIndex: number; castsShadowMap: boolean }>;
+  /** Region indices to rasterise in the G-buffer pass (frustum culled). */
+  visibleRegions: number[];
+  /** Region indices for the sun shadow map pass. */
+  shadowRegions: number[];
+  /** Debris instances: DEBRIS_FLOATS per particle. */
+  debris: Float32Array;
+  debrisCount: number;
+  /** Wire ribbon vertex count currently uploaded. */
+  drawWires: boolean;
+}
+
+export const ENTITY_FLOATS = 44;
+export const DEBRIS_FLOATS = 12;
+
+export interface RenderBackend {
+  readonly kind: RenderBackendKind;
+  readonly description: string;
+  resize(width: number, height: number): void;
+  uploadPalette(palette: Float32Array): void;
+  uploadRegion(region: number, words: Uint32Array | undefined): void;
+  uploadOccupancy(grid: VoxelOccupancyGrid, uploads: OccupancyUploads): void;
+  uploadEntityHeap(heap: Uint8Array, byteStart: number, byteEnd: number, reallocated: boolean): void;
+  setEntityMesh(meshId: number, words: Uint32Array): void;
+  deleteEntityMesh(meshId: number): void;
+  setWires(vertices: Float32Array): void;
+  render(submission: FrameSubmission): void;
+  /** Most recent GPU frame duration in ms (timestamp queries), or null when unavailable. */
+  gpuFrameMs(): number | null;
+  /** Resolves when all submitted GPU work has completed. */
+  finish(): Promise<void>;
+  dispose(): void;
+}
