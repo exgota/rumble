@@ -1,0 +1,25 @@
+# Rumble authoritative PvP room server.
+# Target plan: Cloudflare Workers Paid ($5/mo). Durable Objects on the SQLite backend
+# with Hibernatable WebSockets: a room only accrues duration while players are actively
+# sending input; empty or idle rooms stop ticking and hibernate.
+#
+# Local:   npx wrangler dev --config worker/wrangler.toml
+# Deploy:  requires explicit owner approval (see GOAL.md hard rules).
+
+name = "rumble-pvp"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "RUMBLE_ROOM"
+class_name = "RumbleRoomDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RumbleRoomDO"]
+
+[vars]
+# Comma-separated list of allowed browser origins for the WebSocket upgrade.
+# Empty means any origin (fine for a tech demo; tighten before a public launch).
+ALLOWED_ORIGINS = ""
