@@ -226,12 +226,12 @@ try {
   assert.equal(report.tunneling_events, 0);
   assert.equal(report.nan_or_inf_events, 0);
   assert.equal(report.camera_underworld_events, 0);
-  assert.ok(report.ragdoll_knockbacks_observed >= 1);
+  assert.ok(report.ragdoll_knockbacks_observed >= 4);
   assert.ok(report.heist_or_setpiece_triggers >= 1);
   assert.ok(report.train_cars_inside_relay > 0, 'train missed the tower');
   assert.ok(report.ragdolls_recovered > 0, 'no launched ragdoll regained its footing');
   assert.ok(determinism);
-  assert.ok(growth <= 30);
+  assert.ok(growth <= 5);
   verifyControls();
   console.log('PASS: two 900-tick replays, three resets, controls and render interpolation');
 } finally {
