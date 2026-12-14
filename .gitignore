@@ -11,3 +11,8 @@ research/web_clips/**/*.mp4
 research/web_clips/**/*.wav
 research/official_clips/**/*.mp4
 research/official_clips/**/*.wav
+research/references/**/*.mp4
+research/references/**/*.webm
+research/references/**/*.wav
+research/references/**/*.mp3
+research/references/**/*.m4a
