@@ -3,13 +3,15 @@
  *
  * Layout (fixes Aftershock's cluttered, conflicting HUD):
  *  - top-left      objective, destruction %, combo badge, live FPS + frame time
+ *  - top-center    deathmatch scoreboard pill (Team A vs Team B · clock), local HP bar and
+ *                  a three-line knockout feed; hidden in solo modes
  *  - center        dynamic crosshair (spreads on blast / winch tension / vortex charge,
  *                  flashes on hitstop)
- *  - bottom-center 6-tool hotbar with persistent cooldown progress bars
- *  - bottom-right  single-line action strip (K, U, R, T when a showcase is wired, Enter,
- *                  Share Replay)
- *  - Enter         minimal overlay: Auto Showcase, Free Play, Meridian Safe Heist,
- *                  Money Train Derailment, join/create PvP room, replay hash copy
+ *  - bottom-center 7-tool hotbar (1-6, P) with persistent cooldown progress bars
+ *  - bottom-right  single-line action strip (K, U, R, V, T when a showcase is wired,
+ *                  Enter, Share Replay)
+ *  - Enter         minimal overlay: Solo Explore, 1v1 / 2v2 Deathmatch quick match (no
+ *                  login), Auto Showcase, stunt modes, join/create private room, replay
  *
  * Performance contract: `update()` never reads layout and only writes to the DOM when a
  * displayed value actually changes (quantized), so steady-state cost is a handful of number
@@ -25,10 +27,33 @@ export interface HudFrameMetrics {
 
 export type HudModeId = ObjectiveState['mode'];
 
+export type QuickMatchMode = 'deathmatch_1v1' | 'deathmatch_2v2';
+
+/** Scoreboard input; `RumblePvpClient.match` plus the local seat fits it directly. */
+export interface HudMatchState {
+  mode: QuickMatchMode | 'open_chaos';
+  timeLeftSec: number;
+  teamScores: [number, number];
+  /** 'team_0' | 'team_1' | 'draw' once the round is decided. */
+  winner?: string | null;
+  localTeam?: 0 | 1 | null;
+  /** Local player's HP (0-100); omit to hide the HP bar. */
+  localHp?: number | null;
+}
+
+export interface HudKnockout {
+  victimName: string;
+  /** Absent when the victim fell on their own. */
+  actorName?: string;
+  cause?: 'blast' | 'debris' | 'fall';
+}
+
 export interface RumbleHudOptions {
   parent?: HTMLElement;
-  /** Free Play / Meridian Safe Heist / Money Train Derailment chosen in the overlay. */
+  /** Solo Explore / Free Play / Meridian Safe Heist / Money Train Derailment chosen in the overlay. */
   onSelectMode?: (mode: Exclude<HudModeId, 'pvp_room'>) => void;
+  /** Zero-login quick match. Adds the 1v1 and 2v2 Deathmatch buttons to the overlay. */
+  onQuickMatch?: (mode: QuickMatchMode) => void;
   /** Join an existing room (room id) or create a new one (null). */
   onJoinRoom?: (roomId: string | null) => void;
   /** Current shareable replay hash (`#replay=...`). */
@@ -50,6 +75,19 @@ const TOOL_LABELS: Record<ToolId, string> = {
   strike: 'Strike',
   portal: 'Portals',
 };
+const TOOL_HOTKEYS: Record<ToolId, string> = {
+  rocket: '1',
+  cutter: '2',
+  winch: '3',
+  vortex: '4',
+  sling: '5',
+  strike: '6',
+  portal: 'P',
+};
+const TEAM_LABELS = ['Team A', 'Team B'] as const;
+const QUICK_MATCH_LABELS: Record<QuickMatchMode, string> = { deathmatch_1v1: '1v1', deathmatch_2v2: '2v2' };
+const KO_FEED_LINES = 3;
+const KO_FEED_MS = 4_000;
 const FPS_REFRESH_MS = 250;
 const STYLE_ELEMENT_ID = 'rumble-hud-style';
 
@@ -106,12 +144,46 @@ const CSS = `
 .rh-showcase:hover{background:#ff9d5c}
 .rh-showcase small{font-size:11px;font-weight:600;color:rgba(20,16,12,.7)}
 .rh-showcase kbd{background:rgba(20,16,12,.16);color:#14100c;margin:0 0 0 6px}
-.rh-toast{position:absolute;left:50%;top:18px;transform:translateX(-50%);padding:6px 12px;font-size:12px;opacity:0;
+.rh-toast{position:absolute;left:50%;top:156px;transform:translateX(-50%);padding:6px 12px;font-size:12px;opacity:0;
   transition:opacity 160ms ease-out}
+.rh-match{position:absolute;left:50%;top:14px;transform:translateX(-50%);display:flex;flex-direction:column;
+  align-items:center;gap:6px;contain:layout paint}
+.rh-match[hidden]{display:none}
+.rh-score{display:flex;align-items:center;gap:12px;padding:6px 6px 6px 14px;border-radius:999px;font-size:12px;
+  color:#9aa6b2;white-space:nowrap}
+.rh-team{display:flex;align-items:center;gap:7px}
+.rh-team i{width:7px;height:7px;border-radius:50%}
+.rh-team-a i{background:#57c7ff}
+.rh-team-b i{background:#ff6b5e}
+.rh-team.rh-local .rh-team-name{color:#eef2f6}
+.rh-team b{min-width:2ch;text-align:center;font-size:17px;font-weight:700;color:#eef2f6}
+.rh-vs{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#6b7682}
+.rh-clock{min-width:5.5ch;padding:3px 10px;border-radius:999px;background:rgba(255,255,255,.08);color:#eef2f6;
+  text-align:center;font:600 12px ui-monospace,SFMono-Regular,Menlo,monospace}
+.rh-clock.rh-decided{background:#ffd166;color:#14100c;font-family:inherit}
+.rh-hp{width:168px;height:3px;border-radius:2px;background:rgba(255,255,255,.12);overflow:hidden}
+.rh-hp[hidden]{display:none}
+.rh-hp-fill{height:100%;width:100%;background:#3ddc97;transform-origin:left center}
+.rh-hp.rh-low .rh-hp-fill{background:#ff6b5e}
+.rh-feed{display:grid;gap:3px;justify-items:center}
+.rh-feed div{padding:3px 10px;border-radius:999px;font-size:12px;color:#c9d2db;opacity:0;transition:opacity 160ms ease-out}
+.rh-feed div.rh-show{opacity:1}
+.rh-feed div:empty{display:none}
+.rh-feed em{font-style:normal;color:#eef2f6}
 .rh-toast.rh-show{opacity:1}
 .rh-overlay{position:absolute;inset:0;display:grid;place-items:center;background:rgba(5,7,10,.45);pointer-events:auto}
 .rh-overlay[hidden]{display:none}
-.rh-sheet{width:min(420px,calc(100vw - 32px));padding:16px}
+.rh-sheet{width:min(480px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;padding:16px}
+.rh-play{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.rh-card{display:flex;flex-direction:column;align-items:flex-start;gap:3px;min-height:58px;padding:10px 12px;
+  text-align:left;font-size:14px;font-weight:650}
+.rh-card small{font-size:11px;font-weight:500;color:#9aa6b2}
+.rh-card kbd{margin:0 0 0 4px}
+.rh-card.rh-showcase{margin:0;display:flex;justify-content:flex-start}
+.rh-card.rh-showcase small{color:rgba(20,16,12,.7)}
+.rh-card-a{box-shadow:inset 3px 0 0 #57c7ff}
+.rh-card-b{box-shadow:inset 3px 0 0 #ff6b5e}
+@media (max-width:420px){.rh-play{grid-template-columns:1fr}}
 .rh-sheet h2{margin:0 0 10px;font-size:13px;font-weight:650;color:#9aa6b2;text-transform:uppercase;letter-spacing:.08em}
 .rh-modes{display:grid;gap:6px}
 .rh-mode{display:flex;justify-content:space-between;align-items:center;text-align:left;padding:9px 11px;font-size:14px}
@@ -122,8 +194,13 @@ const CSS = `
 .rh-input:focus-visible{outline:2px solid rgba(255,255,255,.9);outline-offset:1px}
 .rh-divider{height:1px;background:rgba(255,255,255,.08);margin:14px 0 12px}
 @media (max-width:1720px){.rh-actions{bottom:84px}}
-@media (prefers-reduced-motion:reduce){.rh-crosshair i,.rh-toast,.rh-button{transition:none}.rh-button:active{transform:none}}
+@media (prefers-reduced-motion:reduce){.rh-crosshair i,.rh-toast,.rh-button,.rh-feed div{transition:none}.rh-button:active{transform:none}}
 `;
+
+interface FeedLine {
+  root: HTMLElement;
+  expiresAtMs: number;
+}
 
 interface SlotElements {
   root: HTMLElement;
@@ -172,6 +249,13 @@ export class RumbleHud {
   private readonly replayInput: HTMLInputElement;
   private readonly toast: HTMLElement;
   private readonly keyListener: ((event: KeyboardEvent) => void) | null;
+  private readonly matchEl: HTMLElement;
+  private readonly teamEls: [HTMLElement, HTMLElement];
+  private readonly scoreEls: [HTMLElement, HTMLElement];
+  private readonly clockEl: HTMLElement;
+  private readonly hpEl: HTMLElement;
+  private readonly hpFill: HTMLElement;
+  private readonly feedLines: FeedLine[] = [];
 
   // Last-written values (DOM is touched only when these change).
   private lastTitle = '';
@@ -188,6 +272,14 @@ export class RumbleHud {
   private spreadKick = 0;
   private lastSmokeCount = 0;
   private lastUpdateMs = 0;
+  private matchVisible = false;
+  private lastScores: [number, number] = [-1, -1];
+  private lastClock = '';
+  private lastDecided = false;
+  private lastLocalTeam: 0 | 1 | null | undefined = undefined;
+  private lastHpKey = -2;
+  private feedCursor = 0;
+  private feedLive = 0;
 
   constructor(options: RumbleHudOptions = {}) {
     this.options = options;
@@ -215,15 +307,46 @@ export class RumbleHud {
     perf.appendChild(this.perfEl);
     this.netEl = element('span', 'rh-net', perf, '');
 
+    // Top-center deathmatch scoreboard (hidden until setMatch() gets a match).
+    this.matchEl = element('div', 'rh-match', this.root);
+    this.matchEl.hidden = true;
+    const score = element('div', 'rh-score rh-panel', this.matchEl);
+    score.setAttribute('role', 'status');
+    score.setAttribute('aria-label', 'Match score');
+    const team = (index: 0 | 1) => {
+      const root = element('span', `rh-team ${index === 0 ? 'rh-team-a' : 'rh-team-b'}`, score);
+      const dot = element('i', '');
+      const name = element('span', 'rh-team-name', undefined, TEAM_LABELS[index]);
+      const value = element('b', '', undefined, '0');
+      if (index === 0) root.append(dot, name, value);
+      else root.append(value, name, dot);
+      return { root, value };
+    };
+    const teamA = team(0);
+    element('span', 'rh-vs', score, 'vs');
+    const teamB = team(1);
+    this.teamEls = [teamA.root, teamB.root];
+    this.scoreEls = [teamA.value, teamB.value];
+    this.clockEl = element('span', 'rh-clock', score, '3:00');
+    this.hpEl = element('div', 'rh-hp', this.matchEl);
+    this.hpEl.hidden = true;
+    this.hpEl.setAttribute('aria-hidden', 'true');
+    this.hpFill = element('div', 'rh-hp-fill', this.hpEl);
+    const feed = element('div', 'rh-feed', this.matchEl);
+    feed.setAttribute('aria-live', 'polite');
+    for (let index = 0; index < KO_FEED_LINES; index++) {
+      this.feedLines.push({ root: element('div', 'rh-panel', feed), expiresAtMs: 0 });
+    }
+
     // Center crosshair.
     this.crosshair = element('div', 'rh-crosshair', this.root);
     for (const part of ['rh-dot', 'rh-n', 'rh-s', 'rh-e', 'rh-w']) element('i', part, this.crosshair);
 
     // Bottom-center hotbar.
     const hotbar = element('div', 'rh-hotbar rh-panel', this.root);
-    TOOL_ORDER.forEach((tool, index) => {
+    TOOL_ORDER.forEach((tool) => {
       const slot = element('div', 'rh-slot', hotbar);
-      element('span', 'rh-key', slot, String(index + 1));
+      element('span', 'rh-key', slot, TOOL_HOTKEYS[tool]);
       element('div', 'rh-label', slot, TOOL_LABELS[tool]);
       const cooldownText = element('div', 'rh-cd', slot, 'Ready');
       const bar = element('div', 'rh-bar', slot);
@@ -242,8 +365,9 @@ export class RumbleHud {
     hint('K', 'Detonate');
     hint('U', 'Money Train');
     hint('R', 'Instant Reset');
+    hint('V', 'Grapple');
     if (options.onRunShowcase) hint('T', 'Demo');
-    hint('Enter', 'Stunts/PvP');
+    hint('Enter', 'Play');
     const share = element('button', 'rh-button', actions, 'Share Replay');
     share.type = 'button';
     share.addEventListener('click', () => void this.copyReplayLink());
@@ -260,16 +384,31 @@ export class RumbleHud {
     const sheet = element('div', 'rh-sheet rh-panel', this.overlay);
     sheet.setAttribute('role', 'dialog');
     sheet.setAttribute('aria-modal', 'true');
-    sheet.setAttribute('aria-label', 'Modes and PvP');
+    sheet.setAttribute('aria-label', 'Play modes');
+    // Everything is unlocked from the first second: no login, no saves, no progression.
+    element('h2', '', sheet, 'Play');
+    const play = element('div', 'rh-play', sheet);
+    const card = (className: string, label: string, detail: string, onClick: () => void, key?: string) => {
+      const button = element('button', `rh-button rh-card ${className}`, play);
+      button.type = 'button';
+      button.append(document.createTextNode(label));
+      const small = element('small', '', button, detail);
+      if (key) element('kbd', '', small, key);
+      button.addEventListener('click', onClick);
+    };
+    card('', 'Solo Explore', 'Offline SF sandbox · all tools', () => {
+      this.options.onSelectMode?.('explore');
+      this.toggleOverlay(false);
+    });
     if (options.onRunShowcase) {
-      const showcase = element('button', 'rh-button rh-showcase', sheet);
-      showcase.type = 'button';
-      showcase.append(document.createTextNode('Auto Showcase'));
-      const detail = element('small', '', showcase, '15 s · four acts');
-      element('kbd', '', detail, 'T');
-      showcase.addEventListener('click', () => this.runShowcase());
+      card('rh-showcase', 'Auto Showcase', '15 s · four acts', () => this.runShowcase(), 'T');
     }
-    element('h2', '', sheet, 'Mode');
+    if (options.onQuickMatch) {
+      card('rh-card-a', '1v1 Deathmatch', 'Quick match · no login', () => this.quickMatch('deathmatch_1v1'));
+      card('rh-card-b', '2v2 Deathmatch', 'Team quick match · no login', () => this.quickMatch('deathmatch_2v2'));
+    }
+    element('div', 'rh-divider', sheet);
+    element('h2', '', sheet, 'Stunts');
     const modes = element('div', 'rh-modes', sheet);
     const modeButton = (mode: Exclude<HudModeId, 'pvp_room'>, label: string, detail: string) => {
       const button = element('button', 'rh-button rh-mode', modes);
@@ -286,7 +425,7 @@ export class RumbleHud {
     modeButton('money_train', 'Money Train Derailment', 'U to dispatch');
 
     element('div', 'rh-divider', sheet);
-    element('h2', '', sheet, 'PvP room');
+    element('h2', '', sheet, 'Private room');
     const roomRow = element('div', 'rh-row', sheet);
     this.roomInput = element('input', 'rh-input', roomRow);
     this.roomInput.placeholder = 'room code';
@@ -334,6 +473,72 @@ export class RumbleHud {
     this.updatePerf(metrics, nowMs);
     this.updateCrosshair(snapshot, dt);
     this.updateHotbar(snapshot.tools, snapshot.activeTool);
+    if (this.feedLive > 0) this.expireFeed(nowMs);
+  }
+
+  /**
+   * Deathmatch scoreboard pill. Pass null in solo modes (hides it). Safe to call every
+   * frame: the DOM is written only when a displayed value changes.
+   */
+  setMatch(match: HudMatchState | null): void {
+    const visible = match !== null && match.mode !== 'open_chaos';
+    if (visible !== this.matchVisible) {
+      this.matchVisible = visible;
+      this.matchEl.hidden = !visible;
+    }
+    if (!match || !visible) return;
+    for (const index of [0, 1] as const) {
+      const value = match.teamScores[index];
+      if (value !== this.lastScores[index]) {
+        this.lastScores[index] = value;
+        this.scoreEls[index].textContent = String(value);
+      }
+    }
+    const decided = Boolean(match.winner);
+    const clock = decided ? winnerLabel(match.winner as string) : formatClock(match.timeLeftSec);
+    if (clock !== this.lastClock) {
+      this.lastClock = clock;
+      this.clockEl.textContent = clock;
+    }
+    if (decided !== this.lastDecided) {
+      this.lastDecided = decided;
+      this.clockEl.classList.toggle('rh-decided', decided);
+    }
+    const localTeam = match.localTeam ?? null;
+    if (localTeam !== this.lastLocalTeam) {
+      this.lastLocalTeam = localTeam;
+      this.teamEls[0].classList.toggle('rh-local', localTeam === 0);
+      this.teamEls[1].classList.toggle('rh-local', localTeam === 1);
+    }
+    const hp = match.localHp ?? null;
+    const hpKey = hp === null || !Number.isFinite(hp) ? -1 : Math.max(0, Math.min(100, Math.round(hp)));
+    if (hpKey !== this.lastHpKey) {
+      const hidden = hpKey === -1;
+      if (hidden !== this.hpEl.hidden) this.hpEl.hidden = hidden;
+      this.lastHpKey = hpKey;
+      if (hpKey >= 0) {
+        this.hpFill.style.transform = `scaleX(${hpKey / 100})`;
+        this.hpEl.classList.toggle('rh-low', hpKey < 35);
+      }
+    }
+  }
+
+  /** Adds a line to the knockout feed under the scoreboard (newest replaces oldest). */
+  pushKnockout(knockout: HudKnockout, nowMs: number = performance.now()): void {
+    const line = this.feedLines[this.feedCursor];
+    this.feedCursor = (this.feedCursor + 1) % this.feedLines.length;
+    const victim = element('em', '', undefined, knockout.victimName);
+    if (knockout.actorName) {
+      const actor = element('em', '', undefined, knockout.actorName);
+      line.root.replaceChildren(actor, document.createTextNode(' KO\u2019d '), victim);
+    } else {
+      const fate = knockout.cause === 'fall' ? ' fell into the bay' : ' was knocked out';
+      line.root.replaceChildren(victim, document.createTextNode(fate));
+    }
+    line.root.parentElement?.appendChild(line.root); // newest at the bottom
+    if (line.expiresAtMs === 0) this.feedLive++;
+    line.expiresAtMs = nowMs + KO_FEED_MS;
+    line.root.classList.add('rh-show');
   }
 
   /** Short network status label next to the FPS readout, e.g. "PvP abc · 42 ms". */
@@ -351,7 +556,7 @@ export class RumbleHud {
     if (open) {
       this.replayInput.value = this.options.getReplayHash?.() ?? '';
       if (document.pointerLockElement) document.exitPointerLock();
-      const first = this.overlay.querySelector<HTMLButtonElement>('.rh-showcase, .rh-mode');
+      const first = this.overlay.querySelector<HTMLButtonElement>('.rh-card, .rh-mode');
       first?.focus();
     }
     this.options.onOverlayToggle?.(open);
@@ -398,6 +603,22 @@ export class RumbleHud {
     ) {
       event.preventDefault();
       this.runShowcase();
+    }
+  }
+
+  private quickMatch(mode: QuickMatchMode): void {
+    this.toggleOverlay(false);
+    this.options.onQuickMatch?.(mode);
+    this.showToast(`Finding a ${QUICK_MATCH_LABELS[mode]} match\u2026`);
+  }
+
+  private expireFeed(nowMs: number): void {
+    for (const line of this.feedLines) {
+      if (line.expiresAtMs !== 0 && nowMs >= line.expiresAtMs) {
+        line.expiresAtMs = 0;
+        line.root.classList.remove('rh-show');
+        this.feedLive--;
+      }
     }
   }
 
@@ -526,4 +747,17 @@ export class RumbleHud {
       }
     }
   }
+}
+
+function formatClock(seconds: number): string {
+  const total = Math.max(0, Math.ceil(Number.isFinite(seconds) ? seconds : 0));
+  const minutes = Math.floor(total / 60);
+  const rest = total % 60;
+  return `${minutes}:${rest < 10 ? '0' : ''}${rest}`;
+}
+
+function winnerLabel(winner: string): string {
+  if (winner === 'team_0') return `${TEAM_LABELS[0]} wins`;
+  if (winner === 'team_1') return `${TEAM_LABELS[1]} wins`;
+  return 'Draw';
 }
