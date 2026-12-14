@@ -101,6 +101,9 @@ async function boot() {
     getReplayHash() {
       return encodeReplayHash({ seed: sim.seed, frames: replayFrames });
     },
+    onRunShowcase() {
+      void bridge.startBench(sim.seed);
+    },
     onOverlayToggle(open) {
       promptEl.style.display = open || benchActive ? 'none' : document.pointerLockElement ? 'none' : 'block';
     },
