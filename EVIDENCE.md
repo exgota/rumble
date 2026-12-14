@@ -30,7 +30,8 @@ Source report: [research/MASTER_QA_REPORT.md](research/MASTER_QA_REPORT.md)
 
 | Build | Commit | `verify_all.py` | Backend | Avg FPS | p50 / p95 / p99 ms | Draw Calls | Gzip MB | Sleeping @8s | Reset Leak | Audio (Mean/Max/DR) | Multimodal Audit |
 |---|---|---|---|---:|---|---:|---:|---:|---|---|---|
-| **v1 Integrated Baseline** | `main` (v1) | **PASS** | ANGLE Metal (Apple M4) | ~532 | 1.0 / 5.7 / 9.6 | 82 | 0.882 | 100% | 0.0 MB | -18.4 / -1.8 / 16.6 dB | **Pass with polish targets**: train-through-tower collapse & audio already beat Aftershock; next pass upgrades PBR detail, fireballs/embers/smoke-carving contrast, organic debris SFX, and ragdoll exaggeration. |
+| **v1 Integrated Baseline** | `9ebbcc8` | **PASS** | ANGLE Metal (Apple M4) | ~532 | 1.0 / 5.7 / 9.6 | 82 | 0.882 | 100% | 0.0 MB | -18.4 / -1.8 / 16.6 dB | Passed gates, but flat procedural boxes looked toy-like compared to Aftershock. |
+| **v2 Photoreal PBR + 4-Act Polish** | `main` (v2) | **PASS** | ANGLE Metal (Apple M4) | 258.3 | 3.7 / 8.3 / 13.05 | 137 | 5.532 | 90.4% | 0.09 MB | -17.2 / -1.5 / 15.7 dB | Huge visual leap: Poly Haven HDRI/PBR, recessed facades, sculpted cars/train, 10 ragdoll launches, fireballs, 97.4%->0% carved smoke holes. Ready for v3 SF + Portals + Grapple. |
 
 ---
 
