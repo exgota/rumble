@@ -28,7 +28,9 @@ Source report: [research/MASTER_QA_REPORT.md](research/MASTER_QA_REPORT.md)
 
 ## Stage 2 — Vertical Slice Integration Log
 
-*(Starts after Stage 1 Champion Engine lands on `main`.)*
+| Build | Commit | `verify_all.py` | Backend | Avg FPS | p50 / p95 / p99 ms | Draw Calls | Gzip MB | Sleeping @8s | Reset Leak | Audio (Mean/Max/DR) | Multimodal Audit |
+|---|---|---|---|---:|---|---:|---:|---:|---|---|---|
+| **v1 Integrated Baseline** | `main` (v1) | **PASS** | ANGLE Metal (Apple M4) | ~532 | 1.0 / 5.7 / 9.6 | 82 | 0.882 | 100% | 0.0 MB | -18.4 / -1.8 / 16.6 dB | **Pass with polish targets**: train-through-tower collapse & audio already beat Aftershock; next pass upgrades PBR detail, fireballs/embers/smoke-carving contrast, organic debris SFX, and ragdoll exaggeration. |
 
 ---
 
