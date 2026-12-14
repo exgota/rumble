@@ -1,0 +1,1059 @@
+/**
+ * Voxel carving and structural fracture bridge for Rumble v4.
+ *
+ * - `carveSphere` / `carveBeam` remove micro-voxels with jagged, material-aware edges
+ *   (plaster gives way first, timber studs survive the crater rim and are counted as exposed),
+ *   lower the street through the crater field, and break cable-car rail segments.
+ * - Every structure voxel belongs to a structural member. Members fail on lost voxels, severed
+ *   layers, impact impulses (debris, thrown Cybercabs) or winch overload.
+ * - A failed member detaches as a Rapier rigid body carrying its voxels (`DynamicVoxelIslandDesc`).
+ *   Members resting on it re-check their support; slabs that lose 60% of their supporting weight
+ *   fall a few ticks later and lean toward the missing side, so collapses chain story by story.
+ * - Settled islands become fixed rubble and are stamped back into the voxel field, so wreckage
+ *   stays playable cover for the rest of the match.
+ */
+import R from '@dimforge/rapier3d-compat';
+import {
+  VOXEL_SIZE_M,
+  VoxelMat,
+  type DynamicVoxelIslandDesc,
+  type Quat,
+  type Vec3,
+  type VoxelCarveBeamOp,
+  type VoxelCarveResult,
+  type VoxelCarveSphereOp,
+} from '../../shared/v4_protocol.ts';
+import { hashUnit3, type StateHasher } from './deterministic_random.ts';
+import {
+  ColliderRegistry,
+  DEBRIS_GROUPS,
+  type ColliderOwner,
+  FRESH_DEBRIS_GROUPS,
+  SOLID_OVERLAP_QUERY_GROUPS,
+  STRUCTURE_GROUPS,
+} from './physics_registry.ts';
+import {
+  RAIL_LINE_COUNT,
+  RAIL_SEGMENTS_PER_RAIL,
+  railTrackAt,
+  streetElevationAt,
+} from './terrain.ts';
+import {
+  CraterField,
+  GRID_DIM_X,
+  GRID_DIM_Y,
+  GRID_DIM_Z,
+  MATERIAL_PROPERTIES,
+  StructureGenerator,
+  VoxelField,
+  chunkKeyLabel,
+  chunkKeyOf,
+  isGlass,
+  voxelCenterX,
+  voxelCenterY,
+  voxelCenterZ,
+  voxelIndexX,
+  voxelIndexY,
+  voxelIndexZ,
+  voxelMinX,
+  voxelMinY,
+  voxelMinZ,
+  type StructuralMemberDef,
+} from './voxel_field.ts';
+import {
+  FIXED_STEP_SEC,
+  clamp,
+  fromRapierRotation,
+  fromRapierVector,
+  isFiniteQuat,
+  isFiniteVec3,
+  pointSegmentDistance,
+  rotateVec3,
+} from './vector_math.ts';
+
+const AIR = VoxelMat.Air as number;
+const VOXEL_VOLUME_M3 = VOXEL_SIZE_M * VOXEL_SIZE_M * VOXEL_SIZE_M;
+const CASCADE_DELAY_TICKS = 5;
+const FRESH_GRACE_TICKS = 12;
+const SETTLE_QUIET_TICKS = 45;
+const MAX_ACTIVE_ISLANDS = 220;
+const CONTACT_FORCE_THRESHOLD_N = 2.0e5;
+/** Slower contacts are resting or sliding debris, not impacts (m/s). */
+const MIN_IMPACT_SPEED = 3;
+/**
+ * Solver guard: no falling or blasted island in this map legitimately exceeds these speeds
+ * (a 60 m drop reaches 34 m/s). Thrown islands (sling, vortex) carry credit and get the higher cap.
+ */
+const MAX_DEBRIS_SPEED = 40;
+const MAX_THROWN_DEBRIS_SPEED = 60;
+const MAX_DEBRIS_ANGULAR_SPEED = 8;
+/**
+ * Most speed (m/s) contact resolution may add to an island in one tick. Heavy stacked stories
+ * (pyramid floors weigh 70-590 t) sink into each other and Rapier's depenetration then flings them
+ * upward; Rapier 0.14's JS binding exposes no max corrective velocity, so the cap lives here.
+ * Weapon pushes are applied before `capturePreStepVelocities` and are not limited.
+ */
+const MAX_CONTACT_SPEED_GAIN = 10;
+
+/** Removed-voxel fraction at which a member gives way. */
+const FAILURE_FRACTION: Record<StructuralMemberDef['kind'], number> = {
+  foundation: 0.7,
+  slab: 0.55,
+  wall: 0.5,
+  post: 0.55,
+  roof: 0.6,
+  pile: 0.5,
+};
+
+/** Impact impulse (N*s) a member absorbs before it fails. Stone (pyramid) members are 3x tougher. */
+const IMPACT_STRENGTH: Record<StructuralMemberDef['kind'], number> = {
+  foundation: 1.2e5,
+  slab: 4.0e4,
+  wall: 2.6e4,
+  post: 1.6e4,
+  roof: 3.5e4,
+  pile: 1.8e4,
+};
+
+/** Static force (N) a winch must hold on a member to rip it out. */
+const WINCH_CAPACITY: Record<StructuralMemberDef['kind'], number> = {
+  foundation: 2.0e6,
+  slab: 2.5e5,
+  wall: 1.6e5,
+  post: 1.0e5,
+  roof: 2.0e5,
+  pile: 1.2e5,
+};
+
+export type FractureCause =
+  | 'rocket'
+  | 'mortar'
+  | 'carbine'
+  | 'cutter'
+  | 'sledge'
+  | 'blade'
+  | 'charge'
+  | 'orbital'
+  | 'impact'
+  | 'winch'
+  | 'vortex'
+  | 'collapse';
+
+export interface VoxelIsland {
+  islandId: number;
+  desc: DynamicVoxelIslandDesc;
+  body: R.RigidBody;
+  colliders: R.Collider[];
+  /** Collider shapes, kept for the fresh-overlap query. */
+  shapes: R.Cuboid[];
+  buildingId: number;
+  memberIds: number[];
+  originVoxel: [number, number, number];
+  createdTick: number;
+  quietTicks: number;
+  settled: boolean;
+  fresh: boolean;
+  stamped: Int32Array | null;
+  position: Vec3;
+  rotation: Quat;
+  previousPosition: Vec3;
+  previousRotation: Quat;
+  linearVelocity: Vec3;
+  /** Player index credited for crushes while thrown (sling, vortex, winch), else -1. */
+  creditPlayer: number;
+  creditUntilTick: number;
+  creditCause: 'debris_crush' | 'portal_fling';
+}
+
+export type FractureEvent =
+  | { kind: 'carve'; op: VoxelCarveSphereOp | VoxelCarveBeamOp; result: VoxelCarveResult; cause: FractureCause; tick: number }
+  | {
+      kind: 'island_detached';
+      island: DynamicVoxelIslandDesc;
+      /** World voxel index of island local voxel (0,0,0); renderers clear the static voxels listed in `island.voxels`. */
+      originVoxel: [number, number, number];
+      buildingId: number;
+      memberIds: number[];
+      cause: FractureCause;
+      tick: number;
+    }
+  | { kind: 'island_settled'; islandId: number; position: Vec3; rotation: Quat; tick: number }
+  | { kind: 'island_removed'; islandId: number; tick: number }
+  | { kind: 'rail_broken'; railIndex: number; trackIndex: number; segmentIndex: number; position: Vec3; tick: number }
+  | { kind: 'collapse_cascade'; buildingId: number; story: number; position: Vec3; tick: number };
+
+interface PendingCollapse {
+  tick: number;
+  memberId: number;
+  lean: Vec3;
+  cause: FractureCause;
+}
+
+export class FractureSystem {
+  readonly islands: VoxelIsland[] = [];
+  readonly islandById = new Map<number, VoxelIsland>();
+  readonly brokenRails = new Uint8Array(RAIL_LINE_COUNT * RAIL_SEGMENTS_PER_RAIL);
+  readonly events: FractureEvent[] = [];
+  private readonly totalSolid: Int32Array;
+  private readonly removed: Int32Array;
+  private readonly layerTotals: (Int32Array | null)[];
+  private readonly layerRemoved: (Int32Array | null)[];
+  private readonly impactDamage: Float64Array;
+  private readonly lastPunchTick: Int32Array;
+  private readonly staticColliders: (R.Collider | null)[];
+  private pending: PendingCollapse[] = [];
+  private nextIslandId = 1;
+  tick = 0;
+  /** Pre-step velocity of non-island bodies (Cybercabs, cable cars, dummies), supplied by the simulation. */
+  vehicleVelocity: ((owner: ColliderOwner) => Vec3 | null) | null = null;
+  islandsDetached = 0;
+  membersFailed = 0;
+  railSegmentsBroken = 0;
+  exposedStudsTotal = 0;
+  cascadeEvents = 0;
+  /** Times the solver guard capped an island's speed or one-tick speed gain. */
+  velocityClamps = 0;
+  droppedEvents = 0;
+
+  constructor(
+    readonly world: R.World,
+    readonly generator: StructureGenerator,
+    readonly field: VoxelField,
+    readonly craters: CraterField,
+    readonly registry: ColliderRegistry,
+    readonly seed: number
+  ) {
+    const count = generator.members.length;
+    this.totalSolid = new Int32Array(count).fill(-1);
+    this.removed = new Int32Array(count);
+    this.layerTotals = new Array(count).fill(null);
+    this.layerRemoved = new Array(count).fill(null);
+    this.impactDamage = new Float64Array(count);
+    this.lastPunchTick = new Int32Array(count).fill(-1000);
+    this.staticColliders = new Array(count).fill(null);
+  }
+
+  private emit(event: FractureEvent) {
+    if (this.events.length >= 2048) {
+      this.events.shift();
+      this.droppedEvents++;
+    }
+    this.events.push(event);
+  }
+
+  drainEvents(): FractureEvent[] {
+    return this.events.splice(0, this.events.length);
+  }
+
+  /** One fixed cuboid per intact member so debris, vehicles and dummies land on buildings. */
+  createStaticColliders() {
+    for (const member of this.generator.members) {
+      const box = member.box;
+      const hx = ((box[3] - box[0]) * VOXEL_SIZE_M) / 2,
+        hy = ((box[4] - box[1]) * VOXEL_SIZE_M) / 2,
+        hz = ((box[5] - box[2]) * VOXEL_SIZE_M) / 2;
+      if (hx <= 0 || hy <= 0 || hz <= 0) continue;
+      const collider = this.world.createCollider(
+        R.ColliderDesc.cuboid(hx, hy, hz)
+          .setTranslation(voxelMinX(box[0]) + hx, voxelMinY(box[1]) + hy, voxelMinZ(box[2]) + hz)
+          .setCollisionGroups(STRUCTURE_GROUPS)
+          .setFriction(0.9)
+      );
+      this.staticColliders[member.id] = collider;
+      this.registry.set(collider.handle, { type: 'member', memberId: member.id });
+    }
+  }
+
+  isRailSegmentBroken(railIndex: number, segmentIndex: number) {
+    if (segmentIndex < 0 || segmentIndex >= RAIL_SEGMENTS_PER_RAIL) return false;
+    return this.brokenRails[railIndex * RAIL_SEGMENTS_PER_RAIL + segmentIndex] === 1;
+  }
+
+  private breakRail(x: number, z: number, depth: number) {
+    if (depth < 0.12) return false;
+    const rail = railTrackAt(x, z);
+    if (!rail) return false;
+    const index = rail.railIndex * RAIL_SEGMENTS_PER_RAIL + rail.segmentIndex;
+    if (this.brokenRails[index]) return false;
+    this.brokenRails[index] = 1;
+    this.railSegmentsBroken++;
+    this.emit({
+      kind: 'rail_broken',
+      railIndex: rail.railIndex,
+      trackIndex: rail.trackIndex,
+      segmentIndex: rail.segmentIndex,
+      position: [x, streetElevationAt(x, z), z],
+      tick: this.tick,
+    });
+    return true;
+  }
+
+  private computeTotals(memberId: number) {
+    const member = this.generator.members[memberId];
+    const box = member.box;
+    const height = box[4] - box[1];
+    const layers = member.vertical ? new Int32Array(height) : null;
+    let total = 0;
+    for (let z = box[2]; z < box[5]; z++)
+      for (let y = box[1]; y < box[4]; y++)
+        for (let x = box[0]; x < box[3]; x++) {
+          const material = this.generator.classify(x, y, z);
+          if (material !== AIR && this.generator.lastMember === memberId) {
+            total++;
+            if (layers) layers[y - box[1]]++;
+          }
+        }
+    this.totalSolid[memberId] = total;
+    this.layerTotals[memberId] = layers;
+    this.layerRemoved[memberId] = layers ? new Int32Array(height) : null;
+  }
+
+  private countRemoval(memberId: number, iy: number, touched: Set<number>) {
+    if (this.totalSolid[memberId] < 0) this.computeTotals(memberId);
+    this.removed[memberId]++;
+    const layers = this.layerRemoved[memberId];
+    if (layers) layers[iy - this.generator.members[memberId].box[1]]++;
+    touched.add(memberId);
+  }
+
+  /** Fraction of a member's original voxels that are gone (0..1). */
+  memberDamage(memberId: number) {
+    const total = this.totalSolid[memberId];
+    return total > 0 ? this.removed[memberId] / total : 0;
+  }
+
+  isMemberDetached(memberId: number) {
+    return this.generator.detached[memberId] === 1;
+  }
+
+  private memberFailed(memberId: number) {
+    const member = this.generator.members[memberId];
+    const total = this.totalSolid[memberId];
+    if (total <= 0) return false;
+    if (this.removed[memberId] >= total * FAILURE_FRACTION[member.kind]) return true;
+    const layers = this.layerRemoved[memberId],
+      totals = this.layerTotals[memberId];
+    if (layers && totals && (member.kind === 'post' || member.kind === 'pile' || member.kind === 'wall')) {
+      for (let index = 0; index < layers.length; index++) {
+        if (totals[index] >= 3 && layers[index] >= totals[index] * 0.8) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Remove voxels inside a jagged sphere. */
+  carveSphere(op: VoxelCarveSphereOp, cause: FractureCause): VoxelCarveResult {
+    const [cx, cy, cz] = op.center;
+    const radius = op.radiusM;
+    const reach = radius * 1.32;
+    const dirty = new Set<number>();
+    const touched = new Set<number>();
+    let removedCount = 0,
+      studs = 0;
+    const x0 = Math.max(0, voxelIndexX(cx - reach)),
+      x1 = Math.min(GRID_DIM_X - 1, voxelIndexX(cx + reach));
+    const y0 = Math.max(0, voxelIndexY(cy - reach)),
+      y1 = Math.min(GRID_DIM_Y - 1, voxelIndexY(cy + reach));
+    const z0 = Math.max(0, voxelIndexZ(cz - reach)),
+      z1 = Math.min(GRID_DIM_Z - 1, voxelIndexZ(cz + reach));
+    const generator = this.generator;
+    for (let iz = z0; iz <= z1; iz++) {
+      const dz = voxelCenterZ(iz) - cz;
+      for (let iy = y0; iy <= y1; iy++) {
+        const dy = voxelCenterY(iy) - cy;
+        for (let ix = x0; ix <= x1; ix++) {
+          const dx = voxelCenterX(ix) - cx;
+          const distanceSquared = dx * dx + dy * dy + dz * dz;
+          if (distanceSquared > reach * reach) continue;
+          const pristine = generator.classify(ix, iy, iz);
+          const building = generator.lastBuilding,
+            member = generator.lastMember;
+          const material = this.field.hasChunk(chunkKeyOf(ix, iy, iz)) ? this.field.get(ix, iy, iz) : pristine;
+          if (material === AIR || material === VoxelMat.WaterBay) continue;
+          if (building >= 0 && generator.volumes[building].indestructible) continue;
+          const jag = 0.78 + 0.34 * hashUnit3(ix, iy, iz, op.seed);
+          const effective = radius * jag;
+          const distance = Math.sqrt(distanceSquared);
+          const glass = isGlass(material);
+          if (distance >= (glass ? effective * 1.3 : effective)) continue;
+          if (!glass) {
+            const q = Math.min(1, distance / effective);
+            const blast = op.strength * (1 - 0.65 * q * q);
+            if (blast < MATERIAL_PROPERTIES[material].strength) {
+              if (material === VoxelMat.WoodStud && op.exposeStuds !== false) studs++;
+              continue;
+            }
+          }
+          const key = this.field.set(ix, iy, iz, AIR);
+          if (key < 0) continue;
+          dirty.add(key);
+          removedCount++;
+          if (member >= 0 && pristine === material) this.countRemoval(member, iy, touched);
+        }
+      }
+    }
+    this.field.voxelsRemoved += removedCount;
+    this.exposedStudsTotal += studs;
+
+    let railBroken = false;
+    const street = streetElevationAt(cx, cz);
+    if (cy - radius < street) {
+      const penetration = clamp((op.strength - 1.0) / 2.5, 0, 1);
+      this.craters.carveSphere(op.center, radius * 0.88, penetration, op.seed, (x, z, depth) => {
+        if (this.breakRail(x, z, depth)) railBroken = true;
+      });
+    }
+    const detachedIslands = this.evaluateTouched(touched, op.center, op.strength, cause);
+    const result: VoxelCarveResult = {
+      voxelsRemoved: removedCount,
+      dirtyChunkKeys: [...dirty].sort((a, b) => a - b).map(chunkKeyLabel),
+      detachedIslands,
+      railBroken,
+      exposedStudCount: studs,
+    };
+    this.emit({ kind: 'carve', op, result, cause, tick: this.tick });
+    return result;
+  }
+
+  /** Remove voxels inside a capsule (thermal cutter, orbital rod). Cuts clean edges through studs. */
+  carveBeam(op: VoxelCarveBeamOp, cause: FractureCause): VoxelCarveResult {
+    const { start, end } = op;
+    const radius = op.radiusM;
+    const dirty = new Set<number>();
+    const touched = new Set<number>();
+    let removedCount = 0;
+    const x0 = Math.max(0, voxelIndexX(Math.min(start[0], end[0]) - radius)),
+      x1 = Math.min(GRID_DIM_X - 1, voxelIndexX(Math.max(start[0], end[0]) + radius));
+    const y0 = Math.max(0, voxelIndexY(Math.min(start[1], end[1]) - radius)),
+      y1 = Math.min(GRID_DIM_Y - 1, voxelIndexY(Math.max(start[1], end[1]) + radius));
+    const z0 = Math.max(0, voxelIndexZ(Math.min(start[2], end[2]) - radius)),
+      z1 = Math.min(GRID_DIM_Z - 1, voxelIndexZ(Math.max(start[2], end[2]) + radius));
+    const generator = this.generator;
+    const point: Vec3 = [0, 0, 0];
+    for (let iz = z0; iz <= z1; iz++) {
+      point[2] = voxelCenterZ(iz);
+      for (let iy = y0; iy <= y1; iy++) {
+        point[1] = voxelCenterY(iy);
+        for (let ix = x0; ix <= x1; ix++) {
+          point[0] = voxelCenterX(ix);
+          const { distance } = pointSegmentDistance(point, start, end);
+          if (distance > radius * 1.08) continue;
+          const pristine = generator.classify(ix, iy, iz);
+          const building = generator.lastBuilding,
+            member = generator.lastMember;
+          const material = this.field.get(ix, iy, iz);
+          if (material === AIR || material === VoxelMat.WaterBay) continue;
+          if (building >= 0 && generator.volumes[building].indestructible) continue;
+          if (distance > radius * (0.94 + 0.12 * hashUnit3(ix, iy, iz, 0x5eed))) continue;
+          if (op.strength < MATERIAL_PROPERTIES[material].strength * 0.5) continue;
+          const key = this.field.set(ix, iy, iz, AIR);
+          if (key < 0) continue;
+          dirty.add(key);
+          removedCount++;
+          if (member >= 0 && pristine === material) this.countRemoval(member, iy, touched);
+        }
+      }
+    }
+    this.field.voxelsRemoved += removedCount;
+    let railBroken = false;
+    const endStreet = streetElevationAt(end[0], end[2]);
+    if (end[1] - radius < endStreet && op.strength > 2) {
+      this.craters.carveSphere(end, radius * 1.4, 1, 0x0b17, (x, z, depth) => {
+        if (this.breakRail(x, z, depth)) railBroken = true;
+      });
+    }
+    const center: Vec3 = [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2, (start[2] + end[2]) / 2];
+    const detachedIslands = this.evaluateTouched(touched, center, 1.5, cause);
+    const result: VoxelCarveResult = {
+      voxelsRemoved: removedCount,
+      dirtyChunkKeys: [...dirty].sort((a, b) => a - b).map(chunkKeyLabel),
+      detachedIslands,
+      railBroken,
+      exposedStudCount: 0,
+    };
+    this.emit({ kind: 'carve', op, result, cause, tick: this.tick });
+    return result;
+  }
+
+  private evaluateTouched(touched: Set<number>, source: Vec3, strength: number, cause: FractureCause) {
+    const islands: DynamicVoxelIslandDesc[] = [];
+    const ordered = [...touched].sort((a, b) => a - b);
+    for (const memberId of ordered) {
+      if (this.generator.detached[memberId] || !this.memberFailed(memberId)) continue;
+      const member = this.generator.members[memberId];
+      const lean = horizontalDirection(member.center, source);
+      const kick = clamp(strength * 0.9, 0.5, 6);
+      const island = this.detachMember(memberId, lean, cause, kick);
+      if (island) islands.push(island.desc);
+    }
+    return islands;
+  }
+
+  /** Fail a member immediately (impact, winch, orbital). Returns the island, if any voxels remained. */
+  failMember(memberId: number, lean: Vec3, cause: FractureCause, kick = 1.5) {
+    if (this.generator.detached[memberId]) return null;
+    return this.detachMember(memberId, lean, cause, kick);
+  }
+
+  /**
+   * Detach a member (or its whole group) into a dynamic island and propagate the loss of
+   * support to everything resting on it.
+   */
+  private detachMember(memberId: number, lean: Vec3, cause: FractureCause, kick: number): VoxelIsland | null {
+    const generator = this.generator;
+    const member = generator.members[memberId];
+    if (member.indestructible || isAnchored(member) || generator.detached[memberId]) return null;
+    const ids: number[] = [];
+    if (member.group >= 0) {
+      for (let id = member.group; id < generator.members.length && generator.members[id].group === member.group; id++) {
+        if (!generator.detached[id]) ids.push(id);
+      }
+    } else ids.push(memberId);
+    const island = this.extractIsland(ids, lean, cause, kick);
+    for (const id of ids) {
+      this.membersFailed++;
+      const collider = this.staticColliders[id];
+      if (collider) {
+        this.registry.delete(collider.handle);
+        this.world.removeCollider(collider, true);
+        this.staticColliders[id] = null;
+      }
+    }
+    for (const id of ids) this.propagateSupportLoss(id, lean, cause);
+    return island;
+  }
+
+  private propagateSupportLoss(memberId: number, lean: Vec3, cause: FractureCause) {
+    const generator = this.generator;
+    for (const dependentId of generator.members[memberId].dependents) {
+      if (generator.detached[dependentId]) continue;
+      const dependent = generator.members[dependentId];
+      if (dependent.supportRule === 'single') {
+        this.detachMember(dependentId, lean, 'collapse', 0.4);
+        continue;
+      }
+      if (dependent.supportRule !== 'fraction') continue;
+      let total = 0,
+        remaining = 0;
+      const all: Vec3 = [0, 0, 0],
+        kept: Vec3 = [0, 0, 0];
+      for (const supporterId of dependent.supporters) {
+        const supporter = generator.members[supporterId];
+        const weight = supporter.supportWeight;
+        total += weight;
+        all[0] += supporter.center[0] * weight;
+        all[2] += supporter.center[2] * weight;
+        if (!generator.detached[supporterId]) {
+          remaining += weight;
+          kept[0] += supporter.center[0] * weight;
+          kept[2] += supporter.center[2] * weight;
+        }
+      }
+      if (total <= 0 || remaining >= total * 0.4) continue;
+      let direction: Vec3 = lean;
+      if (remaining > 0) {
+        const tilt: Vec3 = [all[0] / total - kept[0] / remaining, 0, all[2] / total - kept[2] / remaining];
+        const length = Math.hypot(tilt[0], tilt[2]);
+        if (length > 0.05) direction = [tilt[0] / length, 0, tilt[2] / length];
+      }
+      this.schedule(dependentId, this.tick + CASCADE_DELAY_TICKS, direction, cause);
+    }
+  }
+
+  private schedule(memberId: number, tick: number, lean: Vec3, cause: FractureCause) {
+    if (this.pending.some((entry) => entry.memberId === memberId)) return;
+    this.pending.push({ tick, memberId, lean, cause });
+    this.pending.sort((a, b) => a.tick - b.tick || a.memberId - b.memberId);
+    this.cascadeEvents++;
+    const member = this.generator.members[memberId];
+    this.emit({ kind: 'collapse_cascade', buildingId: member.buildingId, story: member.story, position: member.center, tick });
+  }
+
+  private extractIsland(ids: number[], lean: Vec3, cause: FractureCause, kick: number): VoxelIsland | null {
+    const generator = this.generator;
+    const idSet = new Set(ids);
+    let bx0 = Infinity,
+      by0 = Infinity,
+      bz0 = Infinity,
+      bx1 = -Infinity,
+      by1 = -Infinity,
+      bz1 = -Infinity;
+    for (const id of ids) {
+      const box = generator.members[id].box;
+      bx0 = Math.min(bx0, box[0]);
+      by0 = Math.min(by0, box[1]);
+      bz0 = Math.min(bz0, box[2]);
+      bx1 = Math.max(bx1, box[3]);
+      by1 = Math.max(by1, box[4]);
+      bz1 = Math.max(bz1, box[5]);
+    }
+    // Gather voxels with their owners, tracking tight bounds per member and overall.
+    const found: number[] = [];
+    const bounds = new Map<number, number[]>();
+    let tx0 = Infinity,
+      ty0 = Infinity,
+      tz0 = Infinity,
+      tx1 = -Infinity,
+      ty1 = -Infinity,
+      tz1 = -Infinity;
+    for (let z = bz0; z < bz1; z++)
+      for (let y = by0; y < by1; y++)
+        for (let x = bx0; x < bx1; x++) {
+          const pristine = generator.classify(x, y, z);
+          const owner = generator.lastMember;
+          if (owner < 0 || !idSet.has(owner)) continue;
+          const material = this.field.get(x, y, z);
+          if (material === AIR || (material !== pristine && pristine !== AIR)) continue;
+          found.push(x, y, z, material, owner);
+          tx0 = Math.min(tx0, x);
+          ty0 = Math.min(ty0, y);
+          tz0 = Math.min(tz0, z);
+          tx1 = Math.max(tx1, x + 1);
+          ty1 = Math.max(ty1, y + 1);
+          tz1 = Math.max(tz1, z + 1);
+          let b = bounds.get(owner);
+          if (!b) bounds.set(owner, (b = [x, y, z, x + 1, y + 1, z + 1, 0]));
+          b[0] = Math.min(b[0], x);
+          b[1] = Math.min(b[1], y);
+          b[2] = Math.min(b[2], z);
+          b[3] = Math.max(b[3], x + 1);
+          b[4] = Math.max(b[4], y + 1);
+          b[5] = Math.max(b[5], z + 1);
+          b[6] += MATERIAL_PROPERTIES[material].density * VOXEL_VOLUME_M3;
+        }
+    const dirty = new Set<number>();
+    for (const id of ids) {
+      generator.detached[id] = 1;
+      this.field.clearDetachedMember(generator.members[id], dirty);
+    }
+    if (found.length === 0) return null;
+    const dims: [number, number, number] = [tx1 - tx0, ty1 - ty0, tz1 - tz0];
+    const voxels = new Uint8Array(dims[0] * dims[1] * dims[2]);
+    let mass = 0;
+    for (let index = 0; index < found.length; index += 5) {
+      const x = found[index] - tx0,
+        y = found[index + 1] - ty0,
+        z = found[index + 2] - tz0;
+      voxels[x + dims[0] * (y + dims[1] * z)] = found[index + 3];
+      mass += MATERIAL_PROPERTIES[found[index + 3]].density * VOXEL_VOLUME_M3;
+    }
+    const center: Vec3 = [
+      voxelMinX(tx0) + (dims[0] * VOXEL_SIZE_M) / 2,
+      voxelMinY(ty0) + (dims[1] * VOXEL_SIZE_M) / 2,
+      voxelMinZ(tz0) + (dims[2] * VOXEL_SIZE_M) / 2,
+    ];
+    // Big slabs and walls topple slowly; spinning a 13 m wall at debris rates sweeps it metres
+    // through its neighbors before the first contact.
+    const spinScale = 1 / Math.max(1, (Math.max(dims[0], dims[1], dims[2]) * VOXEL_SIZE_M) / 3);
+    const swirl = (hashUnit3(tx0, ty0, tz0, this.seed) - 0.5) * 0.8 * spinScale;
+    const tip = (0.9 + kick * 0.25) * spinScale;
+    const linear: Vec3 = [lean[0] * (1.2 + kick), -1.0 + kick * 0.25, lean[2] * (1.2 + kick)];
+    const angular: Vec3 = [lean[2] * tip, swirl, -lean[0] * tip];
+    const body = this.world.createRigidBody(
+      R.RigidBodyDesc.dynamic()
+        .setTranslation(center[0], center[1], center[2])
+        .setLinvel(linear[0], linear[1], linear[2])
+        .setAngvel({ x: angular[0], y: angular[1], z: angular[2] })
+        .setLinearDamping(0.05)
+        .setAngularDamping(0.25)
+        .setCanSleep(true)
+    );
+    const islandId = this.nextIslandId++;
+    const colliders: R.Collider[] = [];
+    const shapes: R.Cuboid[] = [];
+    const sortedOwners = [...bounds.keys()].sort((a, b) => a - b);
+    for (const owner of sortedOwners) {
+      const b = bounds.get(owner)!;
+      const member = generator.members[owner];
+      let hx = ((b[3] - b[0]) * VOXEL_SIZE_M) / 2 - 0.02,
+        hy = ((b[4] - b[1]) * VOXEL_SIZE_M) / 2 - 0.02,
+        hz = ((b[5] - b[2]) * VOXEL_SIZE_M) / 2 - 0.02;
+      let ox = voxelMinX(b[0]) + hx + 0.02 - center[0],
+        oy = voxelMinY(b[1]) + hy + 0.02 - center[1],
+        oz = voxelMinZ(b[2]) + hz + 0.02 - center[2];
+      if (member.group >= 0 && member.kind === 'wall') {
+        // Tapered pyramid faces: a thin plate at the face's mid-depth, clear of the corner ribs.
+        const alongX = hx < hz;
+        if (alongX) {
+          hz = Math.max(0.1, hz - 0.6);
+          hx = 0.25;
+        } else {
+          hx = Math.max(0.1, hx - 0.6);
+          hz = 0.25;
+        }
+      }
+      hx = Math.max(0.08, hx);
+      hy = Math.max(0.08, hy);
+      hz = Math.max(0.08, hz);
+      const collider = this.world.createCollider(
+        R.ColliderDesc.cuboid(hx, hy, hz)
+          .setTranslation(ox, oy, oz)
+          .setMass(Math.max(5, b[6]))
+          .setFriction(0.85)
+          .setRestitution(0.05)
+          .setCollisionGroups(FRESH_DEBRIS_GROUPS)
+          .setActiveEvents(R.ActiveEvents.CONTACT_FORCE_EVENTS)
+          .setContactForceEventThreshold(CONTACT_FORCE_THRESHOLD_N),
+        body
+      );
+      colliders.push(collider);
+      shapes.push(new R.Cuboid(hx, hy, hz));
+      this.registry.set(collider.handle, { type: 'island', islandId });
+    }
+    const first = generator.members[ids[0]];
+    const desc: DynamicVoxelIslandDesc = {
+      islandId,
+      voxelSizeM: VOXEL_SIZE_M,
+      dims,
+      voxels,
+      position: center,
+      rotation: [0, 0, 0, 1],
+      massKg: mass,
+      kind: mass < 400 ? 'debris' : 'building_slab',
+    };
+    const island: VoxelIsland = {
+      islandId,
+      desc,
+      body,
+      colliders,
+      shapes,
+      buildingId: first.buildingId,
+      memberIds: ids,
+      originVoxel: [tx0, ty0, tz0],
+      createdTick: this.tick,
+      quietTicks: 0,
+      settled: false,
+      fresh: true,
+      stamped: null,
+      position: [center[0], center[1], center[2]],
+      rotation: [0, 0, 0, 1],
+      previousPosition: [center[0], center[1], center[2]],
+      previousRotation: [0, 0, 0, 1],
+      linearVelocity: linear,
+      creditPlayer: -1,
+      creditUntilTick: 0,
+      creditCause: 'debris_crush',
+    };
+    this.islands.push(island);
+    this.islandById.set(islandId, island);
+    this.islandsDetached++;
+    this.emit({
+      kind: 'island_detached',
+      island: desc,
+      originVoxel: [tx0, ty0, tz0],
+      buildingId: first.buildingId,
+      memberIds: ids,
+      cause,
+      tick: this.tick,
+    });
+    return island;
+  }
+
+  /** Impact from a dynamic body against a static member (Rapier contact force event). */
+  onContactForce(handleA: number, handleB: number, totalForce: number, direction: Vec3) {
+    const a = this.registry.get(handleA),
+      b = this.registry.get(handleB);
+    if (!a || !b) return;
+    let memberId = -1,
+      otherHandle = -1;
+    if (a.type === 'member' && b.type !== 'member' && b.type !== 'ground') {
+      memberId = a.memberId;
+      otherHandle = handleB;
+    } else if (b.type === 'member' && a.type !== 'member' && a.type !== 'ground') {
+      memberId = b.memberId;
+      otherHandle = handleA;
+    }
+    if (memberId < 0 || this.generator.detached[memberId]) return;
+    const member = this.generator.members[memberId];
+    if (member.indestructible || isAnchored(member)) return;
+    const impulse = totalForce * FIXED_STEP_SEC;
+    const strength = IMPACT_STRENGTH[member.kind] * (member.group >= 0 ? 3 : 1);
+    if (impulse < strength * 0.05) return;
+    const other = this.world.getCollider(otherHandle);
+    const body = other?.parent();
+    const position: Vec3 = body ? fromRapierVector(body.translation()) : member.center;
+    // Rapier reports forces after the solver has absorbed the hit, so judge the impact by the
+    // body's velocity before this step. Debris resting or sliding against a wall never adds damage;
+    // without this gate, piles leaning on a neighbor accumulate damage and level the block.
+    const before = this.preStepVelocity(otherHandle) ?? (body ? fromRapierVector(body.linvel()) : direction);
+    const speed = Math.hypot(before[0], before[1], before[2]);
+    if (speed < MIN_IMPACT_SPEED) return;
+    this.impactDamage[memberId] += impulse;
+    let lean = horizontalDirection(before, [0, 0, 0]);
+    if (lean[0] === 0 && lean[2] === 0) lean = horizontalDirection(member.center, position);
+    if (this.impactDamage[memberId] >= strength) {
+      this.failMember(memberId, lean, 'impact', clamp(impulse / strength, 0.3, 1.5));
+      return;
+    }
+    if (impulse >= strength * 0.3 && this.tick - this.lastPunchTick[memberId] >= 8) {
+      this.lastPunchTick[memberId] = this.tick;
+      const box = member.box;
+      const point: Vec3 = [
+        clamp(position[0], voxelMinX(box[0]), voxelMinX(box[3])),
+        clamp(position[1], voxelMinY(box[1]), voxelMinY(box[4])),
+        clamp(position[2], voxelMinZ(box[2]), voxelMinZ(box[5])),
+      ];
+      this.carveSphere(
+        { kind: 'sphere', center: point, radiusM: clamp(impulse / strength, 0.5, 1.2), strength: 2.2, seed: (this.tick * 131 + memberId) | 0, exposeStuds: true },
+        'impact'
+      );
+    }
+  }
+
+  /** Velocity of a collider's body at the start of the tick (islands here, vehicles via `vehicleVelocity`). */
+  private preStepVelocity(handle: number): Vec3 | null {
+    const owner = this.registry.get(handle);
+    if (!owner) return null;
+    if (owner.type === 'island') return this.islandById.get(owner.islandId)?.linearVelocity ?? null;
+    return this.vehicleVelocity ? this.vehicleVelocity(owner) : null;
+  }
+
+  /** Static winch tension on a member; returns true when it rips out. */
+  loadMember(memberId: number, force: number, direction: Vec3) {
+    if (this.generator.detached[memberId]) return false;
+    const member = this.generator.members[memberId];
+    if (member.indestructible) return false;
+    if (force < WINCH_CAPACITY[member.kind] * (member.group >= 0 ? 3 : 1)) return false;
+    this.failMember(memberId, horizontalDirection(direction, [0, 0, 0]), 'winch', 2);
+    return this.generator.detached[memberId] === 1;
+  }
+
+  /** Fail every member whose box intersects a vertical column (orbital rod), splitting towers. */
+  failColumn(x: number, z: number, radius: number, bottomY: number, bias: Vec3) {
+    const failed: number[] = [];
+    for (const member of this.generator.members) {
+      if (this.generator.detached[member.id] || member.indestructible || isAnchored(member)) continue;
+      const box = member.box;
+      if (voxelMinY(box[4]) < bottomY) continue;
+      const nx = clamp(x, voxelMinX(box[0]), voxelMinX(box[3])),
+        nz = clamp(z, voxelMinZ(box[2]), voxelMinZ(box[5]));
+      if (Math.hypot(nx - x, nz - z) > radius) continue;
+      failed.push(member.id);
+    }
+    for (const id of failed) {
+      const member = this.generator.members[id];
+      const away = horizontalDirection(member.center, [x, 0, z]);
+      const lean = horizontalDirection([away[0] + bias[0], 0, away[2] + bias[2]], [0, 0, 0]);
+      this.failMember(id, lean, 'orbital', 3);
+    }
+    return failed.length;
+  }
+
+  /** Member id of the structure voxel at a world point, or -1. */
+  memberAtPoint(point: Vec3) {
+    const id = this.generator.memberAt(voxelIndexX(point[0]), voxelIndexY(point[1]), voxelIndexZ(point[2]));
+    return id >= 0 && !this.generator.detached[id] ? id : -1;
+  }
+
+  /** Re-activate a settled island (sling or vortex grabs rubble). Removes its stamped voxels. */
+  reactivateIsland(island: VoxelIsland) {
+    if (!island.settled) return;
+    if (island.stamped) {
+      for (let index = 0; index < island.stamped.length; index += 2) {
+        const linear = island.stamped[index];
+        const ix = linear % GRID_DIM_X;
+        const rest = (linear - ix) / GRID_DIM_X;
+        const iy = rest % GRID_DIM_Y;
+        const iz = (rest - iy) / GRID_DIM_Y;
+        if (this.field.get(ix, iy, iz) === island.stamped[index + 1]) this.field.set(ix, iy, iz, AIR);
+      }
+      this.field.voxelsStamped -= island.stamped.length / 2;
+      island.stamped = null;
+    }
+    island.settled = false;
+    island.quietTicks = 0;
+    island.body.setBodyType(R.RigidBodyType.Dynamic, true);
+  }
+
+  private stamp(island: VoxelIsland) {
+    const { dims, voxels } = island.desc;
+    const written: number[] = [];
+    const half: Vec3 = [(dims[0] * VOXEL_SIZE_M) / 2, (dims[1] * VOXEL_SIZE_M) / 2, (dims[2] * VOXEL_SIZE_M) / 2];
+    for (let z = 0; z < dims[2]; z++)
+      for (let y = 0; y < dims[1]; y++)
+        for (let x = 0; x < dims[0]; x++) {
+          const material = voxels[x + dims[0] * (y + dims[1] * z)];
+          if (material === AIR) continue;
+          const local: Vec3 = [
+            (x + 0.5) * VOXEL_SIZE_M - half[0],
+            (y + 0.5) * VOXEL_SIZE_M - half[1],
+            (z + 0.5) * VOXEL_SIZE_M - half[2],
+          ];
+          const world = rotateVec3(island.rotation, local);
+          const ix = voxelIndexX(island.position[0] + world[0]),
+            iy = voxelIndexY(island.position[1] + world[1]),
+            iz = voxelIndexZ(island.position[2] + world[2]);
+          if (ix < 0 || iy < 0 || iz < 0 || ix >= GRID_DIM_X || iy >= GRID_DIM_Y || iz >= GRID_DIM_Z) continue;
+          if (this.field.get(ix, iy, iz) !== AIR) continue;
+          // Keep rubble above the street surface so it never seals a crater from below.
+          if (voxelCenterY(iy) < streetElevationAt(voxelCenterX(ix), voxelCenterZ(iz)) - this.craters.depthAt(voxelCenterX(ix), voxelCenterZ(iz))) continue;
+          if (this.field.set(ix, iy, iz, material) >= 0) written.push(ix + GRID_DIM_X * (iy + GRID_DIM_Y * iz), material);
+        }
+    island.stamped = Int32Array.from(written);
+    this.field.voxelsStamped += written.length / 2;
+  }
+
+  private settle(island: VoxelIsland) {
+    island.settled = true;
+    island.body.setLinvel({ x: 0, y: 0, z: 0 }, false);
+    island.body.setAngvel({ x: 0, y: 0, z: 0 }, false);
+    island.body.setBodyType(R.RigidBodyType.Fixed, false);
+    if (island.fresh) {
+      island.fresh = false;
+      for (const collider of island.colliders) collider.setCollisionGroups(DEBRIS_GROUPS);
+    }
+    this.stamp(island);
+    this.emit({ kind: 'island_settled', islandId: island.islandId, position: island.position, rotation: island.rotation, tick: this.tick });
+  }
+
+  private removeIsland(island: VoxelIsland) {
+    for (const collider of island.colliders) this.registry.delete(collider.handle);
+    this.world.removeRigidBody(island.body);
+    this.islandById.delete(island.islandId);
+    const index = this.islands.indexOf(island);
+    if (index >= 0) this.islands.splice(index, 1);
+    this.emit({ kind: 'island_removed', islandId: island.islandId, tick: this.tick });
+  }
+
+  /** Record each moving island's velocity right before the Rapier step, after weapon pushes. */
+  capturePreStepVelocities() {
+    for (const island of this.islands) if (!island.settled) island.linearVelocity = fromRapierVector(island.body.linvel());
+  }
+
+  /** Copy body transforms before the Rapier step so snapshots can interpolate. */
+  beginStep(tick: number) {
+    this.tick = tick;
+    for (const island of this.islands) {
+      island.previousPosition = island.position;
+      island.previousRotation = island.rotation;
+    }
+  }
+
+  /** After the Rapier step: cascades, fresh grace, settling, culling. Returns NaN count. */
+  endStep(): number {
+    let invalid = 0;
+    while (this.pending.length > 0 && this.pending[0].tick <= this.tick) {
+      const entry = this.pending.shift()!;
+      if (this.generator.detached[entry.memberId]) continue;
+      this.detachMember(entry.memberId, entry.lean, entry.cause, 0.6);
+    }
+    let active = 0;
+    for (let index = this.islands.length - 1; index >= 0; index--) {
+      const island = this.islands[index];
+      if (island.settled) continue;
+      const position = fromRapierVector(island.body.translation());
+      const rotation = fromRapierRotation(island.body.rotation());
+      const velocity = fromRapierVector(island.body.linvel());
+      if (!isFiniteVec3(position) || !isFiniteQuat(rotation) || !isFiniteVec3(velocity)) {
+        invalid++;
+        this.removeIsland(island);
+        continue;
+      }
+      island.position = position;
+      island.rotation = rotation;
+      const speed = Math.hypot(velocity[0], velocity[1], velocity[2]);
+      const before = island.linearVelocity;
+      const speedBefore = Math.hypot(before[0], before[1], before[2]);
+      const speedCap = Math.min(
+        island.creditUntilTick >= this.tick ? MAX_THROWN_DEBRIS_SPEED : MAX_DEBRIS_SPEED,
+        Math.max(speedBefore, 1) + MAX_CONTACT_SPEED_GAIN
+      );
+      if (speed > speedCap) {
+        const scale = speedCap / speed;
+        velocity[0] *= scale;
+        velocity[1] *= scale;
+        velocity[2] *= scale;
+        island.body.setLinvel({ x: velocity[0], y: velocity[1], z: velocity[2] }, true);
+        this.velocityClamps++;
+      }
+      const spin = island.body.angvel();
+      const spinSpeed = Math.hypot(spin.x, spin.y, spin.z);
+      if (spinSpeed > MAX_DEBRIS_ANGULAR_SPEED) {
+        const scale = MAX_DEBRIS_ANGULAR_SPEED / spinSpeed;
+        island.body.setAngvel({ x: spin.x * scale, y: spin.y * scale, z: spin.z * scale }, true);
+      }
+      island.linearVelocity = velocity;
+      if (island.fresh && this.tick - island.createdTick >= FRESH_GRACE_TICKS && !this.overlapsSolid(island)) {
+        island.fresh = false;
+        for (const collider of island.colliders) collider.setCollisionGroups(DEBRIS_GROUPS);
+      }
+      if (position[1] < -12 || Math.abs(position[0]) > 130 || position[2] < -140 || position[2] > 110) {
+        this.removeIsland(island);
+        continue;
+      }
+      const angular = island.body.angvel();
+      const quiet =
+        velocity[0] * velocity[0] + velocity[1] * velocity[1] + velocity[2] * velocity[2] < 0.04 &&
+        angular.x * angular.x + angular.y * angular.y + angular.z * angular.z < 0.04;
+      island.quietTicks = quiet ? island.quietTicks + 1 : 0;
+      if (island.creditUntilTick < this.tick && (island.quietTicks >= SETTLE_QUIET_TICKS || island.body.isSleeping())) {
+        this.settle(island);
+        continue;
+      }
+      active++;
+    }
+    if (active > MAX_ACTIVE_ISLANDS) {
+      const movers = this.islands.filter((island) => !island.settled).sort((a, b) => a.createdTick - b.createdTick || a.islandId - b.islandId);
+      for (let index = 0; index < active - MAX_ACTIVE_ISLANDS; index++) this.settle(movers[index]);
+    }
+    return invalid;
+  }
+
+  /** True while any of the island's boxes overlaps static structure or another island. */
+  private overlapsSolid(island: VoxelIsland) {
+    for (let index = 0; index < island.colliders.length; index++) {
+      const collider = island.colliders[index];
+      const hit = this.world.intersectionWithShape(
+        collider.translation(),
+        collider.rotation(),
+        island.shapes[index],
+        undefined,
+        SOLID_OVERLAP_QUERY_GROUPS,
+        undefined,
+        island.body
+      );
+      if (hit) return true;
+    }
+    return false;
+  }
+
+  get activeIslandCount() {
+    let count = 0;
+    for (const island of this.islands) if (!island.settled) count++;
+    return count;
+  }
+
+  get pendingCollapseCount() {
+    return this.pending.length;
+  }
+
+  hashInto(hasher: StateHasher) {
+    hasher.addInteger(this.field.voxelsRemoved);
+    hasher.addInteger(this.field.voxelsStamped);
+    hasher.addInteger(this.field.materializedChunkCount);
+    hasher.addNumber(this.craters.checksum);
+    hasher.addInteger(this.railSegmentsBroken);
+    hasher.addInteger(this.membersFailed);
+    hasher.addInteger(this.pending.length);
+    hasher.addInteger(this.islands.length);
+    for (const island of this.islands) {
+      hasher.addInteger(island.islandId);
+      hasher.addVec3(island.position);
+      hasher.addVec3(island.rotation);
+      hasher.addBoolean(island.settled);
+    }
+  }
+}
+
+/** Foundations, retaining walls and piles sit in the ground: they lose voxels but never detach. */
+export function isAnchored(member: StructuralMemberDef) {
+  return member.supportRule === 'ground';
+}
+
+/** Unit horizontal direction from `from` toward `to`; zero vector when coincident. */
+export function horizontalDirection(to: Vec3, from: Vec3): Vec3 {
+  const dx = to[0] - from[0],
+    dz = to[2] - from[2];
+  const length = Math.hypot(dx, dz);
+  return length > 1e-6 ? [dx / length, 0, dz / length] : [0, 0, 0];
+}
