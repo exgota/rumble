@@ -1,0 +1,8 @@
+[Parsed_volumedetect_0 @ 0x79e1024540] n_samples: 0
+[Parsed_volumedetect_0 @ 0x79e1024b40] n_samples: 2112000
+[Parsed_volumedetect_0 @ 0x79e1024b40] mean_volume: -27.5 dB
+[Parsed_volumedetect_0 @ 0x79e1024b40] max_volume: -10.5 dB
+[Parsed_volumedetect_0 @ 0x79e1024b40] histogram_10db: 11
+[Parsed_volumedetect_0 @ 0x79e1024b40] histogram_11db: 324
+[Parsed_volumedetect_0 @ 0x79e1024b40] histogram_12db: 932
+[Parsed_volumedetect_0 @ 0x79e1024b40] histogram_13db: 2052

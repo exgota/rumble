@@ -9,7 +9,7 @@ Instead of burning days reinventing generic engines from scratch, fan out disjoi
 | Slice | Provider / Model | Effort | Owned Paths (Strict) |
 |---|---|---|---|
 | **Primary Builders, Integration & Polish** | `claudeAgent` / `claude-opus-5-5` | `medium` / `high` (`fastMode: false`) | Default for all integration, optimization, UI, netcode, and physics/render iteration (burns Claude Ultra weekly quota before 3 am EST reset) |
-| **Targeted Multimodal / Gap Specialist** | `codex` / `gpt-6.3-astra` | `medium` / `high` (never `persistent`) | Reserved strictly for native audio/video self-inspection passes or hard shader/physics gaps where Opus stalls |
+| **Targeted Video, Audio & Gap Specialist** | `codex` / `gpt-6.3-astra` | `medium` / `high` (never `persistent` until design is locked) | **Mandatory for ALL video and audio tasks** (reference footage/SFX analysis, DSP listening/tuning, gameplay video inspection) — always instruct explicitly to use native audio and video tools — plus hard shader/physics gaps where Opus stalls |
 | **Blind Multimodal Auditor** | `antigravity` / `gemini-4-neon` | `high` | Reads `artifacts/collapse_demo.mp4`, `artifacts/collapse_audio.wav`, and `verify_all.py` output |
 
 ## Integration & Polish Loop
