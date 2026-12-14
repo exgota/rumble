@@ -9,7 +9,7 @@
 ## 1. Visual & World Identity (Non-Negotiable)
 
 - **100% uniform micro-voxel geometry** across architecture, vehicles, street furniture, trees, ragdolls, and first-person tools — paired with **photoreal client-side golden-hour ray-traced lighting** (warm 23° backlit California sunset, volumetric bay-fog god rays, baked voxel crevice occlusion, wet rail specular reflections, and future 1 MB 3D voxel occupancy bitgrid dynamic GI).
-- **Sunset / Golden-Hour ONLY**: master one iconic warm Pacific sunset look instead of diluting effort across multiple times of day.
+- **Seamless Weather / Time-of-Day Cycle (`Control` <-> `A`)**: continuously and smoothly blends between crisp Pacific coastal afternoon (`Control` sky & key lighting) and warm golden-hour sunset (`A · Golden-Hour Teardown` low backlit amber sun, golden bay haze, and open marine shade), while keeping the `0.000%` cool/neon-blue weapon and VFX glow fix locked across the entire cycle.
 - **San Francisco Compressed Arena ("California St Hill -> Transamerica Plaza -> Embarcadero Bayfront")**:
   - Steep downhill avenue with gleaming twin steel rails, Painted Ladies pastel Victorians lining both sides, tapered Transamerica Pyramid anchoring the plaza, Bay Bridge silhouette in coastal mist.
   - **Hard optics rule:** zero OpenAI, Anthropic, or tech-company HQ offices/branding anywhere on the map.
