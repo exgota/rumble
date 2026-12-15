@@ -1,48 +1,120 @@
 /**
- * Smooth meshes for everything the weapons put into the world: rockets and shells, tracers,
- * breach charges, portals, winch cables, vortices and strike markers.
+ * Everything the weapons put into the world. Ordnance a player has to read and dodge is 1.5 cm
+ * micro-voxel sculpture (src/voxel/assets_ammo.ts) drawn by the voxel renderer: rocket warheads,
+ * mortar shells and their fuse lamps, sticky C4 bricks with blinking armed lamps, portal discs
+ * that open into the 3 m portal frame, carbine tracer slugs, molten slag off the cutter, bounce
+ * sparks and the Grav Sling's grasp filaments. Each piece is sized from the same table as its
+ * swept collision, so what you see is what hits.
+ *
+ * The thermal beam stays a smooth mesh (amber sheath, warm-white core), and so do the sandbox
+ * toys: winch cables, vortices and strike markers.
  */
 import * as THREE from 'three';
+import type { RumbleV4Renderer } from '../../render/v4/renderer';
 import type { V4RenderSnapshot } from '../../sim/v4';
-import type { Vec3 } from '../../shared/v4_protocol';
+import { ORDNANCE_DIMENSIONS } from '../../sim/v4/ordnance_dimensions';
+import type { Quat, Vec3 } from '../../shared/v4_protocol';
+import { buildOrdnanceVoxelAsset, type OrdnanceAssetName } from '../../voxel/assets';
+import { GRASP_FILAMENT_LINK_M, PORTAL_FRAME_STAGES } from '../../voxel/assets_ammo';
 import type { SceneMeshes } from './scene_meshes';
 
 const gunmetal = new THREE.MeshStandardMaterial({ color: 0x45464b, roughness: 0.4, metalness: 0.7 });
-const terracotta = new THREE.MeshStandardMaterial({ color: 0xb9522f, roughness: 0.5 });
 const brass = new THREE.MeshStandardMaterial({ color: 0xc19a5b, roughness: 0.3, metalness: 0.85 });
 const amber = new THREE.MeshBasicMaterial({ color: 0xffa928 });
+const beamCore = new THREE.MeshBasicMaterial({ color: 0xfff0d2 });
 const hot = new THREE.MeshBasicMaterial({ color: 0xff5a2a });
-const flash = new THREE.MeshBasicMaterial({ color: 0xffe2a6 });
 const unitBox = new THREE.BoxGeometry(1, 1, 1);
 const unitRod = new THREE.CylinderGeometry(1, 1, 1, 10);
-const portalRing = new THREE.TorusGeometry(1, 0.045, 10, 48);
 const strikeRing = new THREE.TorusGeometry(1, 0.05, 8, 36);
 
-function box(material: THREE.Material, width: number, height: number, depth: number, z = 0) {
+const GRAVITY = 9.81;
+
+function box(material: THREE.Material, width: number, height: number, depth: number) {
   const mesh = new THREE.Mesh(unitBox, material);
   mesh.scale.set(width, height, depth);
-  mesh.position.z = z;
   return mesh;
 }
 
-function rocket(length: number, width: number, body: THREE.Material) {
-  const group = new THREE.Group();
-  group.add(box(body, width, width, length), box(brass, width * 1.2, width * 1.2, length * 0.18, length * 0.42), box(hot, width * 0.7, width * 0.7, length * 0.3, -length * 0.62));
-  return group;
+/** Rotation taking +Z to `forward` (and +Y as close to `up` as it allows). */
+export function lookRotation(forward: Vec3, up: Vec3 = [0, 1, 0]): Quat {
+  const f = new THREE.Vector3(...forward).normalize();
+  let u = new THREE.Vector3(...up);
+  if (Math.abs(f.dot(u.clone().normalize())) > 0.999) u = new THREE.Vector3(1, 0, 0);
+  const right = u.clone().cross(f).normalize();
+  const trueUp = f.clone().cross(right);
+  return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(right, trueUp, f)).toArray() as Quat;
 }
 
-const projectiles: Record<V4RenderSnapshot['projectiles'][number]['kind'], () => THREE.Group> = {
-  rocket: () => rocket(0.55, 0.11, gunmetal),
-  faultline_rocket: () => rocket(0.45, 0.09, terracotta),
-  deep_bore: () => rocket(0.9, 0.13, brass),
-  mortar_shell: () => {
-    const group = new THREE.Group();
-    group.add(box(gunmetal, 0.2, 0.2, 0.24), box(amber, 0.22, 0.06, 0.06));
-    return group;
-  },
-};
+/** Rotation putting +Y on a surface normal, +Z up the wall (or north on a floor). */
+export function surfaceRotation(normal: Vec3): Quat {
+  const n = new THREE.Vector3(...normal).normalize();
+  const reference = Math.abs(n.y) > 0.9 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0);
+  const forward = reference.addScaledVector(n, -reference.dot(n)).normalize();
+  const right = n.clone().cross(forward);
+  return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(right, n, forward)).toArray() as Quat;
+}
 
-/** A pool of meshes keyed by simulation id, rebuilt from each snapshot. */
+const spinAbout = (axis: Vec3, angle: number): Quat => new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(...axis), angle).toArray() as Quat;
+const compose = (a: Quat, b: Quat): Quat => new THREE.Quaternion(...a).multiply(new THREE.Quaternion(...b)).toArray() as Quat;
+
+/**
+ * Voxel entities for ordnance, keyed by what they show. A key keeps its entity while it is placed
+ * every frame (so its motion history stays its own); keys not placed this frame are hidden and
+ * their entities return to the pool of their asset.
+ */
+class VoxelOrdnancePool {
+  private readonly live = new Map<string, { asset: OrdnanceAssetName; id: number }>();
+  private readonly free = new Map<OrdnanceAssetName, number[]>();
+  private placed = new Set<string>();
+
+  constructor(private readonly renderer: RumbleV4Renderer) {}
+
+  begin() {
+    this.placed = new Set();
+  }
+
+  place(key: string, asset: OrdnanceAssetName, position: Vec3, rotation: Quat) {
+    let entry = this.live.get(key);
+    if (entry && entry.asset !== asset) {
+      this.release(key, entry);
+      entry = undefined;
+    }
+    if (!entry) {
+      const id = this.free.get(asset)?.pop() ?? this.create(asset);
+      entry = { asset, id };
+      this.live.set(key, entry);
+    }
+    this.placed.add(key);
+    this.renderer.setEntityTransform(entry.id, position, rotation);
+    this.renderer.setEntityVisible(entry.id, true);
+  }
+
+  end() {
+    for (const [key, entry] of this.live) if (!this.placed.has(key)) this.release(key, entry);
+  }
+
+  /** Entities currently shown, by asset (for inspection). */
+  counts() {
+    const counts: Partial<Record<OrdnanceAssetName, number>> = {};
+    for (const entry of this.live.values()) counts[entry.asset] = (counts[entry.asset] ?? 0) + 1;
+    return counts;
+  }
+
+  private create(asset: OrdnanceAssetName) {
+    const built = buildOrdnanceVoxelAsset(asset);
+    return this.renderer.addVoxelEntity(built.volume, { pivot: built.pivot, castsShadow: false });
+  }
+
+  private release(key: string, entry: { asset: OrdnanceAssetName; id: number }) {
+    this.renderer.setEntityVisible(entry.id, false);
+    this.live.delete(key);
+    const list = this.free.get(entry.asset) ?? [];
+    list.push(entry.id);
+    this.free.set(entry.asset, list);
+  }
+}
+
+/** A Three.js pool keyed by simulation id, rebuilt from each snapshot (sandbox toys). */
 class Keyed<Item extends { id: number }> {
   private readonly meshes = new Map<number, THREE.Object3D>();
 
@@ -68,55 +140,219 @@ function stretch(mesh: THREE.Object3D, a: THREE.Vector3, b: THREE.Vector3, radiu
   mesh.quaternion.setFromUnitVectors(THREE.Object3D.DEFAULT_UP, b.clone().sub(a).normalize());
 }
 
+interface Flight {
+  key: string;
+  from: Vec3;
+  to: Vec3;
+  age: number;
+  seconds: number;
+}
+
+interface Particle {
+  key: string;
+  asset: OrdnanceAssetName;
+  position: Vec3;
+  velocity: Vec3;
+  spin: Vec3;
+  age: number;
+  life: number;
+}
+
+interface PortalShow {
+  /** Seconds since the disc left the muzzle. */
+  age: number;
+  /** Seconds the disc flies before the frame opens. */
+  flight: number;
+  from: Vec3;
+  center: Vec3;
+}
+
+/** Where a Grav Sling hold is drawn this frame: from the muzzle to the held point. */
+export interface GraspDraw {
+  from: Vec3;
+  to: Vec3;
+}
+
+export interface ChargeSurfaceProbe {
+  (position: Vec3): Vec3 | null;
+}
+
+const PORTAL_OPEN_SECONDS = 0.24;
+
 export class Ordnance {
-  private readonly rounds = new Keyed<V4RenderSnapshot['projectiles'][number]>();
-  private readonly charges = new Keyed<V4RenderSnapshot['charges'][number]>();
+  private readonly voxels: VoxelOrdnancePool;
   private readonly cables = new Keyed<V4RenderSnapshot['winchCables'][number]>();
   private readonly vortices = new Keyed<V4RenderSnapshot['vortices'][number]>();
   private readonly strikes = new Keyed<V4RenderSnapshot['airstrikes'][number]>();
-  private readonly portals = new Keyed<V4RenderSnapshot['portals'][number] & { id: number }>();
-  private tracers: { mesh: THREE.Mesh; life: number }[] = [];
+  private beams: { group: THREE.Group; life: number }[] = [];
+  private tracers: Flight[] = [];
+  private particles: Particle[] = [];
+  private readonly portalShows = new Map<string, PortalShow>();
+  private readonly chargeNormals = new Map<number, Vec3>();
   private clock = 0;
+  private serial = 0;
 
-  /** A brief streak from the muzzle to the point of impact. */
-  tracer(from: Vec3, to: Vec3, beam: boolean) {
-    const mesh = new THREE.Mesh(unitRod, beam ? amber : flash);
-    const start = new THREE.Vector3(...from);
-    const end = new THREE.Vector3(...to);
-    // A round is a short streak near the far end; a cutter beam spans the whole line.
-    if (!beam && start.distanceTo(end) > 6) start.lerp(end, 0.55);
-    stretch(mesh, start, end, beam ? 0.018 : 0.012);
-    this.tracers.push({ mesh, life: beam ? 0.09 : 0.06 });
+  constructor(renderer: RumbleV4Renderer) {
+    this.voxels = new VoxelOrdnancePool(renderer);
   }
 
-  present(snapshot: V4RenderSnapshot, seconds: number, meshes: SceneMeshes) {
+  /**
+   * A hitscan shot: the carbine throws a tracer slug from the muzzle to the impact; the cutter
+   * draws its beam and spits molten slag where it bites.
+   */
+  tracer(from: Vec3, to: Vec3, beam: boolean, struck = true) {
+    if (beam) {
+      const group = new THREE.Group();
+      const sheath = new THREE.Mesh(unitRod, amber);
+      const core = new THREE.Mesh(unitRod, beamCore);
+      const start = new THREE.Vector3(...from);
+      const end = new THREE.Vector3(...to);
+      stretch(sheath, start, end, 0.016);
+      stretch(core, start, end, 0.0065);
+      group.add(sheath, core);
+      this.beams.push({ group, life: 0.09 });
+      if (struck) this.slag(to, [from[0] - to[0], from[1] - to[1], from[2] - to[2]]);
+      return;
+    }
+    const length = Math.hypot(to[0] - from[0], to[1] - from[1], to[2] - from[2]);
+    this.tracers.push({ key: `tracer:${this.serial++}`, from, to, age: 0, seconds: Math.max(0.03, length / ORDNANCE_DIMENSIONS.carbineTracer.speedMps) });
+  }
+
+  /** Molten slag thrown back off a cut, mostly toward the cutter. */
+  slag(at: Vec3, back: Vec3) {
+    const n = new THREE.Vector3(...back).normalize();
+    for (let index = 0; index < 3; index++) {
+      const a = this.serial * 1.7 + index * 2.1;
+      this.particles.push({
+        key: `slag:${this.serial++}`,
+        asset: index === 0 ? 'molten_slag' : 'ember_spark',
+        position: [at[0] + n.x * 0.04, at[1] + n.y * 0.04, at[2] + n.z * 0.04],
+        velocity: [n.x * 1.6 + Math.sin(a) * 1.1, n.y * 1.6 + 1.4 + Math.cos(a * 1.3) * 0.6, n.z * 1.6 + Math.cos(a) * 1.1],
+        spin: [Math.sin(a) * 9, 7, Math.cos(a) * 9],
+        age: 0,
+        life: 0.55 + 0.25 * Math.abs(Math.sin(a * 3.1)),
+      });
+    }
+  }
+
+  /** A mortar shell's first bounce: a fan of embers off the street. */
+  bounceSparks(at: Vec3) {
+    for (let index = 0; index < 7; index++) {
+      const a = (index / 7) * Math.PI * 2 + this.serial * 0.37;
+      this.particles.push({
+        key: `spark:${this.serial++}`,
+        asset: 'ember_spark',
+        position: [at[0], at[1] + 0.05, at[2]],
+        velocity: [Math.cos(a) * 2.6, 2.2 + Math.abs(Math.sin(a * 2.3)) * 1.6, Math.sin(a) * 2.6],
+        spin: [11, 3, 7],
+        age: 0,
+        life: 0.45,
+      });
+    }
+  }
+
+  /** A portal was placed: its disc flies from the muzzle and opens into the frame. */
+  portalPlaced(owner: number, end: 0 | 1, from: Vec3, center: Vec3) {
+    const distance = Math.hypot(center[0] - from[0], center[1] - from[1], center[2] - from[2]);
+    this.portalShows.set(`${owner}:${end}`, { age: 0, flight: distance / ORDNANCE_DIMENSIONS.portalDisc.speedMps, from, center });
+  }
+
+  /** Entities shown by asset, for inspection and tests. */
+  counts() {
+    return this.voxels.counts();
+  }
+
+  present(snapshot: V4RenderSnapshot, seconds: number, meshes: SceneMeshes, options: { grasp?: GraspDraw | null; chargeSurface?: ChargeSurfaceProbe } = {}) {
     this.clock += seconds;
-    this.rounds.sync(
-      snapshot.projectiles,
-      (round) => projectiles[round.kind](),
-      (mesh, round) => {
-        mesh.position.set(...round.position);
-        mesh.lookAt(mesh.position.clone().add(new THREE.Vector3(...round.velocity)));
-      },
-      meshes
-    );
-    this.charges.sync(
-      snapshot.charges,
-      () => {
-        const group = new THREE.Group();
-        const lamp = box(amber, 0.07, 0.07, 0.04, 0.09);
-        lamp.name = 'lamp';
-        group.add(box(gunmetal, 0.26, 0.2, 0.14), box(terracotta, 0.28, 0.06, 0.15), lamp);
-        return group;
-      },
-      (mesh, charge) => {
-        mesh.position.set(...charge.position);
-        const lamp = mesh.getObjectByName('lamp') as THREE.Mesh;
-        lamp.material = charge.armed ? hot : amber;
-        lamp.visible = !charge.armed || Math.floor(this.clock * 4) % 2 === 0;
-      },
-      meshes
-    );
+    const voxels = this.voxels;
+    voxels.begin();
+
+    // Rockets and shells in flight, sized one to one with their swept collision spheres.
+    for (const round of snapshot.projectiles) {
+      const speed = Math.hypot(...round.velocity);
+      const facing = lookRotation(speed > 1e-3 ? round.velocity : [0, 0, 1]);
+      if (round.kind === 'mortar_shell') {
+        const tumble = compose(facing, spinAbout([1, 0, 0], this.clock * 9 + round.id));
+        voxels.place(`round:${round.id}`, 'mortar_shell', round.position, tumble);
+        if ((this.clock * 6 + round.id * 0.3) % 1 < 0.5) voxels.place(`round:${round.id}:lamp`, 'mortar_shell_lamp', round.position, tumble);
+      } else {
+        voxels.place(`round:${round.id}`, round.kind, round.position, compose(facing, spinAbout([0, 0, 1], this.clock * 4)));
+      }
+    }
+
+    // Sticky C4: lies flush on what it stuck to, the armed lamp blinking.
+    const charges = new Set<number>();
+    for (const charge of snapshot.charges) {
+      charges.add(charge.id);
+      let rotation: Quat;
+      if (charge.stuck) {
+        let normal = this.chargeNormals.get(charge.id);
+        if (!normal) {
+          normal = options.chargeSurface?.(charge.position) ?? [0, 1, 0];
+          this.chargeNormals.set(charge.id, normal);
+        }
+        rotation = surfaceRotation(normal);
+      } else {
+        this.chargeNormals.delete(charge.id);
+        rotation = compose(spinAbout([0, 1, 0], this.clock * 5 + charge.id), spinAbout([1, 0, 0], this.clock * 7));
+      }
+      voxels.place(`charge:${charge.id}`, 'breach_charge', charge.position, rotation);
+      if (charge.armed && (this.clock * 4 + charge.id * 0.25) % 1 < 0.5) voxels.place(`charge:${charge.id}:lamp`, 'breach_charge_lamp', charge.position, rotation);
+    }
+    for (const id of this.chargeNormals.keys()) if (!charges.has(id)) this.chargeNormals.delete(id);
+
+    // Portals: the disc in flight, then the frame opening in four stages.
+    const open = new Set<string>();
+    for (const portal of snapshot.portals) {
+      const key = `${portal.owner}:${portal.end}`;
+      open.add(key);
+      const show = this.portalShows.get(key);
+      const normal = new THREE.Vector3(...portal.normal);
+      const up = new THREE.Vector3(...portal.up);
+      const facing = lookRotation(portal.normal, portal.up);
+      const center: Vec3 = new THREE.Vector3(...portal.center).addScaledVector(normal, 0.03).toArray();
+      if (show) {
+        show.age += seconds;
+        if (show.age < show.flight) {
+          const t = show.age / show.flight;
+          const at: Vec3 = [show.from[0] + (show.center[0] - show.from[0]) * t, show.from[1] + (show.center[1] - show.from[1]) * t, show.from[2] + (show.center[2] - show.from[2]) * t];
+          const travel: Vec3 = [show.center[0] - show.from[0], show.center[1] - show.from[1], show.center[2] - show.from[2]];
+          voxels.place(`portal:${key}:disc`, 'portal_disc', at, compose(lookRotation(travel, up.toArray()), spinAbout([0, 0, 1], this.clock * 22)));
+          continue;
+        }
+        const opening = (show.age - show.flight) / PORTAL_OPEN_SECONDS;
+        const stage = Math.min(PORTAL_FRAME_STAGES.length - 1, Math.floor(opening * PORTAL_FRAME_STAGES.length));
+        voxels.place(`portal:${key}`, `portal_frame_${stage}` as OrdnanceAssetName, center, compose(facing, spinAbout([0, 0, 1], (1 - Math.min(1, opening)) * 1.6)));
+        if (opening >= 1) this.portalShows.delete(key);
+      } else voxels.place(`portal:${key}`, 'portal_frame_3', center, facing);
+    }
+    for (const key of this.portalShows.keys()) if (!open.has(key)) this.portalShows.delete(key);
+
+    // Carbine tracer slugs racing from the muzzle to the impact.
+    this.tracers = this.tracers.filter((tracer) => {
+      tracer.age += seconds;
+      const t = Math.min(1, tracer.age / tracer.seconds);
+      const direction: Vec3 = [tracer.to[0] - tracer.from[0], tracer.to[1] - tracer.from[1], tracer.to[2] - tracer.from[2]];
+      const lead = Math.min(1, t);
+      voxels.place(tracer.key, 'carbine_tracer', [tracer.from[0] + direction[0] * lead, tracer.from[1] + direction[1] * lead, tracer.from[2] + direction[2] * lead], lookRotation(direction));
+      return tracer.age < tracer.seconds + 1 / 60;
+    });
+
+    // Slag and sparks fall under gravity and wink out.
+    this.particles = this.particles.filter((particle) => {
+      particle.age += seconds;
+      particle.velocity[1] -= GRAVITY * seconds;
+      for (let a = 0; a < 3; a++) particle.position[a] += particle.velocity[a] * seconds;
+      const spin = compose(spinAbout([1, 0, 0], particle.spin[0] * particle.age), spinAbout([0, 1, 0], particle.spin[1] * particle.age));
+      if (particle.age < particle.life) voxels.place(particle.key, particle.asset, particle.position, spin);
+      return particle.age < particle.life;
+    });
+
+    // Grav Sling: three amber filaments arc from the claws round the held prop.
+    if (options.grasp) this.grasp(options.grasp);
+
+    voxels.end();
+
     this.cables.sync(
       snapshot.winchCables,
       () => new THREE.Mesh(unitRod, gunmetal),
@@ -157,22 +393,33 @@ export class Ordnance {
       },
       meshes
     );
-    this.portals.sync(
-      snapshot.portals.map((portal) => ({ ...portal, id: portal.owner * 2 + portal.end })),
-      () => new THREE.Mesh(portalRing, amber),
-      (mesh, portal) => {
-        const normal = new THREE.Vector3(...portal.normal);
-        const up = new THREE.Vector3(...portal.up);
-        const right = up.clone().cross(normal);
-        mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(right, up, normal));
-        mesh.position.set(...portal.center).addScaledVector(normal, 0.04);
-        mesh.scale.setScalar(portal.halfExtent);
-      },
-      meshes
-    );
-    this.tracers = this.tracers.filter((tracer) => {
-      meshes.add(tracer.mesh, { castsShadow: false });
-      return (tracer.life -= seconds) > 0;
+    this.beams = this.beams.filter((beam) => {
+      meshes.add(beam.group, { castsShadow: false });
+      return (beam.life -= seconds) > 0;
     });
+  }
+
+  private grasp({ from, to }: GraspDraw) {
+    const start = new THREE.Vector3(...from);
+    const end = new THREE.Vector3(...to);
+    const axis = end.clone().sub(start);
+    const length = axis.length();
+    if (length < 0.3) return;
+    axis.normalize();
+    const side = new THREE.Vector3(0, 1, 0).cross(axis).normalize();
+    if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
+    const lift = axis.clone().cross(side).normalize();
+    const links = Math.min(48, Math.ceil(length / GRASP_FILAMENT_LINK_M));
+    for (let strand = 0; strand < 3; strand++) {
+      const angle = (strand / 3) * Math.PI * 2 + this.clock * 2.2;
+      const bow = side.clone().multiplyScalar(Math.cos(angle)).addScaledVector(lift, Math.sin(angle));
+      const point = (t: number) => start.clone().lerp(end, t).addScaledVector(bow, Math.sin(Math.PI * t) * (0.18 + 0.12 * length / 8) + 0.03 * Math.sin(this.clock * 17 + t * 9 + strand));
+      for (let link = 0; link < links; link++) {
+        const a = point(link / links);
+        const b = point((link + 1) / links);
+        const mid: Vec3 = a.clone().add(b).multiplyScalar(0.5).toArray();
+        this.voxels.place(`grasp:${strand}:${link}`, 'grasp_filament', mid, lookRotation(b.clone().sub(a).toArray()));
+      }
+    }
   }
 }

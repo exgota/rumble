@@ -15,6 +15,8 @@ import { createSanFranciscoCity, SAN_FRANCISCO_TERRAIN } from '../city/san_franc
 import { RumbleV4Renderer } from '../../render/v4/renderer';
 import type { RenderBackendKind } from '../../render/v4/backend';
 import { NEUTRAL_INPUT, V4Simulation, type V4SimEvent } from '../../sim/v4';
+import { WEAPON_RELOAD_SEC, ticksFor } from '../../sim/v4/combat_weapons';
+import type { ViewmodelMotion, ViewmodelWeaponState } from './viewmodel_animator';
 import type { PvpWeaponId, V4HudState, V4MatchMode, V4WeaponId, Vec3 } from '../../shared/v4_protocol';
 import { loadSanFranciscoCity } from '../../voxel/city_stream';
 import { bootLoader } from '../../ui/v4_shell/bootLoader';
@@ -24,7 +26,7 @@ import { combatHud } from '../../ui/v4_hud/combatHud';
 import { loadoutPicker } from '../../ui/v4_hud/loadoutPicker';
 import { deathCam, matchEnd } from '../../ui/v4_hud/matchOverlays';
 import { loadSettings, settingsOverlay, type GameSettings } from '../../ui/v4_hud/settingsOverlay';
-import { weapon as catalogWeapon, WEAPONS, type WeaponPair } from '../../ui/v4_hud/weaponCatalog';
+import type { WeaponPair } from '../../ui/v4_hud/weaponCatalog';
 
 /** The lobby's road frame sits on the flat crossing, looking down California Street. */
 const LOBBY_ANCHOR: Vec3 = [0, SAN_FRANCISCO_TERRAIN.elevationAt(0, 34.2), 34.2];
@@ -75,7 +77,7 @@ export async function startGameClient(host: HTMLElement) {
   let seed = Number(query.get('seed') ?? 1946);
   const presenter = new CityPresenter(renderer, city.assets, (x, z) => simulation?.groundHeightAt(x, z) ?? streetHeight(z));
   const effects = new WorldEffects(renderer, simulationCity.store, presenter);
-  const ordnance = new Ordnance();
+  const ordnance = new Ordnance(renderer);
   const meshes = new SceneMeshes(renderer);
   const sound = new GameSound();
 
@@ -121,7 +123,6 @@ export async function startGameClient(host: HTMLElement) {
   let rivalLockIn = -1;
   let countdownStarted = false;
   let death: { spot: THREE.Vector3; yaw: number; age: number } | null = null;
-  let lastRounds = new Map<string, number>();
   const lastWeapon = new Map<number, V4WeaponId>();
   let frames = 0;
   let frameMs = 16;
@@ -172,7 +173,7 @@ export async function startGameClient(host: HTMLElement) {
   const controls = createControls(canvas, {
     playing,
     sensitivity: () => settings.sensitivity,
-    look: (dx, dy) => firstPerson.viewmodel.look(dx, dy),
+    look: (dx, dy) => firstPerson.animator.look(dx, dy),
     released: () => drawer.open('settings', true),
     shortcut(code) {
       if (code === 'Escape') {
@@ -312,13 +313,21 @@ export async function startGameClient(host: HTMLElement) {
         lastWeapon.set(event.player, event.weapon);
         if (event.player !== 0) return;
         shell.performed('BLAST');
-        firstPerson.viewmodel.fire(event.weapon === 'kinetic_carbine' ? 0.35 : event.weapon === 'thermal_cutter' ? 0.05 : 1);
+        firstPerson.fire(event.weapon);
         return;
       case 'hitscan': {
-        // The local muzzle sits low right of the eye; the simulation reports the eye itself.
-        const from: Vec3 = event.player === 0 ? inView(0.2, -0.16, -0.75) : event.from;
-        ordnance.tracer(from, event.to, event.weapon === 'thermal_cutter');
+        // The simulation reports the eye; the local tracer leaves the muzzle of the weapon on screen.
+        const from: Vec3 = event.player === 0 ? firstPerson.muzzle() : event.from;
+        ordnance.tracer(from, event.to, event.weapon === 'thermal_cutter', event.hit !== 'none');
         renderer.carveSmoke(from, event.to, 0.14, 0.8);
+        return;
+      }
+      case 'mortar_bounce':
+        ordnance.bounceSparks(event.position);
+        return;
+      case 'portal_placed': {
+        const from: Vec3 = event.player === 0 ? firstPerson.muzzle() : sim.snapshot().players[event.player].eye;
+        ordnance.portalPlaced(event.player, event.end, from, event.center);
         return;
       }
       case 'portal_traversal':
@@ -374,10 +383,6 @@ export async function startGameClient(host: HTMLElement) {
     hud.show(true);
     controls.look(simulation!.players[0].mover.yaw, 0);
     controls.capture();
-  }
-
-  function inView(x: number, y: number, z: number): Vec3 {
-    return new THREE.Vector3(x, y, z).applyQuaternion(camera.quaternion).add(camera.position).toArray();
   }
 
   function onScreen(feet: Vec3, height: number) {
@@ -474,13 +479,6 @@ export async function startGameClient(host: HTMLElement) {
     hud.countdown(state.phase === 'countdown' ? Math.max(1, Math.ceil(state.phaseTimeLeftSec)) : null);
     hud.tick(seconds);
     firstPerson.equip(state.activeWeapon);
-    // A magazine that just ran dry starts its breech animation.
-    const rounds = state.slotAmmo[state.activeSlot]?.current;
-    const previous = lastRounds.get(state.activeSlot);
-    if (rounds === 0 && previous !== 0 && WEAPONS.some((entry) => entry.id === state.activeWeapon)) {
-      firstPerson.viewmodel.reload(catalogWeapon(state.activeWeapon as PvpWeaponId).reloadSeconds);
-    }
-    if (rounds !== undefined) lastRounds.set(state.activeSlot, rounds);
 
     if (state.phase === 'match_end' && !endShown) {
       endShown = true;
@@ -582,7 +580,11 @@ export async function startGameClient(host: HTMLElement) {
     if (sim.mode === 'solo') hidden.add(0);
     presenter.present(snapshot, hidden, seconds, meshes);
     if (!drawer.isOpen) effects.carveTrails(snapshot.projectiles);
-    ordnance.present(snapshot, seconds, meshes);
+    const holding = !inMenu && !death && state?.slingHolding === true;
+    ordnance.present(snapshot, seconds, meshes, {
+      grasp: holding ? { from: firstPerson.muzzle(), to: slingHoldPoint(sim) } : null,
+      chargeSurface: (position) => chargeSurface(sim, position),
+    });
 
     // Lobby set pieces live in the road frame.
     const transform = lobbyFrame;
@@ -607,6 +609,8 @@ export async function startGameClient(host: HTMLElement) {
         eye: camera.position.toArray(),
         aim: forward.toArray() as Vec3,
         simulation: sim,
+        motion: viewmodelMotion(sim),
+        weapon: viewmodelWeapon(sim, state),
       },
       meshes
     );
@@ -617,6 +621,59 @@ export async function startGameClient(host: HTMLElement) {
     sound.listen(camera.position.toArray(), right.toArray() as Vec3, seconds);
     effects.update(seconds);
     renderer.setCamera(camera.position.toArray(), camera.position.clone().add(forward).toArray(), camera.fov);
+  }
+
+  /** How the local player is moving, for the weapon's bob, cant and landing thump. */
+  function viewmodelMotion(sim: V4Simulation): ViewmodelMotion {
+    const mover = sim.players[0].mover;
+    return {
+      speed: Math.hypot(mover.velocity[0], mover.velocity[2]),
+      verticalSpeed: mover.velocity[1],
+      grounded: mover.grounded,
+      sliding: mover.sliding,
+      wallrunning: mover.wallrunActive,
+      grappling: mover.grapple.active,
+    };
+  }
+
+  /** The active weapon's ammo, reload progress (from the simulation's own timer) and gauges. */
+  function viewmodelWeapon(sim: V4Simulation, state: V4HudState | null): ViewmodelWeaponState | undefined {
+    if (!state) return undefined;
+    const player = sim.players[0];
+    const slot = state.activeSlot;
+    const ammo = state.slotAmmo[slot];
+    const reloadTicks = player.reloadTicks[slot];
+    const reloadSeconds = WEAPON_RELOAD_SEC[state.activeWeapon];
+    return {
+      rounds: ammo?.current ?? 1,
+      capacity: ammo?.max ?? 1,
+      reloadProgress: reloadTicks > 0 && reloadSeconds ? 1 - reloadTicks / ticksFor(reloadSeconds) : -1,
+      cooldown: state.slotCooldownFrac[slot],
+      cutterHeat: state.cutterHeatFrac,
+      cutterOverheated: state.cutterOverheated,
+      slingHolding: state.slingHolding,
+      slingLift: state.slingLiftFrac,
+      portalNextEnd: state.portalNextEnd,
+    };
+  }
+
+  /** Where the Grav Sling holds its prop: down the aim, at the hold distance. */
+  function slingHoldPoint(sim: V4Simulation): Vec3 {
+    const player = sim.players[0];
+    const forward = camera.getWorldDirection(new THREE.Vector3());
+    return camera.position.clone().addScaledVector(forward, player.slingDistanceM).toArray();
+  }
+
+  /** The normal of the surface a stuck charge sits on: the nearest solid cell or the street. */
+  function chargeSurface(sim: V4Simulation, position: Vec3): Vec3 | null {
+    let best: { distance: number; normal: Vec3 } | null = null;
+    for (const direction of [[0, -1, 0], [0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] as Vec3[]) {
+      const hit = sim.field.raycast(position, direction, 0.3);
+      if (hit && (!best || hit.distance < best.distance)) best = { distance: hit.distance, normal: hit.normal };
+    }
+    const street = position[1] - sim.groundHeightAt(position[0], position[2]);
+    if (street < 0.3 && (!best || street < best.distance)) return [0, 1, 0];
+    return best?.normal ?? null;
   }
 
   let last = performance.now();

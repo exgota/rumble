@@ -39,6 +39,7 @@ import type {
   V4RenderSnapshot,
   WinchAnchor,
 } from './simulation_types.ts';
+import { ORDNANCE_DIMENSIONS, PROJECTILE_COLLISION_RADIUS_M } from './ordnance_dimensions.ts';
 import { BAY_WATER_SURFACE_Y, isBayWater, streetSlopeAt } from './terrain.ts';
 import {
   CABLE_CAR_DIMENSIONS,
@@ -144,7 +145,8 @@ export const WEAPON_TUNING = {
     knockback: 14,
     selfDamageScale: 0.5,
     postRadius: 1.2,
-    tabRadius: 0.25,
+    /** The shoot-to-defuse sphere: encloses the rendered brick and its detonator cap. */
+    tabRadius: ORDNANCE_DIMENSIONS.breachCharge.hitRadiusM,
     flightSec: 6,
   },
   deepBore: { speed: 40, depthM: 3, boreRadius: 0.35, craterRadius: 2.4, strength: 4.5, blastRadius: 4, damage: 100, knockback: 14, lifetimeSec: 4 },
@@ -250,7 +252,17 @@ export interface RayQueryOptions {
   water?: boolean;
   /** Skip one dynamic body (the prop a grappling player is carrying). */
   ignoreBody?: R.RigidBody | null;
+  /**
+   * Sweep a sphere of this radius instead of a ray (projectiles). Players are boxes grown by the
+   * radius; voxels, street and bodies are tested by the centre ray and eight parallel rays round
+   * the sphere's rim. `distance` is how far the centre travels before contact; `point` is the
+   * contact itself.
+   */
+  radius?: number;
 }
+
+/** Rim rays of a swept sphere: eight directions round the circle perpendicular to travel. */
+const SWEEP_RIM = Array.from({ length: 8 }, (_, index) => [Math.cos((index * Math.PI) / 4), Math.sin((index * Math.PI) / 4)] as const);
 
 export interface DamageOptions {
   structural?: boolean;
@@ -500,8 +512,28 @@ export class CombatSystem {
   }
 
   // ---------------------------------------------------------------- ray queries
-  /** Closest hit along a ray against voxels, the crater-aware street, bay water, players and bodies. */
+  /**
+   * Closest hit along a ray (or, with `options.radius`, a swept sphere) against voxels, the
+   * crater-aware street, bay water, players and bodies.
+   */
   raycastWorld(origin: Vec3, direction: Vec3, maxDistance: number, options: RayQueryOptions = {}): WorldRayHit | null {
+    const radius = options.radius ?? 0;
+    let best = this.raycastCore(origin, direction, maxDistance, options, radius);
+    if (radius <= 0) return best;
+    // Any axis not parallel to travel gives the rim's plane.
+    const helper: Vec3 = Math.abs(direction[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+    const u = normalizeVec3(crossVec3(direction, helper));
+    const v = crossVec3(direction, u);
+    const rim: RayQueryOptions = { ...options, players: false };
+    for (const [a, b] of SWEEP_RIM) {
+      const start = addScaledVec3(addScaledVec3(origin, u, a * radius), v, b * radius);
+      const hit = this.raycastCore(start, direction, best ? best.distance : maxDistance, rim, 0);
+      if (hit && (!best || hit.distance < best.distance)) best = hit;
+    }
+    return best;
+  }
+
+  private raycastCore(origin: Vec3, direction: Vec3, maxDistance: number, options: RayQueryOptions, grow: number): WorldRayHit | null {
     let best: WorldRayHit | null = null;
     const voxel = this.host.field.raycast(origin, direction, maxDistance);
     if (voxel) {
@@ -521,8 +553,8 @@ export class CombatSystem {
         const distance = rayIntersectsBox(
           origin,
           direction,
-          [m.position[0] - APEX_TUNING.halfWidth, m.position[1], m.position[2] - APEX_TUNING.halfWidth],
-          [m.position[0] + APEX_TUNING.halfWidth, m.position[1] + h, m.position[2] + APEX_TUNING.halfWidth],
+          [m.position[0] - APEX_TUNING.halfWidth - grow, m.position[1] - grow, m.position[2] - APEX_TUNING.halfWidth - grow],
+          [m.position[0] + APEX_TUNING.halfWidth + grow, m.position[1] + h + grow, m.position[2] + APEX_TUNING.halfWidth + grow],
           limit
         );
         if (distance >= 0 && (!best || distance < best.distance)) {
@@ -745,8 +777,9 @@ export class CombatSystem {
       }
       // The owner cannot touch their own shot for the first few ticks; allies never block it.
       const grace = host.tick - projectile.spawnTick < 6 && projectile.redirectedBy < 0 ? projectile.owner : -1;
-      const hit = this.raycastWorld(projectile.position, direction, length, { ignorePlayer: grace, ignoreAlliesOf: projectile.owner, water: true });
-      if (this.defuseAlong(projectile.position, direction, hit ? hit.distance : length, projectile.owner)) {
+      const radius = PROJECTILE_COLLISION_RADIUS_M[projectile.kind];
+      const hit = this.raycastWorld(projectile.position, direction, length, { ignorePlayer: grace, ignoreAlliesOf: projectile.owner, water: true, radius });
+      if (this.defuseAlong(projectile.position, direction, hit ? hit.distance : length, projectile.owner, radius)) {
         this.projectiles.splice(index, 1);
         continue;
       }
@@ -757,7 +790,7 @@ export class CombatSystem {
           continue;
         }
         if (projectile.kind === 'mortar_shell' && hit.type !== 'player') {
-          this.bounce(projectile, hit);
+          this.bounce(projectile, hit, addScaledVec3(projectile.position, direction, hit.distance), radius);
           index++;
           continue;
         }
@@ -779,13 +812,15 @@ export class CombatSystem {
     }
   }
 
-  private bounce(projectile: Projectile, hit: WorldRayHit) {
+  /** Reflect a shell off what its sphere touched, leaving the sphere just clear of the surface. */
+  private bounce(projectile: Projectile, hit: WorldRayHit, centre: Vec3, radius: number) {
     const t = WEAPON_TUNING.mortar;
     const n = normalizeVec3(hit.normal);
     const into = dotVec3(projectile.velocity, n);
     const tangential = addScaledVec3(projectile.velocity, n, -into);
     projectile.velocity = addScaledVec3(scaleVec3(tangential, t.tangentialKeep), n, -Math.min(0, into) * t.restitution);
-    projectile.position = addScaledVec3(hit.point, n, 0.08);
+    const clearance = dotVec3(subtractVec3(centre, hit.point), n);
+    projectile.position = addScaledVec3(centre, n, Math.max(0, radius + 0.01 - clearance));
     if (projectile.fuseTick < 0) {
       projectile.fuseTick = this.host.tick + ticksFor(t.fuseSec);
       this.host.emitCombat({ kind: 'mortar_bounce', projectileId: projectile.id, position: copyVec3(projectile.position), tick: this.host.tick });
@@ -1727,17 +1762,21 @@ export class CombatSystem {
     for (let index = this.charges.length - 1; index >= 0; index--) if (this.charges[index].owner === owner) this.removeCharge(index);
   }
 
-  /** Shoot the blinking tab: the first enemy charge on the ray (before `maxDistance`) is disabled. */
-  private defuseAlong(origin: Vec3, direction: Vec3, maxDistance: number, attacker: number) {
+  /**
+   * Shoot the charge: the first enemy charge whose defuse sphere the ray (or a swept sphere of
+   * `radius`) touches before `maxDistance` is disabled.
+   */
+  private defuseAlong(origin: Vec3, direction: Vec3, maxDistance: number, attacker: number, radius = 0) {
     const host = this.host;
+    const reach = WEAPON_TUNING.breachCharge.tabRadius + radius;
     let best = -1,
-      bestDistance = maxDistance + WEAPON_TUNING.breachCharge.tabRadius;
+      bestDistance = maxDistance + reach;
     const end = addScaledVec3(origin, direction, bestDistance);
     for (let index = 0; index < this.charges.length; index++) {
       const charge = this.charges[index];
       if (host.mode !== 'solo' && !host.isEnemy(attacker, charge.owner)) continue;
       const { distance, t } = pointSegmentDistance(charge.position, origin, end);
-      if (distance <= WEAPON_TUNING.breachCharge.tabRadius && t * bestDistance <= maxDistance + 0.05 && t * bestDistance <= bestDistance) {
+      if (distance <= reach && t * bestDistance <= maxDistance + 0.05 && t * bestDistance <= bestDistance) {
         best = index;
         bestDistance = t * bestDistance;
         break;
@@ -1818,7 +1857,7 @@ export class CombatSystem {
         // Charges never stick to living players.
         const hit = this.raycastWorld(charge.position, direction, length, { players: false, water: true });
         if (hit && hit.type !== 'water') {
-          charge.position = addScaledVec3(hit.point, hit.normal, 0.06);
+          charge.position = addScaledVec3(hit.point, hit.normal, ORDNANCE_DIMENSIONS.breachCharge.surfaceStandoffM);
           charge.velocity = [0, 0, 0];
           charge.stuckTick = host.tick;
           const ref = hit.type === 'body' ? this.bodyRef(hit.owner) : null;
