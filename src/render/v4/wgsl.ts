@@ -169,7 +169,7 @@ fn worldSlot(c: vec3<i32>) -> u32 {
 }
 
 // Robust hierarchical DDA through the chunk (3.2 m) -> sub-brick (0.8 m) -> voxel (0.2 m) brickmap.
-fn traceGrid(roW: vec3<f32>, rdIn: vec3<f32>, tMaxW: f32, maxIter: i32) -> TraceHit {
+fn traceGrid(roW: vec3<f32>, rdIn: vec3<f32>, tMaxW: f32, maxIter: i32, solar: bool) -> TraceHit {
   var res: TraceHit;
   res.hit = false;
   res.t = tMaxW;
@@ -198,7 +198,10 @@ fn traceGrid(roW: vec3<f32>, rdIn: vec3<f32>, tMaxW: f32, maxIter: i32) -> Trace
     if (slot == 0u) {
       let column = skyline[u32(c.x + c.z * CHUNKS.x)];
       let roofs = select(column.y, column.x, pos.z);
-      let ceiling = select(roofs >> 16u, roofs & 65535u, pos.x);
+      var ceiling = select(roofs >> 16u, roofs & 65535u, pos.x);
+      if (solar && pos.x && !pos.z) {
+        ceiling = skyline[u32(c.x + (c.z + CHUNKS.z) * CHUNKS.x)].x;
+      }
       if (pos.y && u32(v.y) >= ceiling) { break; }
       let emptyRegion = (column.w & (1u << (u32(c.y) >> 2u))) == 0u;
       bmin = vec3<f32>(select(c * 16, (c >> vec3<u32>(2u)) * 64, emptyRegion));
@@ -334,7 +337,7 @@ fn candidateEntities(ro: vec3<f32>, rd: vec3<f32>, distanceM: f32) -> vec3<u32> 
 }
 
 fn traceScene(ro: vec3<f32>, rd: vec3<f32>, tMax: f32, maxIter: i32, kind: u32) -> TraceHit {
-  var best = traceGrid(ro, rd, tMax, maxIter);
+  var best = traceGrid(ro, rd, tMax, maxIter, kind == RAY_SHADOW);
   if (kind == RAY_SHADOW && best.hit) { return best; }
   let candidates = candidateEntities(ro, rd, best.t);
   for (var word = 0u; word < 3u; word++) {

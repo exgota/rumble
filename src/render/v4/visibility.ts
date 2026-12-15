@@ -349,3 +349,37 @@ export class WorldGeometry {
     pass.drawIndexedIndirect(this.argumentsBuffer, 0);
   }
 }
+
+// Conservative maximum roof intercept for every upward sun ray originating
+// anywhere in a given XZ column. Sweep the major axis, include every touched
+// minor-axis column, and subtract only the minimum possible height gain.
+// Slopes include the shadow cache's angular tolerance. Both weather endpoints
+// have +X, -Z sun directions. Other directions use the regular skyline.
+export const sunHorizonShader = /* wgsl */ `
+${FRAME_STRUCT.split('@group(1)')[0]}
+@group(0) @binding(2) var<storage, read_write> columns: array<vec4<u32>>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  let start = vec2<i32>(id.xy);
+  if (any(start >= CHUNKS.xz)) { return; }
+  let dir = frame.sunDir.xyz;
+  let alongX = dir.x >= -dir.z;
+  let major = max(dir.x, -dir.z);
+  let ratio = min(dir.x, -dir.z) / major;
+  let rise = max(0.0, dir.y / major - 0.024) * 16.0;
+  let index = start.x + CHUNKS.x * start.y;
+  var bound = 0.0;
+  let count = select(start.y + 1, CHUNKS.x - start.x, alongX);
+  for (var i = 0; i < count; i++) {
+    let nearest = max(0.0, f32(i) - 1.0);
+    let first = i32(nearest * max(0.0, ratio - 0.024));
+    let last = i32(ceil((f32(i) + 1.0) * (ratio + 0.024)));
+    for (var j = first; j <= last; j++) {
+      let cell = start + select(vec2<i32>(j, -i), vec2<i32>(i, -j), alongX);
+      if (cell.x >= CHUNKS.x || cell.y < 0) { break; }
+      bound = max(bound, f32(columns[cell.x + cell.y * CHUNKS.x].z) - nearest * rise);
+    }
+  }
+  columns[index + CHUNKS.x * CHUNKS.z] = vec4<u32>(u32(ceil(bound)) + 1u, 0u, 0u, 0u);
+}
+`;

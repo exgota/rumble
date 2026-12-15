@@ -9,14 +9,14 @@ import { temporalShader } from './temporal';
 import { ENTITY_BIN_COUNT } from './entity_bins';
 import type { QualitySettings } from './quality';
 import { GpuTimings } from './gpu_timing';
-import { CHUNK_COUNT } from '../../voxel/world';
+import { CHUNK_COUNT, CHUNKS_X, CHUNKS_Z } from '../../voxel/world';
 import { COLUMN_COUNT, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
 import { NOISE_SIDE, volumeNoise } from './volume_noise';
 import { asphaltShader, STREET_TEXELS } from './asphalt';
 import { Atmosphere } from './atmosphere';
 import { IrradianceCache } from './irradiance_cache';
 import { debrisCulling } from './debris_culling';
-import { WorldGeometry } from './visibility';
+import { WorldGeometry, sunHorizonShader } from './visibility';
 import { WORDS_PER_QUAD, type WorldMeshCache } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
 import { FRAME_FLOATS, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
@@ -65,6 +65,8 @@ export class WebGpuBackend implements RenderBackend {
   private frameBuffer: GPUBuffer;
   private paletteBuffer: GPUBuffer;
   private skylineBuffer: GPUBuffer;
+  private sunHorizonGroup!: GPUBindGroup;
+  private horizonDirty = true;
   private chunkTableBuffer: GPUBuffer;
   private poolBuffer: GPUBuffer;
   private poolCapacityWords = 0;
@@ -160,7 +162,7 @@ export class WebGpuBackend implements RenderBackend {
     const d = device;
     this.frameBuffer = d.createBuffer({ size: Math.ceil((FRAME_FLOATS * 4) / 16) * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.paletteBuffer = d.createBuffer({ size: 192 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.skylineBuffer = d.createBuffer({ size: COLUMN_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.skylineBuffer = d.createBuffer({ size: COLUMN_COUNT * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.chunkTableBuffer = d.createBuffer({ size: CHUNK_COUNT * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.poolBuffer = d.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.entityBinBuffer = d.createBuffer({ size: ENTITY_BIN_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -321,6 +323,13 @@ export class WebGpuBackend implements RenderBackend {
       primitive: { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: shadowDepth,
     });
+    this.computes.sunHorizon = d.createComputePipeline({
+      label: 'sun-horizon', layout: 'auto', compute: { module: d.createShaderModule({ label: 'sun-horizon', code: sunHorizonShader }), entryPoint: 'main' },
+    });
+    this.sunHorizonGroup = d.createBindGroup({ layout: this.computes.sunHorizon.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: this.frameBuffer } },
+      { binding: 2, resource: { buffer: this.skylineBuffer } },
+    ] });
     this.computes.asphalt = d.createComputePipeline({
       label: 'asphalt', layout: 'auto', compute: { module: d.createShaderModule({ label: 'asphalt', code: asphaltShader }), entryPoint: 'main' },
     });
@@ -586,6 +595,7 @@ export class WebGpuBackend implements RenderBackend {
 
   uploadOccupancy(grid: VoxelOccupancyGrid, uploads: OccupancyUploads): void {
     const q = this.device.queue;
+    this.horizonDirty = true;
     q.writeBuffer(this.skylineBuffer, 0, src(grid.skyline));
     const neededWords = grid.capacity * SLOT_WORDS;
     if (uploads.poolReallocated || neededWords > this.poolCapacityWords) {
@@ -677,6 +687,14 @@ export class WebGpuBackend implements RenderBackend {
       names.push(name);
       return { querySet, beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1 };
     };
+    if (this.horizonDirty || s.redrawSun) {
+      const horizon = enc.beginComputePass({ label: 'sun-horizon', timestampWrites: timestamps('sun-horizon') });
+      horizon.setPipeline(this.computes.sunHorizon);
+      horizon.setBindGroup(0, this.sunHorizonGroup);
+      horizon.dispatchWorkgroups(Math.ceil(CHUNKS_X / 8), Math.ceil(CHUNKS_Z / 8));
+      endPass(horizon);
+      this.horizonDirty = false;
+    }
     if (!this.streetReady) {
       const street = enc.beginComputePass({ label: 'asphalt', timestampWrites: timestamps('asphalt') });
       street.setPipeline(this.computes.asphalt);
