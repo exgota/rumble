@@ -25,6 +25,7 @@ import { WORDS_PER_QUAD, regionOfChunk, type WorldMeshCache } from '../../voxel/
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
 import { FRAME_FLOATS, HEAP_TEXTURE_WIDTH, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
 import { buildDistantDistrict } from './district';
+import { SURFACE_LAYERS, SURFACE_LEVELS, SURFACE_WIDTH } from './surface_maps';
 import { POOL_SLOTS_PER_ROW, POOL_SLOTS_SHIFT, SUB_BRICKS_X, SUB_BRICKS_Y, SUB_BRICKS_Z, type GlslOptions } from './glsl_common';
 import {
   compositeShader,
@@ -63,6 +64,7 @@ const SAMPLER_UNITS: Record<string, number> = {
   uEntities: 3,
   uHeap: 4,
   uStreet: 6,
+  uSurfaceMaps: 7,
   uDepth: 5,
   uNormal: 6,
   uMaterial: 7,
@@ -187,6 +189,7 @@ export class WebGl2Backend implements RenderBackend {
   private heapTexture: WebGLTexture;
   private heapRows = 1;
   private readonly street: WebGLTexture;
+  private readonly surfaceMaps: WebGLTexture;
   private readonly streetFbo: WebGLFramebuffer;
   private readonly turbulence: WebGLTexture;
   private readonly staticShadow: WebGLTexture;
@@ -308,6 +311,11 @@ export class WebGl2Backend implements RenderBackend {
 
     this.street = this.texture2d(gl.RGBA8, STREET_TEXELS, STREET_TEXELS, gl.LINEAR);
     this.streetFbo = this.framebuffer('asphalt', [this.street], null);
+    this.surfaceMaps = gl.createTexture()!;
+    this.bindScratch(gl.TEXTURE_2D_ARRAY, this.surfaceMaps);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, SURFACE_LEVELS, gl.RGBA8, SURFACE_WIDTH, SURFACE_WIDTH, SURFACE_LAYERS);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     this.turbulence = gl.createTexture()!;
     this.bindScratch(gl.TEXTURE_3D, this.turbulence);
     gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RG8, NOISE_SIDE, NOISE_SIDE, NOISE_SIDE);
@@ -531,6 +539,15 @@ export class WebGl2Backend implements RenderBackend {
   }
 
   // ------------------------------------------------------------------ uploads
+
+  uploadSurfaceMaps(levels: Uint8Array<ArrayBuffer>[]): void {
+    const gl = this.gl;
+    this.bindScratch(gl.TEXTURE_2D_ARRAY, this.surfaceMaps);
+    levels.forEach((data, level) => {
+      const width = SURFACE_WIDTH >> level;
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, level, 0, 0, 0, width, width, SURFACE_LAYERS, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    });
+  }
 
   uploadPalette(palette: Float32Array): void {
     const gl = this.gl;
@@ -882,6 +899,7 @@ export class WebGl2Backend implements RenderBackend {
     }
     beginPass('gbuffer');
     this.bindTexture(SAMPLER_UNITS.uStreet, gl.TEXTURE_2D, this.street);
+    this.bindTexture(SAMPLER_UNITS.uSurfaceMaps, gl.TEXTURE_2D_ARRAY, this.surfaceMaps);
     gl.bindFramebuffer(gl.FRAMEBUFFER, t.gbufferFbo);
     gl.viewport(0, 0, t.width, t.height);
     gl.disable(gl.BLEND);
@@ -1098,6 +1116,7 @@ export class WebGl2Backend implements RenderBackend {
     for (const texture of [this.skylineTexture, this.chunkTableTexture, this.subBrickTexture, this.poolTexture, this.entityBinTexture, this.entityTexture, this.heapTexture, this.turbulence, this.staticShadow, this.shadowMap]) gl.deleteTexture(texture);
     gl.deleteFramebuffer(this.streetFbo);
     gl.deleteTexture(this.street);
+    gl.deleteTexture(this.surfaceMaps);
     gl.deleteFramebuffer(this.staticShadowFbo);
     gl.deleteFramebuffer(this.shadowFbo);
     for (const buffer of [this.frameUbo, this.paletteUbo, this.indexBuffer, this.debrisBuffer, this.wireBuffer, this.district]) if (buffer) gl.deleteBuffer(buffer);

@@ -39,6 +39,7 @@ export interface RenderBackend {
   readonly description: string;
   resize(width: number, height: number, outputWidth?: number, outputHeight?: number): void;
   uploadPalette(palette: Float32Array): void;
+  uploadSurfaceMaps(levels: Uint8Array<ArrayBuffer>[]): void;
   uploadWorld(meshes: WorldMeshCache, changed?: number[]): void;
   uploadOccupancy(grid: VoxelOccupancyGrid, uploads: OccupancyUploads): void;
   uploadEntityHeap(heap: Uint8Array, byteStart: number, byteEnd: number, reallocated: boolean): void;

@@ -449,6 +449,13 @@ ${FRAME_STRUCT}
 ${COMMON_FN}
 ${WORLD_VERTEX}
 @group(0) @binding(4) var street: texture_2d<f32>;
+@group(0) @binding(5) var surfaceMaps: texture_2d_array<f32>;
+@group(0) @binding(6) var surfaceSampler: sampler;
+
+fn materialSample(p: vec2<f32>, metres: f32, layer: i32, pixel: f32) -> vec4<f32> {
+  let level = log2(max(1.0, pixel * 512.0 / metres));
+  return textureSampleLevel(surfaceMaps, surfaceSampler, p / metres, layer, level);
+}
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -594,6 +601,9 @@ fn fsVoxel(i: VsOut) -> GOut {
   // World-scale surface patterns (siding rows, brick courses, timber grain, street wetness) are
   // authored for 0.2 m world voxels. Finer entity volumes skip them.
   let worldVoxel = i.kind == 0u;
+  let pixel = 2.0 * frame.camBasis.w * frame.resolution.w / i.pos.w;
+  var microNormal = vec3<f32>(0.0);
+  var fissure = 0.0;
   let asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u || m == 5u);
   var bevel = mix(0.8, 1.0, smoothstep(0.0, 0.075, edge));
   if (i.kind == 2u) { bevel = mix(0.86, 1.0, smoothstep(0.0, 0.1, edge)); }
@@ -605,15 +615,20 @@ fn fsVoxel(i: VsOut) -> GOut {
     // Continuous asphalt on the road plane: aggregate grain + patch repairs in world space hide the
     // 0.2 m grid (the city stamps dry/wet asphalt per voxel; the shader owns wetness instead).
     let wp = i.worldPos;
-    let grain = hashf(hash3i(vec3<i32>(floor(wp * 65.0))));
-    let seams = abs(fract(wp.xz * vec2<f32>(0.57, 0.36) + road.ba * 0.14 + grain * 0.006) - 0.5);
-    let joint = smoothstep(0.003, 0.012, min(seams.x, seams.y));
-    albedo = palette[3u].rgb * (0.49 + 1.03 * road.r + 0.82 * road.b) * (0.36 + 1.28 * grain);
+    let aggregate = materialSample(wp.xz, 4.0, 0, pixel);
+    let wear = materialSample(wp.xz + road.ba * 0.082, 3.7, 4, pixel);
+    let grain = aggregate.r;
+    fissure = (1.0 - smoothstep(0.23, 0.44, wear.r)) * smoothstep(0.23, 0.66, road.r);
+    let seams = abs(fract(wp.xz * vec2<f32>(0.57, 0.36) + road.ba * 0.14 + grain * 0.018) - 0.5);
+    let joint = smoothstep(0.002, 0.009, min(seams.x, seams.y));
+    albedo = palette[3u].rgb * (0.42 + 1.02 * road.r + 0.86 * road.b) * (0.25 + grain * 1.6) * (0.48 + wear.r);
+    let slope = (aggregate.gb - 0.502) * 1.8 + (wear.gb - 0.502) * (0.9 + fissure);
+    microNormal = vec3<f32>(slope.x, 0.0, -slope.y);
     if (m == 5u) {
       let paint = smoothstep(0.17, 0.31, min(fp.x, 1.0 - fp.x)) * smoothstep(0.52, 0.77, road.r + (grain - 0.5) * 0.52);
       albedo = mix(albedo, p0.rgb * 0.52, paint);
     }
-    bevel = mix(0.24, 1.0, joint);
+    bevel = mix(0.24, 1.0, joint) * (1.0 - 0.74 * fissure);
   } else {
     // per-voxel colour jitter (the micro-voxel signature)
     albedo *= (0.936 + 0.127 * h1) * vec3<f32>(1.0 + (h2 - 0.5) * 0.06, 1.0, 1.0 - (h2 - 0.5) * 0.05);
@@ -665,13 +680,18 @@ fn fsVoxel(i: VsOut) -> GOut {
     let fy = fract(i.voxelPos.y);
     albedo *= mix(0.69, 0.86, smoothstep(0.0, 0.2, fy)) * select(1.0, 1.05, fy > 0.88);
   }
-  if ((flags & 2u) != 0u && vertical && worldVoxel) {
-    let courses = i.voxelPos.y * 2.5;
-    let course = floor(courses);
-    let hc = select(i.voxelPos.x, i.voxelPos.z, axis == 0u) * 1.25 + course * 0.5;
-    let brickId = vec3<i32>(i32(course), i32(floor(hc)), cell.y);
-    albedo *= 0.86 + 0.24 * hashf(hash3i(brickId));
-    if (fract(courses) < 0.14 || fract(hc) < 0.07) { albedo = mix(albedo, vec3<f32>(0.42, 0.38, 0.33), 0.55); }
+  let brick = (flags & 2u) != 0u;
+  let paint = (flags & 1u) != 0u || (m >= 14u && m <= 16u);
+  if (worldVoxel && (brick || paint || m == 3u || m == 20u || m == 19u)) {
+    let coord = select(i.worldPos.xz, vec2<f32>(select(i.worldPos.x, i.worldPos.z, axis == 0u), -i.worldPos.y), vertical);
+    let size = select(2.5, select(1.4, 1.8, brick), paint || brick);
+    let grain = materialSample(coord, size, select(1, select(2, 3, brick), paint || brick), pixel);
+    let strength = select(1.18, select(0.29, 0.76, brick), paint || brick);
+    albedo *= max(0.18, 1.0 + strength * (2.0 * grain.r - 1.0));
+    rough = mix(rough, grain.a, 0.33);
+    let slope = (grain.gb - 0.502) * select(1.2, 0.72, paint || brick);
+    microNormal = select(vec3<f32>(slope.x, 0.0, -slope.y), select(vec3<f32>(slope, 0.0), vec3<f32>(0.0, slope.y, slope.x), axis == 0u), vertical);
+    if (brick) { bevel = 1.0; }
   }
   if ((flags & 64u) != 0u && worldVoxel) {
     let g = select(i.voxelPos.x + i.voxelPos.z, i.voxelPos.y, vertical);
@@ -686,7 +706,7 @@ fn fsVoxel(i: VsOut) -> GOut {
   if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Water collects along shallow wheel ruts. Keep the film continuous
     // through worn lane paint with broken edges at the aggregate scale.
-    let basin = road.g + (road.b - 0.5) * 0.23;
+    let basin = road.g + (road.b - 0.5) * 0.23 - 0.15 * fissure;
     let puddle = smoothstep(0.425, 0.535, basin + (h2 - 0.5) * 0.046);
     wet = select(puddle * 0.85, mix(0.14, 1.0, puddle), asphaltTop);
   } else if (wetFlag) { wet = 1.0; }
@@ -735,7 +755,7 @@ fn fsVoxel(i: VsOut) -> GOut {
   let kindFlag = select(0.0, 16.0, i.kind != 0u) + select(0.0, 32.0, i.kind == 2u);
   o.albedo = vec4<f32>(sqrt(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0))), i.ao);
   let ripple = select(vec2<f32>(0.0), (road.ba - 0.5) * vec2<f32>(0.032, 0.065), asphaltTop);
-  o.normal = vec4<f32>(normalize(i.worldNormal + vec3<f32>(ripple.x, 0.0, ripple.y)), emisOut + kindFlag);
+  o.normal = vec4<f32>(normalize(i.worldNormal + microNormal * (1.0 - 0.90 * wet) + vec3<f32>(ripple.x, 0.0, ripple.y)), emisOut + kindFlag);
   o.material = vec4<f32>(f32(select(m, 33u, cinder)) / 255.0, rough, metal, wet);
   // Static geometry is reconstructed from depth in the temporal pass. A row is
   // tied to the entity, not the table index, so visibility changes cannot swap velocities.

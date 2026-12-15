@@ -56,6 +56,7 @@ import { VFX_GLOW_COLORS, weatherAt, type WeatherState } from './weather';
 import { QUALITY_PRESETS, ResolutionController, type QualityPreset, type QualitySettings } from './quality';
 import { EntityBins } from './entity_bins';
 import type { GpuTiming } from './gpu_timing';
+import { loadSurfaceMaps } from './surface_maps';
 import { WebGpuBackend } from './webgpu_backend';
 import { WebGl2Backend } from './webgl2_backend';
 
@@ -282,6 +283,7 @@ export class RumbleV4Renderer {
     let backend: RenderBackend | null = null;
     if (options.quality !== undefined && !Object.hasOwn(QUALITY_PRESETS, options.quality)) throw new Error('Unknown quality preset');
     if (options.quality === 'mobile-webgl2' && options.forceBackend === 'webgpu') throw new Error('mobile-webgl2 requires WebGL2');
+    const maps = loadSurfaceMaps();
     if (options.forceBackend !== 'webgl2' && options.quality !== 'mobile-webgl2') {
       try {
         backend = await WebGpuBackend.create(canvas, QUALITY_PRESETS[options.quality ?? 'desktop-ultra']);
@@ -294,6 +296,7 @@ export class RumbleV4Renderer {
       if (options.forceBackend === 'webgpu') throw new Error('WebGPU requested but unavailable');
       backend = WebGl2Backend.create(canvas);
     }
+    backend.uploadSurfaceMaps(await maps);
     return new RumbleV4Renderer(canvas, backend, options);
   }
 

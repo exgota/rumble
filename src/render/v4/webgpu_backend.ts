@@ -15,6 +15,7 @@ import { NOISE_SIDE, volumeNoise } from './volume_noise';
 import { asphaltShader, STREET_TEXELS } from './asphalt';
 import { Atmosphere } from './atmosphere';
 import { buildDistantDistrict } from './district';
+import { SURFACE_LAYERS, SURFACE_LEVELS, SURFACE_WIDTH } from './surface_maps';
 import { IrradianceCache } from './irradiance_cache';
 import { debrisCulling } from './debris_culling';
 import { WorldGeometry, sunHorizonShader } from './visibility';
@@ -88,6 +89,7 @@ export class WebGpuBackend implements RenderBackend {
   readonly irradiance: IrradianceCache;
   private readonly atmosphere: Atmosphere;
   private readonly streetMask: GPUTexture;
+  private readonly surfaceMaps: GPUTexture;
   private streetGroup!: GPUBindGroup;
   private streetReady = false;
   private readonly turbulence: GPUTexture;
@@ -198,6 +200,10 @@ export class WebGpuBackend implements RenderBackend {
       this.queryResolve = d.createBuffer({ size: QUERY_COUNT * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     }
     this.streetMask = d.createTexture({ size: [STREET_TEXELS, STREET_TEXELS], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING });
+    this.surfaceMaps = d.createTexture({
+      size: [SURFACE_WIDTH, SURFACE_WIDTH, SURFACE_LAYERS], mipLevelCount: SURFACE_LEVELS,
+      format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
     this.turbulence = d.createTexture({ size: [NOISE_SIDE, NOISE_SIDE, NOISE_SIDE], dimension: '3d', format: 'rg8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     d.queue.writeTexture({ texture: this.turbulence }, volumeNoise(), { bytesPerRow: NOISE_SIDE * 2, rowsPerImage: NOISE_SIDE }, [NOISE_SIDE, NOISE_SIDE, NOISE_SIDE]);
     this.noiseSampler = d.createSampler({ minFilter: 'linear', magFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', addressModeW: 'repeat' });
@@ -218,6 +224,8 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 2, visibility: FC, texture: { sampleType: 'float' } },
         { binding: 3, visibility: FC, sampler: { type: 'filtering' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 6, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
       ],
     });
     this.bgl.g1 = d.createBindGroupLayout({
@@ -411,6 +419,10 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 2, resource: this.atmosphere.sky.createView() },
         { binding: 3, resource: this.linearSampler },
         { binding: 4, resource: this.streetMask.createView() },
+        { binding: 5, resource: this.surfaceMaps.createView({ dimension: '2d-array' }) },
+        { binding: 6, resource: d.createSampler({
+          magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat',
+        }) },
       ],
     });
     this.debrisGroup = d.createBindGroup({ layout: this.bgl.debris, entries: [{ binding: 0, resource: { buffer: this.debrisBuffer } }] });
@@ -563,6 +575,14 @@ export class WebGpuBackend implements RenderBackend {
     for (let i = this.settings.bloomLevels - 1; i >= 2; i--) bloomGroups.push(postGroup(t.bloom[i], this.placeholder));
     this.passGroups = { direct, indirect, reflectClassify, reflectTrace, reflectResolve, composite, temporal, bloom: bloomGroups,
       post: [postGroup(t.history[0], t.bloom[0], t.bloom[1]), postGroup(t.history[1], t.bloom[0], t.bloom[1])] };
+  }
+
+  uploadSurfaceMaps(levels: Uint8Array<ArrayBuffer>[]): void {
+    levels.forEach((data, mipLevel) => {
+      const width = SURFACE_WIDTH >> mipLevel;
+      this.device.queue.writeTexture({ texture: this.surfaceMaps, mipLevel }, data,
+        { bytesPerRow: width * 4, rowsPerImage: width }, [width, width, SURFACE_LAYERS]);
+    });
   }
 
   uploadPalette(palette: Float32Array): void {

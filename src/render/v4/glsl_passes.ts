@@ -54,6 +54,11 @@ layout(location = 1) out vec4 oNormal;
 layout(location = 2) out vec4 oMaterial;
 layout(location = 3) out vec4 oMotion;
 uniform highp sampler2D uStreet;
+uniform highp sampler2DArray uSurfaceMaps;
+vec4 materialSample(vec2 p, float metres, float layer, float pixel) {
+  float level = log2(max(1.0, pixel * 512.0 / metres));
+  return textureLod(uSurfaceMaps, vec3(p / metres, layer), level);
+}
 `;
 
 const DECODE_CORNER = /* glsl */ `
@@ -295,6 +300,9 @@ void main() {
   // World-scale surface patterns (siding rows, brick courses, timber grain, street wetness) are
   // authored for 0.2 m world voxels. Finer entity volumes skip them.
   bool worldVoxel = vKind == 0u;
+  float pixel = 2.0 * frame.camBasis.w * frame.resolution.w / gl_FragCoord.w;
+  vec3 microNormal = vec3(0.0);
+  float fissure = 0.0;
   bool asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u || m == 5u);
   float bevel = mix(0.8, 1.0, smoothstep(0.0, 0.075, edge));
   if (vKind == 2u) bevel = mix(0.86, 1.0, smoothstep(0.0, 0.1, edge));
@@ -306,15 +314,20 @@ void main() {
     // Continuous asphalt on the road plane: aggregate grain + patch repairs in world space hide the
     // 0.2 m grid (the shader owns wetness instead of the per-voxel dry/wet stamp).
     vec3 wp = vWorldPos;
-    float grain = hashf(hash3i(ivec3(floor(wp * 65.0))));
-    vec2 seams = abs(fract(wp.xz * vec2(0.57, 0.36) + road.ba * 0.14 + grain * 0.006) - 0.5);
-    float joint = smoothstep(0.003, 0.012, min(seams.x, seams.y));
-    albedo = palette.entries[3].rgb * (0.49 + 1.03 * road.r + 0.82 * road.b) * (0.36 + 1.28 * grain);
+    vec4 aggregate = materialSample(wp.xz, 4.0, 0.0, pixel);
+    vec4 wear = materialSample(wp.xz + road.ba * 0.082, 3.7, 4.0, pixel);
+    float grain = aggregate.r;
+    fissure = (1.0 - smoothstep(0.23, 0.44, wear.r)) * smoothstep(0.23, 0.66, road.r);
+    vec2 seams = abs(fract(wp.xz * vec2(0.57, 0.36) + road.ba * 0.14 + grain * 0.018) - 0.5);
+    float joint = smoothstep(0.002, 0.009, min(seams.x, seams.y));
+    albedo = palette.entries[3].rgb * (0.42 + 1.02 * road.r + 0.86 * road.b) * (0.25 + grain * 1.6) * (0.48 + wear.r);
+    vec2 slope = (aggregate.gb - 0.502) * 1.8 + (wear.gb - 0.502) * (0.9 + fissure);
+    microNormal = vec3(slope.x, 0.0, -slope.y);
     if (m == 5u) {
       float paint = smoothstep(0.17, 0.31, min(fp.x, 1.0 - fp.x)) * smoothstep(0.52, 0.77, road.r + (grain - 0.5) * 0.52);
       albedo = mix(albedo, p0.rgb * 0.52, paint);
     }
-    bevel = mix(0.24, 1.0, joint);
+    bevel = mix(0.24, 1.0, joint) * (1.0 - 0.74 * fissure);
   } else {
     // per-voxel colour jitter (the micro-voxel signature)
     albedo *= (0.936 + 0.127 * h1) * vec3(1.0 + (h2 - 0.5) * 0.06, 1.0, 1.0 - (h2 - 0.5) * 0.05);
@@ -363,13 +376,18 @@ void main() {
     float fy = fract(vVoxelPos.y);
     albedo *= mix(0.69, 0.86, smoothstep(0.0, 0.2, fy)) * (fy > 0.88 ? 1.05 : 1.0);
   }
-  if ((flags & 2u) != 0u && vertical && worldVoxel) {
-    float courses = vVoxelPos.y * 2.5;
-    float course = floor(courses);
-    float hc = (axis == 0u ? vVoxelPos.z : vVoxelPos.x) * 1.25 + course * 0.5;
-    ivec3 brickId = ivec3(int(course), int(floor(hc)), cell.y);
-    albedo *= 0.86 + 0.24 * hashf(hash3i(brickId));
-    if (fract(courses) < 0.14 || fract(hc) < 0.07) albedo = mix(albedo, vec3(0.42, 0.38, 0.33), 0.55);
+  bool brick = (flags & 2u) != 0u;
+  bool paint = (flags & 1u) != 0u || (m >= 14u && m <= 16u);
+  if (worldVoxel && (brick || paint || m == 3u || m == 20u || m == 19u)) {
+    vec2 coord = vertical ? vec2(axis == 0u ? vWorldPos.z : vWorldPos.x, -vWorldPos.y) : vWorldPos.xz;
+    float size = paint || brick ? (brick ? 1.8 : 1.4) : 2.5;
+    vec4 grain = materialSample(coord, size, paint || brick ? (brick ? 3.0 : 2.0) : 1.0, pixel);
+    float strength = paint || brick ? (brick ? 0.76 : 0.29) : 1.18;
+    albedo *= max(0.18, 1.0 + strength * (2.0 * grain.r - 1.0));
+    rough = mix(rough, grain.a, 0.33);
+    vec2 slope = (grain.gb - 0.502) * (paint || brick ? 0.72 : 1.2);
+    microNormal = vertical ? (axis == 0u ? vec3(0.0, slope.y, slope.x) : vec3(slope, 0.0)) : vec3(slope.x, 0.0, -slope.y);
+    if (brick) bevel = 1.0;
   }
   if ((flags & 64u) != 0u && worldVoxel) {
     float g = vertical ? vVoxelPos.y : vVoxelPos.x + vVoxelPos.z;
@@ -383,7 +401,7 @@ void main() {
   bool wetFlag = (flags & 4u) != 0u;
   if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Carry the film through worn paint. The street atlas includes wheel ruts.
-    float basin = road.g + (road.b - 0.5) * 0.23;
+    float basin = road.g + (road.b - 0.5) * 0.23 - 0.15 * fissure;
     float puddle = smoothstep(0.425, 0.535, basin + (h2 - 0.5) * 0.046);
     wet = asphaltTop ? mix(0.14, 1.0, puddle) : puddle * 0.85;
   } else if (wetFlag) {
@@ -434,7 +452,7 @@ void main() {
   float kindFlag = (vKind != 0u ? 16.0 : 0.0) + (vKind == 2u ? 32.0 : 0.0);
   oAlbedo = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), vAo);
   vec2 ripple = asphaltTop ? (road.ba - 0.5) * vec2(0.032, 0.065) : vec2(0.0);
-  oNormal = vec4(normalize(vWorldNormal + vec3(ripple.x, 0.0, ripple.y)), emisOut + kindFlag);
+  oNormal = vec4(normalize(vWorldNormal + microNormal * (1.0 - 0.90 * wet) + vec3(ripple.x, 0.0, ripple.y)), emisOut + kindFlag);
   oMaterial = vec4(float(cinder ? 33 : mi) / 255.0, rough, metal, wet);
   oMotion = vec4(0.0);
   if (!worldVoxel) {
