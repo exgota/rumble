@@ -1,8 +1,8 @@
 /// <reference types="@webgpu/types" />
 /**
  * Native WebGPU backend: raster G-buffer + compute ray tracing through the voxel occupancy
- * brickmap (sun shadows, 1-bounce GI with secondary sun rays, glossy reflections), temporal
- * accumulation, volumetric composite, bloom and tonemap.
+ * brickmap, directional irradiance cache, wet reflections, aerial perspective,
+ * temporal reconstruction, bloom and display mapping.
  */
 import { classifyReflections, traceReflections, resolveReflections } from './reflections';
 import { temporalShader } from './temporal';

@@ -1,10 +1,10 @@
 /**
  * WebGL2 fallback backend ("WebGL2 3D-texture DDA fallback", GLSL ES 3.00).
  *
- * Same frame structure as the WebGPU path, with fragment passes in place of compute:
+ * Mobile frame structure using fragment passes in place of compute.
  *   G-buffer raster (MRT) -> sun shadow map -> cached sun visibility -> half-res
  *   1-ray GI + reflections with temporal accumulation -> composite (shafts, fog, far field,
- *   blackbody fireballs) -> bloom -> linear grade + display mapping.
+ *   blackbody fireballs) -> temporal upscale -> bloom -> linear grade and display mapping.
  *
  * Occupancy lives in textures: chunk table (3D R32UI), 0.8 m sub-brick occupancy (3D R8, rebuilt
  * on the CPU from the slot masks of dirty chunks only), slot pool (2D R32UI, POOL_SLOTS_PER_ROW

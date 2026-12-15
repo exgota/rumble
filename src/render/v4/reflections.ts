@@ -89,7 +89,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let limit = select(150.0, 64.0, rough > 0.25);
   let h = traceScene(origin, outgoing, limit, 224, RAY_SECONDARY);
   var light: vec3<f32>;
-  if (h.hit) { light = hitRadiance(h, origin, outgoing); }
+  if (h.hit) {
+    light = hitRadiance(h, origin, outgoing);
+    // Long reflected paths see the same luminous marine air as direct views.
+    let air = 1.0 - exp(-h.t * frame.fogColor.w * 0.86);
+    light = mix(light, frame.fogColor.rgb, air);
+  }
   else { light = skyRadiance(outgoing, true); }
   textureStore(radiance, q, vec4<f32>(min(light, vec3<f32>(6.0)), max(0.001, h.t)));
   textureStore(directionPdf, q, vec4<f32>(outgoing, min(inversePdf, 60000.0)));

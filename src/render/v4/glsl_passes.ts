@@ -2,15 +2,15 @@
  * GLSL ES 3.00 pass shaders for the WebGL2 fallback ("WebGL2 3D-texture DDA fallback").
  *
  *   gbuffer      raster micro-voxel regions / entities / debris / water / wires into MRT
- *   shadowmap    sun-space depth (volumetric sun shafts only; surface shadows are ray traced)
+ *   shadowmap    cached static depth and moving caster overlay
  *   sunvis       cached shadow-map visibility from static voxels and moving casters
- *   indirect     half-res 1-ray voxel GI (+ secondary sun ray) and glossy reflections, temporally
+ *   indirect     half-res voxel GI and glossy reflections with secondary shadow lookups, temporally
  *                accumulated with reprojection
  *   composite    shading, sky + far field, volumetric shafts, blackbody fireballs, haze
  *   bloom/post   bloom, scene-linear grade and hue-preserving display mapping
  *
- * Every function body mirrors its WGSL counterpart in wgsl.ts; differences are limited to GL window
- * coordinates (bottom-left origin) and the depth convention described in glsl_common.ts.
+ * The mobile path uses analytic sky and shorter marches. GL window coordinates
+ * have a bottom-left origin. The depth convention is described in glsl_common.ts.
  */
 import { SHADER_CONSTANTS as C } from './shader_constants';
 import { GLSL_COMMON, GLSL_FRAME, GLSL_TRACE, glslHeader, type GlslOptions } from './glsl_common';
@@ -18,7 +18,7 @@ import { GLSL_COMMON, GLSL_FRAME, GLSL_TRACE, glslHeader, type GlslOptions } fro
 export type GbufferVertexVariant = 'world' | 'entity' | 'debris' | 'water' | 'wire';
 export type GbufferFragmentVariant = 'voxel' | 'water' | 'wire';
 
-/** Indirect pass cost knobs (the WebGPU path uses 2 GI rays, 160 / 288 / 192 iterations). */
+/** Mobile ray budgets. */
 export interface IndirectBudget {
   giRays: number;
   giIterations: number;
@@ -254,7 +254,7 @@ void main() {
   else uv = fp.xy;
   float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   // World-scale surface patterns (siding rows, brick courses, timber grain, street wetness) are
-  // authored for 0.2 m world voxels; entity volumes (5 cm vehicles, 2.5 cm viewmodels) skip them.
+  // authored for 0.2 m world voxels. Finer entity volumes skip them.
   bool worldVoxel = vKind == 0u;
   bool asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u);
   float bevel = mix(0.8, 1.0, smoothstep(0.0, 0.075, edge));
@@ -306,7 +306,7 @@ void main() {
   }
   if (m == 14u && worldVoxel) {
     float moulding = abs(fract(vVoxelPos.y * 2.0) - 0.5);
-    albedo *= mix(0.90, 1.02, smoothstep(0.0, 0.1, moulding));
+    albedo *= mix(0.76, 0.92, smoothstep(0.0, 0.1, moulding));
     bevel = 1.0;
   }
   if (m == 24u || m == 25u || m >= 35u) bevel = mix(0.97, 1.0, smoothstep(0.0, 0.08, edge));
@@ -322,7 +322,7 @@ void main() {
     // clapboard siding rows
     bevel = 1.0;
     float fy = fract(vVoxelPos.y);
-    albedo *= mix(0.8, 1.0, smoothstep(0.0, 0.2, fy)) * (fy > 0.88 ? 1.05 : 1.0);
+    albedo *= mix(0.69, 0.86, smoothstep(0.0, 0.2, fy)) * (fy > 0.88 ? 1.05 : 1.0);
   }
   if ((flags & 2u) != 0u && vertical && worldVoxel) {
     float courses = vVoxelPos.y * 2.5;
@@ -345,7 +345,8 @@ void main() {
   if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Damp street: the whole asphalt plane carries a glossy film, standing-water puddles sit in the
     // low fbm basins with smooth sub-voxel edges; lane paint only wets inside puddles.
-    float puddle = smoothstep(0.40, 0.59, road.g + (road.b - 0.5) * 0.21);
+    float basin = road.g + (road.b - 0.5) * 0.27;
+    float puddle = smoothstep(0.45, 0.565, basin + (h2 - 0.5) * 0.035);
     wet = asphaltTop ? mix(0.1, 1.0, puddle) : puddle * 0.85;
   } else if (wetFlag) {
     wet = 1.0;
@@ -378,9 +379,10 @@ void main() {
   // wet darkening (porous) + glossier response
   albedo *= mix(1.0, 0.72, wet * (1.0 - metal));
   // damp film stays slightly blurry; only standing water (and wet steel) approach mirror roughness
-  if (asphaltTop && !scorched) rough = mix(0.32, 0.16, wet);
+  if (asphaltTop && !scorched) rough = mix(0.33, 0.13, wet);
   else if (m != 4u) rough = mix(rough, metal > 0.5 ? 0.16 : 0.08, wet * wet);
   float emisOut = cinder ? 1.6 : emissive * (vKind == 2u ? 0.28 : 1.0);
+  if (worldVoxel && m == 26u) emisOut *= 0.38;
   float kindFlag = (vKind != 0u ? 16.0 : 0.0) + (vKind == 2u ? 32.0 : 0.0);
   oAlbedo = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), vAo);
   vec2 ripple = asphaltTop ? (road.ba - 0.5) * 0.026 : vec2(0.0);
@@ -528,7 +530,10 @@ void main() {
     vec3 R = reflect(-V, hn);
     if (dot(R, n) < 0.0) R = reflect(R, n);
     TraceHit h = traceScene(ro, R, rough > 0.25 ? 64.0 : 150.0, ${budget.reflectionIterations}, RAY_SECONDARY);
-    if (h.hit) refl = hitRadiance(h, ro, R, ${budget.secondaryShadowIterations});
+    if (h.hit) {
+      float air = 1.0 - exp(-h.t * frame.fogColor.w * 0.86);
+      refl = mix(hitRadiance(h, ro, R, ${budget.secondaryShadowIterations}), frame.fogColor.rgb, air);
+    }
     else refl = skyRadiance(R, true);
     refl = min(refl, vec3(6.0));
     reflectionDistance = h.t;
@@ -588,7 +593,7 @@ uniform highp sampler2DShadow uShadowMap;
 uniform highp sampler3D uTurbulence;
 out vec4 oColor;
 
-// Depth/normal-aware upsample of a half-res signal (3x3 or 5x5 half-res footprint).
+// Depth/normal-aware upsample of a half-res signal using a 3x3 footprint.
 vec3 upsample(highp sampler2D tex, ivec2 p, float depthC, vec3 nC, bool wide) {
   ivec2 halfRes = ivec2(frame.resolution.xy) / 2;
   ivec2 base = p / 2;
@@ -847,7 +852,7 @@ void main() {
     float ndl = max(dot(n, L), 0.0);
     vec3 sunE = frame.sunColor.rgb * frame.sunDir.w;
     vec3 f0 = mix(vec3(mix(0.04, 0.021, wet)), albedo, metal);
-    float ndv = max(dot(n, V), 0.0);
+    float ndv = clamp(dot(n, V), 0.0, 1.0);
     vec3 F = fresnelSchlick(ndv, f0, rough);
     vec3 kd = (1.0 - metal) * (1.0 - F * 0.5);
     float aoTerm = mix(0.55, 1.0, ao);
@@ -855,13 +860,16 @@ void main() {
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
     if (rough < 0.35 || wet > 0.25) {
       vec3 refl = upsample(uRefl, p, ndcZ, n, false);
-      float coverage = mat == 1 || mat == 2 ? mix(0.37, 1.0, wet) : 1.0;
-      float broad = mat == 1 || mat == 2 ? 0.54 - wet * 0.38 : 0.0;
-      c += mix(refl, frame.skyHorizon.rgb, broad) * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
+      float standing = mat == 1 || mat == 2 ? smoothstep(0.52, 0.92, wet) : 0.0;
+      float coverage = mat == 1 || mat == 2 ? mix(0.28, 1.0, wet) : 1.0;
+      float broad = mat == 1 || mat == 2 ? 0.48 - wet * 0.44 : 0.0;
+      float film = 0.021 + 0.979 * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+      c = c * (1.0 - 0.42 * standing) + mix(refl, frame.skyHorizon.rgb, broad) * mix(F, vec3(film), standing)
+        * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
       if (mat == 1 || mat == 2) {
         float aggregate = clamp(dot(albedo, vec3(0.2126, 0.7152, 0.0722)) * 17.5, 0.30, 1.75);
         float exposure = clamp(dot(gi, vec3(0.2126, 0.7152, 0.0722)) / max(0.05, dot(frame.skyZenith.rgb, vec3(0.2126, 0.7152, 0.0722))), 0.1, 1.2);
-        c += frame.skyHorizon.rgb * (0.034 + 0.072 * wet) * exposure * aggregate;
+        c += frame.skyHorizon.rgb * (0.057 + 0.085 * wet) * exposure * aggregate * (1.0 - 0.63 * standing);
       }
       if (mat == 4) c += albedo * frame.skyHorizon.rgb * 0.28;
     } else if (metal > 0.5) {
@@ -872,6 +880,8 @@ void main() {
     if (flags >= 48.0 && mat < 35) {
       float rim = 0.06 + 0.62 * max(n.y, 0.0) + 0.30 * pow(1.0 - ndv, 3.0);
       c += albedo * frame.skyHorizon.rgb * rim * aoTerm;
+      float specularSky = smoothstep(0.20, 0.92, reflect(-V, n).y);
+      c += frame.skyHorizon.rgb * metal * specularSky * (0.08 + 0.22 * dot(albedo, vec3(0.2126, 0.7152, 0.0722)));
     }
     if (mat == 27 || mat == 28) c += albedo * sunE * 0.16 * (0.25 + max(n.y, 0.0));
     if (mat == 24 || mat == 39 || mat == 25) {

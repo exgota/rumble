@@ -4,9 +4,9 @@
  *   gbuffer      raster micro-voxel regions / oriented entities / debris / water / wires into MRT
  *   shadowmap    sun-space depth for shafts and bounce lighting
  *   direct       per-pixel ray-traced sun visibility through the occupancy brickmap + entity volumes
- *   indirect     half-res 1-bounce voxel GI (with secondary shadow lookups at hits = 2nd bounce sky term)
- *                + ray-traced glossy reflections, temporally accumulated with reprojection
- *   composite    PBR-ish shading, sky + far field, volumetric shafts, blackbody fireballs, haze
+ *   indirect     trilinear ambient-cube transfer plus a short contact ray on desktop
+ *   reflections  classified half-resolution traces, full-resolution directional reuse
+ *   composite    surface shading, sky and aerial perspective, smoke and blackbody emission
  *   bloom/post   bloom, scene-linear grade and hue-preserving display mapping
  */
 import { SHADER_CONSTANTS as C, f } from './shader_constants';
@@ -577,7 +577,7 @@ fn fsVoxel(i: VsOut) -> GOut {
   let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   let railFootprint = clamp(fwidth(i.voxelPos.x) * 0.5, 0.01, 0.45);
   // World-scale surface patterns (siding rows, brick courses, timber grain, street wetness) are
-  // authored for 0.2 m world voxels; entity volumes (5 cm vehicles, 2.5 cm viewmodels) skip them.
+  // authored for 0.2 m world voxels. Finer entity volumes skip them.
   let worldVoxel = i.kind == 0u;
   let asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u);
   var bevel = mix(0.8, 1.0, smoothstep(0.0, 0.075, edge));
@@ -632,7 +632,7 @@ fn fsVoxel(i: VsOut) -> GOut {
   }
   if (m == 14u && worldVoxel) {
     let moulding = abs(fract(i.voxelPos.y * 2.0) - 0.5);
-    albedo *= mix(0.90, 1.02, smoothstep(0.0, 0.1, moulding));
+    albedo *= mix(0.76, 0.92, smoothstep(0.0, 0.1, moulding));
     bevel = 1.0;
   }
   if (m == 24u || m == 25u || m >= 35u) { bevel = mix(0.97, 1.0, smoothstep(0.0, 0.08, edge)); }
@@ -648,7 +648,7 @@ fn fsVoxel(i: VsOut) -> GOut {
     // clapboard siding rows
     bevel = 1.0;
     let fy = fract(i.voxelPos.y);
-    albedo *= mix(0.8, 1.0, smoothstep(0.0, 0.2, fy)) * select(1.0, 1.05, fy > 0.88);
+    albedo *= mix(0.69, 0.86, smoothstep(0.0, 0.2, fy)) * select(1.0, 1.05, fy > 0.88);
   }
   if ((flags & 2u) != 0u && vertical && worldVoxel) {
     let courses = i.voxelPos.y * 2.5;
@@ -671,7 +671,8 @@ fn fsVoxel(i: VsOut) -> GOut {
   if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Damp street (visdev 1): the whole asphalt plane carries a glossy film, standing-water puddles
     // sit in the low fbm basins with smooth sub-voxel edges; lane paint only wets inside puddles.
-    let puddle = smoothstep(0.40, 0.59, road.g + (road.b - 0.5) * 0.21);
+    let basin = road.g + (road.b - 0.5) * 0.27;
+    let puddle = smoothstep(0.45, 0.565, basin + (h2 - 0.5) * 0.035);
     wet = select(puddle * 0.85, mix(0.10, 1.0, puddle), asphaltTop);
   } else if (wetFlag) { wet = 1.0; }
   if (m == 4u && axis == 1u && worldVoxel) {
@@ -700,11 +701,12 @@ fn fsVoxel(i: VsOut) -> GOut {
   albedo *= mix(1.0, 0.72, wet * (1.0 - metal));
   // damp film stays slightly blurry; only standing water (and wet steel) approach mirror roughness
   if (asphaltTop && !scorched) {
-    rough = mix(0.32, 0.16, wet);
+    rough = mix(0.33, 0.13, wet);
   } else if (m != 4u) {
     rough = mix(rough, select(0.08, 0.16, metal > 0.5), wet * wet);
   }
   var emisOut = emissive * select(1.0, 0.28, i.kind == 2u);
+  if (worldVoxel && m == 26u) { emisOut *= 0.38; }
   if (cinder) { emisOut = 1.6; }
   let kindFlag = select(0.0, 16.0, i.kind != 0u) + select(0.0, 32.0, i.kind == 2u);
   o.albedo = vec4<f32>(sqrt(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0))), i.ao);
@@ -1066,7 +1068,7 @@ fn vehicleContact(p: vec3<f32>) -> f32 {
       contact = max(contact, 1.0 - smoothstep(0.0, 0.75, distanceM));
     }
   }
-  return 1.0 - 0.78 * contact;
+  return 1.0 - 0.87 * contact;
 }
 
 // Screen-space contact shadow supplements the 80 cm cache around steps,
@@ -1310,7 +1312,7 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let ndl = max(dot(n, L), 0.0);
     let sunE = frame.sunColor.rgb * frame.sunDir.w;
     let f0 = mix(vec3<f32>(mix(0.04, 0.021, wet)), albedo, metal);
-    let ndv = max(dot(n, V), 0.0);
+    let ndv = clamp(dot(n, V), 0.0, 1.0);
     let F = fresnelSchlick(ndv, f0, rough);
     let kd = (1.0 - metal) * (1.0 - F * 0.5);
     let aoTerm = mix(0.55, 1.0, ao);
@@ -1319,16 +1321,21 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     if (rough < 0.35 || wet > 0.25) {
       let refl = decodeLight(textureLoad(reflTex, p, 0).rgb);
       let asphalt = mat == 1u || mat == 2u;
-      let coverage = select(1.0, mix(0.37, 1.0, wet), asphalt);
-      let broad = select(0.0, 0.54 - wet * 0.38, asphalt);
+      let standing = select(0.0, smoothstep(0.52, 0.92, wet), asphalt);
+      let coverage = select(1.0, mix(0.28, 1.0, wet), asphalt);
+      let broad = select(0.0, 0.48 - wet * 0.44, asphalt);
       let environment = mix(refl, frame.skyHorizon.rgb, broad);
-      c += environment * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
+      // The clear water film reduces diffuse return from the mineral substrate.
+      // Use the full grazing term on standing water, not the roughened dry lobe.
+      let film = 0.021 + 0.979 * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+      c = c * (1.0 - 0.42 * standing) + environment * mix(F, vec3<f32>(film), standing)
+        * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
       if (asphalt) {
         // Rough pavements also integrate a broad, approximately hemispherical
         // sky lobe. Modulate by the aggregate and the local open-sky estimate.
         let aggregate = clamp(luminance(albedo) * 17.5, 0.30, 1.75);
         let exposure = clamp(luminance(gi) / max(0.05, luminance(frame.skyZenith.rgb)), 0.1, 1.2);
-        c += frame.skyHorizon.rgb * (0.034 + 0.072 * wet) * exposure * aggregate;
+        c += frame.skyHorizon.rgb * (0.057 + 0.085 * wet) * exposure * aggregate * (1.0 - 0.63 * standing);
       }
       if (mat == 4u) { c += albedo * frame.skyHorizon.rgb * 0.28; }
     } else if (metal > 0.5) {
@@ -1341,6 +1348,8 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     if (flags >= 48.0 && mat < 35u) {
       let rim = 0.06 + 0.62 * max(n.y, 0.0) + 0.30 * pow(1.0 - ndv, 3.0);
       c += albedo * frame.skyHorizon.rgb * rim * aoTerm;
+      let specularSky = smoothstep(0.20, 0.92, reflect(-V, n).y);
+      c += frame.skyHorizon.rgb * metal * specularSky * (0.08 + 0.22 * luminance(albedo));
     }
     if (mat == 27u || mat == 28u) {
       c += albedo * sunE * 0.16 * (0.25 + max(n.y, 0.0));
