@@ -20,25 +20,8 @@ import {
   CYBERCAB_BODY_SECTION, CYBERCAB_FRONT_AXLE_Z_M, CYBERCAB_LENGTH_M, CYBERCAB_PROFILE_SPACING_M, CYBERCAB_REAR_AXLE_Z_M,
   CYBERCAB_SHADING_PROFILE, CYBERCAB_WHEEL_RADIUS_M, CYBERCAB_WIDTH_M,
 } from '../../voxel/assets_cybercab';
-import { SEGMENTS, californiaStreetSurfaceY } from '../../voxel/city_layout';
-
-/** |x| of the white lines between California Street's cable lanes and driving lanes. */
-export const LANE_LINE_X = 2.95;
-const STREET_SEGMENTS = [SEGMENTS.blockC, SEGMENTS.intersection2, SEGMENTS.blockB, SEGMENTS.intersection1, SEGMENTS.blockA];
-/** The graded street surface as an expression over `z`, read alike by WGSL and GLSL. Road
- * markings test it so they leave with the pavement that carried them. */
-export const STREET_SURFACE_HEIGHT = [
-  f(californiaStreetSurfaceY(SEGMENTS.blockC[0])),
-  ...STREET_SEGMENTS.flatMap(([from, to]) => {
-    const rise = californiaStreetSurfaceY(to) - californiaStreetSurfaceY(from);
-    return Math.abs(rise) < 1e-6 ? [] : [`${f(Number(rise.toFixed(4)))} * clamp((z - (${f(from)})) / ${f(to - from)}, 0.0, 1.0)`];
-  }),
-].join(' + ');
-/** Where lane lines are painted: the graded blocks, not the intersections. */
-export const LANE_LINE_ZONE = [
-  `z < ${f(SEGMENTS.blockA[1])}`,
-  ...[SEGMENTS.intersection1, SEGMENTS.intersection2].map(([from, to]) => `!(z >= (${f(from)}) && z < (${f(to)}))`),
-].join(' && ');
+import { farFieldSource } from './bay_bridge';
+import { STREET, streetFieldSource } from './street_markings';
 
 export const FRAME_STRUCT = /* wgsl */ `
 struct Frame {
@@ -475,17 +458,11 @@ struct Face { corner: u32, details: u32, offsets: u32 }
 @group(2) @binding(1) var<storage, read> worldFaces: array<Face>;
 @group(2) @binding(2) var<storage, read> visibleFaces: array<u32>;
 
-// Narrow the one-cell open trench to the actual cable slot. Both lips
-// belong to the neighbouring destructible road cells. The fit is shared by
-// the main draw, occlusion prepass and sun, including after a fracture.
+// Lay the pristine ground on the continuous street grade (see fitRoadSurface). The fit is shared
+// by the main draw, occlusion prepass and sun, including after a fracture.
 fn streetCorner(c: vec3<f32>, attributes: u32) -> vec3<f32> {
   var p = ORIGIN + c * VOXEL;
   p.y += f32(bitcast<i32>(attributes) >> 20u) * 0.001;
-  let centers = frame.tracks.xy;
-  let offset = p.x - select(centers.x, centers.y, p.x > 0.5 * (centers.x + centers.y));
-  if (abs(offset) < 0.51 * VOXEL && p.z >= frame.tracks.z && (attributes & 63u) <= 5u) {
-    p.x += sign(offset) * (frame.tracks.w - VOXEL * 0.5);
-  }
   return p;
 }
 
@@ -724,7 +701,8 @@ fn vsWorld(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -
   o.normalId = packed.x >> 29u;
   o.mat = packed.y & 255u;
   o.ao = f32((packed.y >> 8u) & 3u) / 3.0;
-  o.worldNormal = normalFromId(o.normalId) - vec3<f32>(0.0, 0.0, f32((packed.y >> 10u) & 1023u) * 0.001);
+  // The street grade falls toward +x.
+  o.worldNormal = normalFromId(o.normalId) + vec3<f32>(f32((packed.y >> 10u) & 1023u) * 0.001, 0.0, 0.0);
   o.kind = 0u;
   return o;
 }
@@ -844,12 +822,40 @@ fn vsShadowDebris(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst:
   return frame.sunViewProj * vec4<f32>(debrisVertex(vi, inst).worldPos, 1.0);
 }
 
+${streetFieldSource('wgsl')}
 @fragment
 fn fsVoxel(i: VsOut) -> GOut {
   var o: GOut;
   let nl = normalFromId(i.normalId);
   let cell = vec3<i32>(floor(i.voxelPos - nl * 0.5));
-  let m = i.mat & 63u;
+  var m = i.mat & 63u;
+  // The pristine street surface takes its paving from the surveyed field, not from the 0.2 m
+  // cells: roadway, granite curb and the sidewalk edge follow the loop curves exactly. Crater
+  // floors lie a voxel or more below the grade and keep their cells.
+  let streetPoint = streetPlan(i.worldPos);
+  var tramNearest = vec2<f32>(1e4, 0.0);
+  var cabNearest = vec2<f32>(1e4, 0.0);
+  var tramDistance = 1e4;
+  var cabDistance = 1e4;
+  var curbDistance = 1e4;
+  var paved = false;
+  let paving = m == 1u || m == 2u || m == 3u || m == 4u || m == 5u || m == 12u || m == 14u || m == 20u || m == 31u;
+  if (i.kind == 0u && i.normalId == 2u && paving && abs(i.worldPos.y - streetGradeY(streetPoint.x)) < 0.06) {
+    tramNearest = tramOffset(streetPoint);
+    cabNearest = cabOffset(streetPoint);
+    tramDistance = length(tramNearest);
+    cabDistance = length(cabNearest);
+    curbDistance = min(min(tramDistance - ${STREET.tramHalfWidth}, cabDistance - ${STREET.cabHalfWidth}), crestGap(streetPoint));
+    if (curbDistance < 0.0) {
+      m = 1u;
+      paved = true;
+    } else if (curbDistance < ${STREET.curb}) {
+      m = 20u;
+    } else if (curbDistance < ${STREET.curb} + 0.4) {
+      m = 3u;
+    }
+  }
+  let curbStone = m == 20u && curbDistance < ${STREET.curb};
   let scorched = (i.mat & 64u) != 0u;
   let car = (i.mat & 128u) != 0u;
   let p0 = palette[m * 3u];
@@ -868,8 +874,9 @@ fn fsVoxel(i: VsOut) -> GOut {
   let axis = i.normalId / 2u;
   if (axis == 0u) { uv = fp.zy; } else if (axis == 1u) { uv = fp.xz; } else { uv = fp.xy; }
   let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-  let railFootprint = clamp(fwidth(i.voxelPos.x) * 0.5, 0.01, 0.45);
   let pavementFootprint = max(fwidth(i.worldPos.xz) * 0.5, vec2<f32>(0.004));
+  let planX = dpdx(i.worldPos.xz);
+  let planY = dpdy(i.worldPos.xz);
   // World-scale surface patterns (siding rows, brick courses, timber grain, street wetness) are
   // authored for 0.2 m world voxels. Finer entity volumes skip them.
   let worldVoxel = i.kind == 0u;
@@ -883,16 +890,13 @@ fn fsVoxel(i: VsOut) -> GOut {
   var lanePaint = 0.0;
   var roadRoughness = 0.0;
   var railCrown = 0.0;
-  let crosswalk = m == 3u && abs(i.worldPos.x) < 8.8 &&
-      (abs(i.worldPos.z - 38.0) < 6.0 || abs(i.worldPos.z + 18.0) < 6.0);
-  let asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u || m == 5u || crosswalk);
-  // Broken road edges only: the walls of the wet cable channels keep their own surface.
-  let channel = i.worldPos.z >= frame.tracks.z && min(abs(frame.tracks.x - i.worldPos.x), abs(frame.tracks.y - i.worldPos.x)) < frame.tracks.w + 0.02;
-  let cutPavement = worldVoxel && axis != 1u && (m == 1u || m == 2u || m == 5u) && !channel;
+  var gutter = 0.0;
+  let asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u || m == 5u);
+  let cutPavement = worldVoxel && axis != 1u && (m == 1u || m == 2u || m == 5u);
   var bevel = mix(0.8, 1.0, smoothstep(0.0, 0.075, edge));
   if (i.kind == 2u) { bevel = mix(0.86, 1.0, smoothstep(0.0, 0.1, edge)); }
   var road = vec4<f32>(0.0);
-  if (worldVoxel && axis == 1u && ((flags & 16u) != 0u || crosswalk)) {
+  if (worldVoxel && axis == 1u && (flags & 16u) != 0u) {
     road = textureSampleLevel(street, skySampler, (i.worldPos.xz - ORIGIN.xz) / (GRID.xz * VOXEL), 0.0);
   }
   if (asphaltTop) {
@@ -922,24 +926,70 @@ fn fsVoxel(i: VsOut) -> GOut {
       let paint = smoothstep(0.17, 0.31, min(fp.x, 1.0 - fp.x)) * smoothstep(0.52, 0.77, road.r + (grain - 0.5) * 0.52);
       albedo = mix(albedo, p0.rgb * 0.52, paint);
     }
-    if (crosswalk) {
-      lanePaint = 0.46 * smoothstep(0.25, 0.61, wear.r + 0.2 * road.r - 0.28 * stoneHeight);
-      albedo = mix(albedo, p0.rgb, lanePaint);
-    }
-    // Worn white lines part the cable lanes from the driving lanes: 3.2 m dashes every 4.6 m,
-    // broken where traffic has polished the stone crowns through the paint.
-    let z = wp.z;
-    let lane = abs(abs(wp.x) - ${f(LANE_LINE_X)});
-    if (frame.tracks.x > -999.0 && lane < 0.07 + pavementFootprint.x && z >= frame.tracks.z && ${LANE_LINE_ZONE}
-        && abs(wp.y - (${STREET_SURFACE_HEIGHT})) < 0.07) {
-      let line = 1.0 - smoothstep(0.062 - pavementFootprint.x, 0.062 + pavementFootprint.x, lane);
-      let dash = 1.0 - smoothstep(1.6 - pavementFootprint.y, 1.6 + pavementFootprint.y, abs(fract(z / 4.6) - 0.5) * 4.6);
-      let flake = valueNoise3(vec3<f32>(wp.x * 31.0, 7.3, z * 9.0));
-      let worn = smoothstep(0.52, 0.74, flake * 0.6 + road.r * 0.7 - stoneHeight * 0.45);
-      lanePaint = line * dash * (0.15 + 0.85 * worn) * (1.0 - 0.8 * fissure);
-      albedo = mix(albedo, vec3<f32>(0.40, 0.385, 0.34) * (0.7 + 0.6 * grain), lanePaint);
+    if (paved) {
+      // Paint, rails and slot at true size. Each band integrates over the pixel footprint measured
+      // across the line, so a rail seen end-on stays sharp and one seen across stays smooth.
+      let alongX = streetFootprint(vec2<f32>(1.0, 0.0), planX, planY);
+      let alongZ = streetFootprint(vec2<f32>(0.0, 1.0), planX, planY);
+      var zebra = 0.0;
+      if (tramDistance < ${STREET.tramHalfWidth}) {
+${STREET.tramCrossings.map(([x, half]) => `        zebra = max(zebra, streetBand(streetPoint.x, ${x} - ${half}, ${x} + ${half}, alongX) * streetBand(abs(fract(streetPoint.y / 1.2 + 0.25) - 0.5), 0.0, 0.25, alongZ / 1.2));`).join('\n')}
+      }
+      if (cabDistance < ${STREET.cabHalfWidth}) {
+${STREET.cabCrossings.map(([z, half]) => `        zebra = max(zebra, streetBand(streetPoint.y, ${z} - ${half}, ${z} + ${half}, alongZ) * streetBand(abs(fract(streetPoint.x / 1.2 + 0.25) - 0.5), 0.0, 0.25, alongX / 1.2));`).join('\n')}
+      }
+      // Double yellow centre lines on the cab road, clear of the cable car tracks and the crossings.
+      var yellow = 0.0;
+      if (tramDistance > ${STREET.tramHalfWidth} && zebra == 0.0 && cabDistance < 0.3) {
+        yellow = streetBand(cabDistance, 0.05, 0.15, streetFootprint(cabNearest, planX, planY));
+      }
+      if (max(zebra, yellow) > 0.0) {
+        // Worn paint: the flaking breaks up where the aggregate stands proud.
+        let flake = valueNoise3(vec3<f32>(wp.x * 23.0, 3.1, wp.z * 23.0));
+        let worn = 0.55 + 0.45 * smoothstep(0.30, 0.66, flake * 0.6 + road.r * 0.7 - stoneHeight * 0.45);
+        let white = vec3<f32>(0.47, 0.455, 0.41) * (0.8 + 0.4 * grain);
+        lanePaint = max(zebra, yellow) * worn * (1.0 - 0.8 * fissure);
+        albedo = mix(albedo, mix(white, vec3<f32>(0.50, 0.33, 0.055), step(zebra, yellow)), lanePaint);
+      }
+      let railNearest = streetNearer(tramNearest, sidingOffset(streetPoint));
+      let railDistance = length(railNearest);
+      if (railDistance < ${STREET.rail} + 0.2) {
+        // Twin rails at 1.067 m gauge with the flangeways inside them, and the cable slot
+        // between its two steel slot rails on the centreline.
+        let d = railDistance;
+        let w = streetFootprint(railNearest, planX, planY);
+        let head = streetBand(d, ${STREET.rail}, ${STREET.rail} + 0.065, w);
+        let groove = streetBand(d, ${STREET.rail} - 0.04, ${STREET.rail}, w);
+        let seat = streetBand(d, ${STREET.rail} - 0.07, ${STREET.rail} + 0.10, w);
+        let slotIron = streetBand(d, 0.011, 0.075, w);
+        let slot = streetBand(d, 0.0, 0.011, w);
+        let streak = valueNoise3(vec3<f32>(wp.x * 9.0, 1.9, wp.z * 9.0));
+        let polished = streetBand(d, ${STREET.rail} + 0.006, ${STREET.rail} + 0.052, w) * (0.55 + 0.45 * smoothstep(0.2, 0.7, streak));
+        let steel = mix(vec3<f32>(0.16, 0.12, 0.09), vec3<f32>(0.58, 0.57, 0.55), polished) * (0.85 + 0.3 * streak);
+        albedo = mix(albedo, vec3<f32>(0.040, 0.034, 0.028), max(seat, slotIron) * 0.6);
+        albedo = mix(albedo, steel, max(head, slotIron * 0.7));
+        albedo = mix(albedo, vec3<f32>(0.012, 0.010, 0.008), max(groove, slot));
+        metal = max(head, slotIron);
+        roadRoughness = mix(roadRoughness, mix(0.30, 0.14, polished), metal);
+        lanePaint = lanePaint * (1.0 - max(seat, slotIron));
+        railCrown = sign(d - ${STREET.rail} - 0.0325) * 0.25 * head * clamp(1.5 - 60.0 * w, 0.0, 1.0);
+      }
+      // Run-off collects along the gutter at the foot of the kerb.
+      gutter = 1.0 - smoothstep(0.0, 0.45, -curbDistance);
+      albedo *= 1.0 - 0.3 * gutter;
     }
     bevel = mix(0.24, 1.0, joint) * (1.0 - 0.74 * fissure);
+  } else if (curbStone) {
+    // Granite kerb: a pale dressed top with a darker arris on the gutter side.
+    let wp = i.worldPos;
+    let speck = materialSample(wp.xz, 1.3, 4, pixel);
+    let w = max(min(pavementFootprint.x, pavementFootprint.y), 0.002);
+    albedo = vec3<f32>(0.34, 0.33, 0.31) * (0.72 + 0.56 * speck.r);
+    let arris = streetBand(curbDistance, 0.0, 0.035, w);
+    albedo = mix(albedo, vec3<f32>(0.10, 0.095, 0.088), arris);
+    rough = 0.72;
+    microNormal = faceRelief((speck.gb - 0.502) * 0.6, 1u);
+    bevel = 1.0;
   } else if (cutPavement) {
     // A broken edge shows dry aggregate standing proud of the dark binder.
     let coord = vec2<f32>(select(i.worldPos.x, i.worldPos.z, axis == 0u), -i.worldPos.y);
@@ -1100,54 +1150,15 @@ fn fsVoxel(i: VsOut) -> GOut {
     if (cluster || worldVoxel) { microNormal = faceRelief(leaf.relief, axis); }
   }
   let wetFlag = (flags & 4u) != 0u;
-  if (((flags & 16u) != 0u || crosswalk) && axis == 1u && worldVoxel) {
+  if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Water fills wheel ruts and cracks first and leaves stone crowns standing proud, so each
     // pool has a ragged aggregate edge. The rest of the pavement stays damp.
     let level = road.g + (road.b - 0.5) * 0.23 + 0.06 * fissure - 0.548;
-    let pool = smoothstep(-0.015, 0.035, level - 0.09 * stoneHeight);
+    let pool = max(smoothstep(-0.015, 0.035, level - 0.09 * stoneHeight), 0.8 * gutter);
     wet = select(pool * 0.85, mix(0.30, 1.0, pool), asphaltTop);
     let damp = mix(clamp(0.31 + 0.45 * stoneHeight, 0.18, 0.50), 0.42, lanePaint);
     roadRoughness = mix(damp, 0.045, pool);
   } else if (wetFlag) { wet = 1.0; }
-  if (m == 4u && axis == 1u && worldVoxel) {
-    // Cable car rail along z: an 8 cm head with a polished running band, the wheel flange
-    // groove beside it toward the slot and a grimed concrete seat on both sides.
-    let centre = select(frame.tracks.x, frame.tracks.y, i.worldPos.x > 0.5 * (frame.tracks.x + frame.tracks.y));
-    let gauge = (fp.x - 0.5) * sign(centre - i.worldPos.x);
-    let edgeWidth = railFootprint;
-    let head = 1.0 - smoothstep(0.2 - edgeWidth, 0.2 + edgeWidth, abs(fp.x - 0.5));
-    let groove = smoothstep(0.2 - edgeWidth, 0.2 + edgeWidth, gauge) * (1.0 - smoothstep(0.36 - edgeWidth, 0.36 + edgeWidth, gauge));
-    let band = 1.0 - smoothstep(0.07 - edgeWidth, 0.07 + edgeWidth, abs(gauge - 0.08));
-    let streak = valueNoise3(vec3<f32>(i.worldPos.x * 70.0, 0.0, i.worldPos.z * 1.7));
-    let patina = valueNoise3(vec3<f32>(i.worldPos.x * 9.0, 4.2, i.worldPos.z * 0.9));
-    let polished = band * smoothstep(0.18, 0.62, patina);
-    let steel = mix(vec3<f32>(0.11, 0.080, 0.056), vec3<f32>(0.48, 0.41, 0.32), polished) * (0.78 + 0.44 * streak);
-    albedo = mix(vec3<f32>(0.036, 0.030, 0.024) * (0.6 + 0.8 * patina), steel, head);
-    albedo = mix(albedo, vec3<f32>(0.011, 0.009, 0.007), groove);
-    metal = head;
-    rough = mix(mix(0.62, 0.90, groove), mix(0.31, 0.155, polished) + 0.08 * (streak - 0.5), head);
-    wet = mix(0.20 * (1.0 - groove), 0.54, head);
-    // The rounded crown turns only a thin line of the head toward the low sun.
-    railCrown = (fp.x - 0.5) * 1.4 * head * clamp(1.5 - 6.0 * edgeWidth, 0.0, 1.0);
-    bevel = 1.0;
-  }
-  if (asphaltTop && i.worldPos.z >= frame.tracks.z) {
-    let delta = abs(frame.tracks.xy - i.worldPos.x);
-    let lip = min(delta.x, delta.y) - frame.tracks.w;
-    let edgeWidth = railFootprint * VOXEL;
-    // A narrow steel angle lines the cable slot, set in a strip of grimed concrete.
-    let seat = 1.0 - smoothstep(0.085 - edgeWidth, 0.085 + edgeWidth, lip);
-    let angle = 1.0 - smoothstep(0.024 - edgeWidth, 0.024 + edgeWidth, lip);
-    let slotFloor = 1.0 - smoothstep(-edgeWidth, edgeWidth, lip);
-    let streak = valueNoise3(vec3<f32>(i.worldPos.x * 70.0, 1.9, i.worldPos.z * 1.7));
-    albedo = mix(albedo, vec3<f32>(0.034, 0.028, 0.022), seat);
-    albedo = mix(albedo, vec3<f32>(0.17, 0.132, 0.095) * (0.72 + 0.56 * streak), angle);
-    albedo = mix(albedo, vec3<f32>(0.022, 0.018, 0.014), slotFloor);
-    metal = 0.9 * angle * (1.0 - slotFloor);
-    roadRoughness = mix(mix(roadRoughness, 0.62, seat), 0.36 + 0.1 * (streak - 0.5), angle);
-    wet = mix(wet, 0.30, seat);
-    bevel = mix(bevel, 1.0, seat);
-  }
   var emissive = 0.0;
   if (length(p1.rgb) > 0.0) {
     emissive = 0.72 + 0.56 * hashf(hash3i(vec3<i32>(cell.x >> 1, cell.y >> 2, cell.z >> 1)));
@@ -1189,7 +1200,7 @@ fn fsVoxel(i: VsOut) -> GOut {
   // damp film stays slightly blurry; only standing water (and wet steel) approach mirror roughness
   if (asphaltTop && !scorched) {
     rough = roadRoughness;
-  } else if (m != 4u) {
+  } else {
     rough = mix(rough, select(0.08, 0.16, metal > 0.5), wet * wet);
   }
   var emisOut = emissive * select(1.0, 0.28, i.kind == 2u);
@@ -1775,70 +1786,7 @@ fn shadowLit(p: vec3<f32>) -> f32 {
   return textureSampleCompareLevel(shadowMap, shadowSampler, uv, c.z - 0.0015);
 }
 
-// Far field beyond the voxel slice: the East Bay range and shore town, Yerba Buena Island and the
-// suspension bridge. Each layer tints the sky behind it, so it stays attached to the horizon at
-// every weather phase.
-fn farField(ro: vec3<f32>, rd: vec3<f32>, col: vec3<f32>) -> vec3<f32> {
-  var c = col;
-  if (rd.y < 0.46 && rd.z < -0.001) {
-    let golden = smoothstep(0.0, 1.0, frame.prevCamPos.w);
-    // Backlit layers keep the sky's brightness but little of its colour.
-    let veil = mix(col, mix(vec3<f32>(luminance(col)), col, 0.55), golden);
-    let th = (-5200.0 - ro.z) / rd.z;
-    if (th > 0.0) {
-      let hp = ro + rd * th;
-      let ridge = 450.0 + 520.0 * (fbm3(vec3<f32>(hp.x * 0.0011, 0.0, 3.0)) - 0.5) + 420.0 * (fbm3(vec3<f32>(hp.x * 0.0045, 1.0, 7.0)) - 0.5);
-      // Haze pools at the shore, so the range reads strongest along its crest.
-      let range = smoothstep(-7.0, 7.0, ridge - hp.y) * (0.45 + 0.55 * smoothstep(0.0, ridge, hp.y));
-      c = mix(c, veil * mix(vec3<f32>(0.66, 0.72, 0.80), vec3<f32>(0.43, 0.42, 0.41), golden), range);
-      let lot = hp.x / 41.0;
-      let size = hashf(hash3i(vec3<i32>(i32(floor(lot)), 17, 5)));
-      if (hp.y > -2.0 && hp.y < 16.0 + 96.0 * size * size * size && fract(lot) < 0.74) {
-        c = mix(c, veil * vec3<f32>(0.56, 0.54, 0.52), 0.40);
-      }
-    }
-    let ti = (-1500.0 - ro.z) / rd.z;
-    if (ti > 0.0) {
-      let hp = ro + rd * ti;
-      let across = (hp.x - 75.0) / 125.0;
-      let shoulder = (hp.x + 65.0) / 70.0;
-      // A summit and a lower shoulder with a wooded, broken skyline.
-      let hill = max(exp(-across * across), 0.55 * exp(-shoulder * shoulder));
-      let crest = 108.0 * hill * (0.62 + 0.76 * fbm3(vec3<f32>(hp.x * 0.030, 2.0, 5.0)));
-      let island = smoothstep(-2.0, 2.0, crest - hp.y) * smoothstep(4.0, 12.0, crest) * (0.50 + 0.50 * smoothstep(0.0, crest + 1.0, hp.y));
-      c = mix(c, veil * mix(vec3<f32>(0.52, 0.62, 0.72), vec3<f32>(0.37, 0.35, 0.31), golden), island);
-    }
-    // Perspective intersection with a distant bridge crossing the bay obliquely.
-    // Tower legs, cross bracing, deck truss, hangers and parabolic main cables
-    // remain fixed in world coordinates as the camera travels downhill.
-    let denominator = rd.z - 0.76 * rd.x;
-    let tb = (-660.0 - ro.z + 0.76 * ro.x) / min(-0.001, denominator);
-    if (denominator < -0.01 && tb > 0.0) {
-      let bp = ro + rd * tb;
-      let x = bp.x;
-      let y = bp.y / 1.18;
-      if (x > -165.0 && x < 465.0 && y > 0.0 && y < 185.0) {
-        let span = (x + 16.0) / 118.0;
-        let along = fract(span);
-        let tower = abs(fract(span + 0.5) - 0.5) * 118.0;
-        let cable = 111.0 + 69.0 * (2.0 * along - 1.0) * (2.0 * along - 1.0);
-        let rung = abs(fract(y / 24.0) - 0.5);
-        let truss = abs(fract(x / 9.5) - 0.5);
-        let deck = abs(y - 97.0);
-        let towerLeg = tower > 6.1 && tower < 10.0;
-        let brace = tower < 7.5 && (abs(tower - abs(rung - 0.25) * 30.0) < 1.28 || rung < 0.044);
-        let wires = abs(y - cable) < 1.55 || (y < cable && y > 97.0 && truss < 0.065);
-        let girder = deck < 5.0 && (deck > 1.5 || abs(truss * 16.0 - 4.0 - (y - 97.0)) < 1.8);
-        if (towerLeg || brace || wires || girder) {
-          let air = veil * mix(vec3<f32>(0.90, 0.93, 0.97), vec3<f32>(0.36, 0.34, 0.31), golden);
-          c = mix(air, vec3<f32>(0.15, 0.12, 0.09), exp(-tb * frame.fogColor.a * 0.66));
-        }
-      }
-    }
-  }
-  return c;
-}
-
+${farFieldSource('wgsl')}
 // Haze across the waterfront: the sky just above the horizon, a little darker, so each layer of
 // distance stays separate from the sky behind it. It pools near the ground and roofs emerge from it.
 fn distantHaze(color: vec3<f32>, wp: vec3<f32>, rd: vec3<f32>, dist: f32) -> vec3<f32> {

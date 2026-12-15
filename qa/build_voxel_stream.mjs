@@ -120,7 +120,7 @@ const metadata = Buffer.from(JSON.stringify({
   assets: Object.entries(assets).map(([key, { name, volume, pivot }]) => ({
     key, name, pivot, grid: [volume.sx, volume.sy, volume.sz, volume.voxelSizeM],
   })),
-  details, layout, revision: world.revision, road: { ...world.road, heights: Array.from(world.road.heights) },
+  details, layout, revision: world.revision, road: { ...world.road, heights: Array.from(world.road.heights), planes: Array.from(world.road.planes) },
 }, (key, value) => key === 'exposedSideNormal' && value === undefined ? null : value));
 const city = sections(CITY_FORMAT, metadata, new Uint32Array(entries), new Uint16Array(runs),
   occupancy.pool.subarray(0, occupancy.highWater * SLOT_WORDS), encodeMeshes(spawn), assetData, new Uint16Array(detailRuns));

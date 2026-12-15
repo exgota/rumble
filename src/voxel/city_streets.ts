@@ -2,12 +2,56 @@ import { VoxelMat } from '../shared/v4_protocol';
 import { CityBuilder, concrete, cream, glass, iron, oak, red, slate, steel, stone, trim, walnut } from './city_construction';
 import { CityContext } from './city_grid';
 import { hydrant, planter, tree } from './city_furniture';
-import { cabCircuit, DEPTH, hydrants, onRail, openings, point, shoreline, snap, street, surfaceElevation, tramCircuit, water, WIDTH } from './city_survey';
+import {
+  CAB_ROAD_HALF_WIDTH,
+  cabCircuit,
+  CREST_PAVING,
+  CROSSWALKS,
+  CURB_WIDTH,
+  DEPTH,
+  hydrants,
+  onRail,
+  openings,
+  point,
+  shoreline,
+  snap,
+  street,
+  surfaceElevation,
+  TRAM_ROAD_HALF_WIDTH,
+  tramCircuit,
+  water,
+  WIDTH,
+} from './city_survey';
 import { buildFineLampPost } from './fine_lamps';
 
+/** The surveyed street grade, which falls along x only, laid continuously over the voxel ground.
+ * Columns whose ground sits on another plane (lot cuts, the basement, the bay) keep their voxels. */
+function streetGrade() {
+  const columns = WIDTH * 5;
+  const plane = (x: number) => Math.round(street(x) * 5) + 20;
+  const exclusions: number[] = [];
+  for (let k = 0; k < DEPTH * 5; k++) {
+    const z = (k + 0.5) / 5;
+    const off = (i: number) => Math.round(surfaceElevation((i + 0.5) / 5, z) * 5) + 20 !== plane((i + 0.5) / 5);
+    for (let i = 0; i < columns; i++) {
+      if (!off(i)) continue;
+      const first = i;
+      while (i < columns && off(i)) i++;
+      exclusions.push(first, k + 32, i, k + 33);
+    }
+  }
+  return {
+    first: 0,
+    end: columns,
+    heights: Int32Array.from({ length: columns + 1 }, (_, i) => Math.round(street(i / 5) * 1000)),
+    planes: Int32Array.from({ length: columns }, (_, i) => plane((i + 0.5) / 5)),
+    exclusions,
+    slots: [],
+  };
+}
+
 export function buildExchangeStreets(b: CityBuilder) {
-  // The stream carries a road fitting range. Keep it empty so all slopes retain real voxel risers.
-  b.world.road = { first: 0, end: -1, heights: new Int32Array(0), slots: [] };
+  b.world.road = streetGrade();
   for (let k = 0; k < DEPTH * 5; k++)
     for (let i = 0; i < WIDTH * 5; i++) {
       const x = (i + 0.5) / 5,
@@ -38,15 +82,22 @@ export function buildExchangeStreets(b: CityBuilder) {
             );
       for (let j = bottom; j < y - 1; j++) put(j, quay && j % 4 === 0 ? slate : concrete);
       let top = quay ? stone : concrete;
-      if (track < 3.6 || lane < 3) {
-        const crosswalk =
-          ((Math.abs(x - 47) < 3 || Math.abs(x - 135) < 3) && track < 3.6 && i % 4 < 2) ||
-          ((Math.abs(z - 35) < 3 || Math.abs(z - 139) < 3) && lane < 3 && k % 4 < 2);
+      const tramRoad = track < TRAM_ROAD_HALF_WIDTH,
+        cabRoad = lane < CAB_ROAD_HALF_WIDTH;
+      const crest = (margin: number) =>
+        x >= CREST_PAVING.x - margin && x < CREST_PAVING.east + margin && z >= CREST_PAVING.z - margin && z < CREST_PAVING.south + margin;
+      if (tramRoad || cabRoad || crest(0)) {
+        // Zebra bars run with the traffic, 0.6 m wide. The shader paints the same bars, rails and
+        // slot crisply on the pristine surface; these cells carry them into a crater's walls.
+        const crosswalk = CROSSWALKS.some((crossing) =>
+          crossing.loop === 'tram'
+            ? tramRoad && Math.abs(x - crossing.x) < crossing.half && k % 6 < 3
+            : cabRoad && Math.abs(z - crossing.z) < crossing.half && i % 6 < 3
+        );
         top = crosswalk ? trim : VoxelMat.Asphalt;
-        if (cab && lane < 0.12 && cab.distance % 5 < 2) top = trim;
-        if (track < 0.14) top = iron;
-        if (onRail(track)) top = steel;
-      } else if (track < 3.8 || lane < 3.2) top = stone;
+        if (tramRoad && track < 0.14) top = iron;
+        if (tramRoad && onRail(track)) top = steel;
+      } else if (track < TRAM_ROAD_HALF_WIDTH + CURB_WIDTH || lane < CAB_ROAD_HALF_WIDTH + CURB_WIDTH || crest(CURB_WIDTH)) top = stone;
       put(y - 1, top);
     }
 }

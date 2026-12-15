@@ -83,8 +83,6 @@ export async function startGameClient(host: HTMLElement) {
   renderer.resize(innerWidth, innerHeight);
   progress(0.16);
   const city = await loadSanFranciscoCity((fraction) => progress(0.16 + 0.32 * fraction));
-  // This district has no straight road cap or off-map financial district mesh.
-  city.world.road = undefined;
   await renderer.streamWorld(city, () => progress(0.6));
   extendCityView(renderer, city.world);
   renderer.setOverheadWires(city.layout.overheadWires);
