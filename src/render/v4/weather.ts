@@ -53,7 +53,7 @@ const CONTROL = {
 };
 
 const GOLDEN = {
-  sunDir: normalize([0.36, 0.135, -1.0]),
+  sunDir: normalize([0.239, 0.197, -1.0]),
   sunIntensity: 3.8,
   sunColor: [1.0, 0.76, 0.49] as Vec3,
   skyZenith: [0.74, 0.74, 0.82] as Vec3,

@@ -9,7 +9,8 @@
  *   - dummy parts: the part's own joint (rotation centre)
  * All builders are pure and deterministic (no randomness).
  */
-import type { Vec3 } from '../shared/v4_protocol';
+import { VoxelMat, type Vec3 } from '../shared/v4_protocol';
+import { Appearance } from './materials';
 import type { VoxelVolume } from './sculpt';
 import { buildCybercabVolume } from './assets_cybercab';
 import { buildCableCarVolume } from './assets_cable_car';
@@ -50,13 +51,17 @@ export interface CrashDummyPart {
 
 export type ViewmodelWeaponId = 'rocket_launcher' | 'structural_winch' | 'gravity_sling' | 'portal_projector';
 
-/** Cybercab, 5 cm voxels, 1.75 x 1.40 x 4.25 m. */
-export function buildCybercabAsset(): HeroVoxelAsset {
-  const built = buildCybercabVolume();
+/** Cybercab, 5 cm traffic / 2.5 cm silver hero, 1.75 x 1.40 x 4.25 m. */
+export function buildCybercabAsset(finish: 'gold' | 'silver' = 'gold'): HeroVoxelAsset {
+  const built = buildCybercabVolume(finish === 'silver' ? 0.025 : 0.05);
+  if (finish === 'silver') {
+    const bytes = built.volume.data;
+    for (let i = 0; i < bytes.length; i++) if (bytes[i] === VoxelMat.CybercabGold) bytes[i] = Appearance.Silver;
+  }
   return { name: 'cybercab', volume: built.volume, pivot: built.pivot };
 }
 
-/** Double-ended California Street cable car, 10 cm voxels, 2.4 x 3.1 x 9.2 m. */
+/** Double-ended California Street cable car, 5 cm voxels, 2.4 x 3.1 x 9.2 m. */
 export function buildCableCarAsset(): HeroVoxelAsset {
   const built = buildCableCarVolume();
   return { name: 'cable_car', volume: built.volume, pivot: built.pivot };

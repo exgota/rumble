@@ -1,7 +1,7 @@
 /**
- * Double-ended California Street cable car (visdev_3 #05) at 10 cm voxels.
+ * Double-ended California Street cable car (visdev_3 #05) at 5 cm voxels.
  *
- * Cable Car Museum roster: 30 ft 3 in x 8 ft x 10 ft 2 in (9.22 x 2.44 x 3.10 m). On the 10 cm
+ * Cable Car Museum roster: 30 ft 3 in x 8 ft x 10 ft 2 in (9.22 x 2.44 x 3.10 m). On the 5 cm
  * lattice the car is 9.2 x 2.4 x 3.1 m. Layout along Z (symmetric fore and aft):
  *   |z| < 2.1      enclosed centre cabin: vermilion lower panels, brass belt rail, cream sash-window band
  *   2.1 .. 4.4     open-sided end sections: outward-facing plank benches, brass grab poles
@@ -25,7 +25,7 @@ import {
   shapeFromPredicate,
 } from './assets_geometry';
 
-export const CABLE_CAR_VOXEL_SIZE_M = 0.1;
+export const CABLE_CAR_VOXEL_SIZE_M = 0.05;
 export const CABLE_CAR_LENGTH_M = 9.2;
 export const CABLE_CAR_WIDTH_M = 2.4;
 export const CABLE_CAR_HEIGHT_M = 3.1;
@@ -125,8 +125,10 @@ export function buildCableCarVolume(): { volume: VoxelVolume; pivot: Vec3 } {
     const ax = Math.abs(x);
     if (y < 1.6) return y > 0.8 && y < 0.9 ? VoxelMat.CableCarCream : VoxelMat.CableCarVermilion;
     if (y < 1.7) return VoxelMat.MetalBrass;
-    const pane = (ax < 0.2 || (ax > 0.4 && ax < 0.8)) && y > 1.8 && y < 2.4;
-    return pane ? VoxelMat.GlassDark : VoxelMat.CableCarCream;
+    const pane = (ax < 0.245 || (ax > 0.36 && ax < 0.90)) && y > 1.78 && y < 2.42;
+    if (pane) return VoxelMat.GlassDark;
+    if (ax > 0.97 || y < 1.76 || y > 2.45) return VoxelMat.MetalBrass;
+    return VoxelMat.WoodPlank;
   });
   // Headlamp: warm lens in a brass bezel, proud of the dash.
   model.add(mirrorSymmetricShape(prismShape('z', [0, 1.25, 0], 0.23, 4.45, HALF_LENGTH), false, true), VoxelMat.MetalBrass);
@@ -180,6 +182,21 @@ export function buildCableCarVolume(): { volume: VoxelVolume; pivot: Vec3 } {
     return face ? VoxelMat.CableCarCream : VoxelMat.MetalGunmetal;
   });
 
+  // Inset varnished frames, gold scroll panels and narrow brass edging.
+  for (const height of [0.74, 1.47, 1.69, 2.48, 2.65]) {
+    model.add(quadrantBox([0, height, 4.45], [1.06, height + 0.055, 4.52]), VoxelMat.MetalBrass);
+  }
+  for (const x of [0.29, 0.94]) {
+    model.add(quadrantBox([x, 1.7, 4.4], [x + 0.055, 2.49, 4.51]), VoxelMat.CableCarCream);
+  }
+  model.paint(endWall, (x, y) => {
+    const ax = Math.abs(x);
+    if (y < 0.85 || y > 1.40 || ax < 0.38 || ax > 0.98) return VoxelMat.CableCarVermilion;
+    const bevel = Math.abs(y - 1.13);
+    return ax > 0.78 || bevel < 0.08 || (ax > 0.58 && bevel > 0.19) ? VoxelMat.MetalBrass : VoxelMat.CableCarVermilion;
+  }, [VoxelMat.CableCarVermilion]);
+  model.add(mirrorSymmetricShape(prismShape('z', [0, 1.18, 0], 0.15, 4.52, HALF_LENGTH), false, true), VoxelMat.MetalGunmetal);
+  model.add(mirrorSymmetricShape(prismShape('z', [0, 1.18, 0], 0.085, 4.55, HALF_LENGTH), false, true), VoxelMat.CybercabLightbarWarm);
   const placed = model.rasterize({ voxelSizeM: CABLE_CAR_VOXEL_SIZE_M, latticeAnchorM: [0, 0, 0] });
   return { volume: placed.volume, pivot: metresToLocalVoxel(placed, [0, 0, 0]) };
 }

@@ -80,9 +80,10 @@ export function buildLampPost(ctx: CityContext, x: number, z: number): void {
     for (let dk = -1; dk <= 1; dk++) {
       world.set(ci + di, top, ck + dk, VoxelMat.MetalGunmetal);
       const corner = Math.abs(di) === 1 && Math.abs(dk) === 1;
-      for (let j = top + 1; j < top + 4; j++) world.set(ci + di, j, ck + dk, corner ? VoxelMat.MetalGunmetal : VoxelMat.GlassWarmLit);
+      for (let j = top + 1; j < top + 4; j++) world.set(ci + di, j, ck + dk, corner ? VoxelMat.MetalGunmetal : VoxelMat.CybercabLightbarWarm);
       world.set(ci + di, top + 4, ck + dk, VoxelMat.MetalGunmetal);
     }
+  for (const [di, dk] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) world.set(ci + di, top + 5, ck + dk, VoxelMat.MetalGunmetal);
   world.set(ci, top + 5, ck, VoxelMat.MetalGunmetal);
   world.set(ci, top + 6, ck, VoxelMat.MetalBrass);
 }

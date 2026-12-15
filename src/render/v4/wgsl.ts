@@ -439,7 +439,7 @@ struct VsOut {
   @location(2) @interpolate(flat) normalId: u32,
   @location(3) @interpolate(flat) mat: u32,
   @location(4) ao: f32,
-  @location(5) @interpolate(flat) worldNormal: vec3<f32>,
+  @location(5) worldNormal: vec3<f32>,
   @location(6) @interpolate(flat) kind: u32,
   @location(7) previousClip: vec4<f32>,
 };
@@ -484,7 +484,13 @@ fn vsEntity(@location(0) packed: vec2<u32>, @builtin(instance_index) inst: u32) 
   o.normalId = packed.x >> 29u;
   o.mat = packed.y & 255u;
   o.ao = f32((packed.y >> 8u) & 3u) / 3.0;
-  o.worldNormal = normalize((e.localToWorld * vec4<f32>(normalFromId(o.normalId), 0.0)).xyz);
+  let face = normalFromId(o.normalId);
+  let detail = bitcast<i32>(packed.y);
+  let gradient = vec3<f32>(f32(extractBits(detail, 10u, 7u)), f32(extractBits(detail, 17u, 7u)), f32(extractBits(detail, 24u, 7u)));
+  let smoothSurface = o.mat == 24u || o.mat == 25u || o.mat >= 35u;
+  let strength = select(0.08, 0.70, smoothSurface);
+  let local = mix(face, normalize(gradient + face * 0.75), strength);
+  o.worldNormal = normalize((e.localToWorld * vec4<f32>(local, 0.0)).xyz);
   o.previousClip = frame.prevViewProj * (e.previousModel * vec4<f32>(c, 1.0));
   o.kind = select(1u, 2u, (u32(e.aabbMin.w) & 2u) != 0u);
   return o;
@@ -555,7 +561,7 @@ fn fsVoxel(i: VsOut) -> GOut {
   let flags = u32(palette[m * 3u + 2u].x);
   var albedo = p0.rgb;
   var rough = p0.a;
-  let metal = p1.a;
+  var metal = p1.a;
   var wet = 0.0;
   let h = hash3i(cell);
   let h1 = hashf(h);
@@ -582,17 +588,62 @@ fn fsVoxel(i: VsOut) -> GOut {
     // 0.2 m grid (the city stamps dry/wet asphalt per voxel; the shader owns wetness instead).
     let wp = i.worldPos;
     let grain = hashf(hash3i(vec3<i32>(floor(wp * 65.0))));
-    let seams = abs(fract(wp.xz * vec2<f32>(0.57, 0.36) + road.ba * 0.043) - 0.5);
+    let seams = abs(fract(wp.xz * vec2<f32>(0.57, 0.36) + road.ba * 0.067) - 0.5);
     let joint = smoothstep(0.0015, 0.009, min(seams.x, seams.y));
     albedo = palette[3u].rgb * (0.80 + 0.88 * road.r + 0.43 * road.b) * (0.56 + 0.88 * grain);
-    bevel = mix(0.58, 1.0, joint);
+    bevel = mix(0.24, 1.0, joint);
   } else {
     // per-voxel colour jitter (the micro-voxel signature)
-    albedo *= (0.87 + 0.24 * h1) * vec3<f32>(1.0 + (h2 - 0.5) * 0.06, 1.0, 1.0 - (h2 - 0.5) * 0.05);
+    albedo *= (0.936 + 0.127 * h1) * vec3<f32>(1.0 + (h2 - 0.5) * 0.06, 1.0, 1.0 - (h2 - 0.5) * 0.05);
+  }
+  if (i.kind == 2u && m < 35u) {
+    // Worn enamel, exposed steel and a broken-in brass finish. Texture
+    // coordinates are local so every scratch stays put as the camera moves.
+    let coord = i.voxelPos;
+    let surface = textureSampleLevel(street, skySampler, fract((coord.xz + coord.y * vec2<f32>(0.76, 0.27)) * 0.016), 0.0);
+    let grain = hashf(hash3i(vec3<i32>(floor(coord * 8.0))));
+    let wear = (1.0 - smoothstep(0.0, 0.05, edge)) * smoothstep(0.48, 0.74, surface.b + 0.08 * grain);
+    let patina = 0.36 + surface.g * 0.93 + grain * 0.62;
+    if (m == 7u || m == 9u || m == 31u || m == 32u) {
+      if (m == 7u || m == 9u) {
+        let enamel = mix(vec3<f32>(0.063, 0.058, 0.054), vec3<f32>(0.27, 0.087, 0.035), 0.28 * surface.r);
+        albedo = enamel;
+        metal = 0.69;
+        rough = 0.47;
+        if (axis == 0u && coord.y > 6.0 && coord.y < 12.5) {
+          let stripe = fract((coord.z + abs(coord.y - 9.25) * 0.72) / 4.0);
+          let yellow = smoothstep(0.33, 0.50, surface.g + 0.38 * grain);
+          albedo = mix(vec3<f32>(0.028, 0.026, 0.022), vec3<f32>(0.72, 0.41, 0.047), select(0.0, yellow, stripe > 0.54));
+          metal = 0.29;
+        }
+      }
+      if (m == 32u) { albedo *= vec3<f32>(0.70, 0.70, 0.72); }
+      albedo = mix(albedo * patina, vec3<f32>(0.34, 0.31, 0.29), wear * 0.40);
+      rough = clamp(rough + 0.16 * (surface.b - 0.5) - wear * 0.14, 0.36, 0.76);
+      bevel = 1.0;
+    }
+  }
+  if (m == 5u && worldVoxel) {
+    let paint = smoothstep(0.12, 0.25, min(fp.x, 1.0 - fp.x)) * smoothstep(0.26, 0.66, road.r + (h2 - 0.5) * 0.38);
+    albedo = mix(palette[3u].rgb, albedo * 0.64, paint);
+  }
+  if (m == 14u && worldVoxel) {
+    let moulding = abs(fract(i.voxelPos.y * 2.0) - 0.5);
+    albedo *= mix(0.90, 1.02, smoothstep(0.0, 0.1, moulding));
+    bevel = 1.0;
+  }
+  if (m == 24u || m == 25u || m >= 35u) { bevel = mix(0.97, 1.0, smoothstep(0.0, 0.08, edge)); }
+  if ((flags & 8u) != 0u && worldVoxel) {
+    let pane = select(i.voxelPos.x, i.voxelPos.z, axis == 0u);
+    let blinds = smoothstep(0.82, 0.92, fract(i.worldPos.y * 13.0));
+    let streak = hashf(pcg(u32(floor(pane * 12.0))));
+    albedo *= (0.70 + 0.40 * streak) * (1.0 - 0.22 * blinds);
+    bevel = 1.0;
   }
   let vertical = axis != 1u;
   if ((flags & 1u) != 0u && vertical && worldVoxel) {
     // clapboard siding rows
+    bevel = 1.0;
     let fy = fract(i.voxelPos.y);
     albedo *= mix(0.8, 1.0, smoothstep(0.0, 0.2, fy)) * select(1.0, 1.05, fy > 0.88);
   }
@@ -608,12 +659,16 @@ fn fsVoxel(i: VsOut) -> GOut {
     let g = select(i.voxelPos.x + i.voxelPos.z, i.voxelPos.y, vertical);
     albedo *= 0.9 + 0.1 * sin(g * 31.0 + h1 * 6.0);
   }
-  if ((flags & 32u) != 0u) { albedo *= 0.72 + 0.5 * h2; rough = 0.95; }
+  if ((flags & 32u) != 0u) {
+    let leaf = hashf(hash3i(vec3<i32>(floor(i.voxelPos * 3.0))));
+    albedo *= (0.63 + 0.74 * h2) * (0.58 + 1.1 * leaf);
+    rough = 0.95;
+  }
   let wetFlag = (flags & 4u) != 0u;
   if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Damp street (visdev 1): the whole asphalt plane carries a glossy film, standing-water puddles
     // sit in the low fbm basins with smooth sub-voxel edges; lane paint only wets inside puddles.
-    let puddle = smoothstep(0.40, 0.65, road.g + (road.b - 0.5) * 0.12);
+    let puddle = smoothstep(0.40, 0.59, road.g + (road.b - 0.5) * 0.21);
     wet = select(puddle * 0.85, mix(0.10, 1.0, puddle), asphaltTop);
   } else if (wetFlag) { wet = 1.0; }
   if (m == 4u && axis == 1u && worldVoxel) {
@@ -646,7 +701,7 @@ fn fsVoxel(i: VsOut) -> GOut {
   } else if (m != 4u) {
     rough = mix(rough, select(0.08, 0.16, metal > 0.5), wet * wet);
   }
-  var emisOut = emissive;
+  var emisOut = emissive * select(1.0, 0.28, i.kind == 2u);
   if (cinder) { emisOut = 1.6; }
   let kindFlag = select(0.0, 16.0, i.kind != 0u) + select(0.0, 32.0, i.kind == 2u);
   o.albedo = vec4<f32>(sqrt(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0))), i.ao);
@@ -984,6 +1039,61 @@ fn upsampleGi(p: vec2<i32>, depthC: f32, nC: vec3<f32>) -> vec3<f32> {
   return select(vec3<f32>(0.0), sum / wsum, wsum > 0.0);
 }
 
+// Near-contact ambient occlusion under traffic. Evaluate in the tilted local
+// frame of each vehicle so the footprint follows the grade, including airborne
+// movement. Vehicle-sized volumes alone contribute at this scale.
+fn vehicleContact(p: vec3<f32>) -> f32 {
+  let region = vec3<i32>(floor((p - ORIGIN) / ${f(C.regionSize)}));
+  let dimensions = vec3<i32>(${C.regionsX}, ${C.regionsY}, ${C.regionsZ});
+  if (any(region < vec3<i32>(0)) || any(region >= dimensions)) { return 1.0; }
+  let mask = entityBins[u32(region.x + dimensions.x * (region.y + dimensions.y * region.z))].xyz;
+  var contact = 0.0;
+  for (var word = 0u; word < 3u; word++) {
+    var bits = mask[word];
+    while (bits != 0u) {
+      let row = word * 32u + countTrailingZeros(bits);
+      bits &= bits - 1u;
+      let entity = entities[row];
+      let size = entity.aabbMax.w;
+      let extent = vec3<f32>(entity.dims.xyz) * size;
+      if (extent.z < 2.6 || extent.x < 1.0) { continue; }
+      let local = (entity.worldToLocal * vec4<f32>(p, 1.0)).xyz * size;
+      let d = abs(local.xz - extent.xz * 0.5) - extent.xz * 0.5 + 0.1;
+      let distanceM = length(max(d, vec2<f32>(0.0))) + abs(local.y) * 0.75;
+      contact = max(contact, 1.0 - smoothstep(0.0, 0.75, distanceM));
+    }
+  }
+  return 1.0 - 0.78 * contact;
+}
+
+// Screen-space contact shadow supplements the 80 cm cache around steps,
+// tyres and window recesses. Reject samples behind the receiving plane.
+fn contactVisibility(p: vec2<i32>, wp: vec3<f32>, n: vec3<f32>, distanceM: f32, foreground: bool, jitter: f32) -> f32 {
+  if (distanceM > 62.0) { return 1.0; }
+  let radius = select(0.82, 0.095, foreground);
+  let projected = min(36.0, radius * frame.resolution.y / (2.0 * frame.camBasis.w * max(distanceM, 0.25)));
+  let angle = jitter * 2.0 * PI;
+  var direction = vec2<f32>(cos(angle), sin(angle));
+  var obscurance = 0.0;
+  for (var i = 1; i <= 6; i++) {
+    let step = (f32(i) - 0.5) / 6.0;
+    let offset = direction * (1.0 + projected * step * step);
+    let q = p + vec2<i32>(round(offset));
+    if (all(q >= vec2<i32>(0)) && all(q < vec2<i32>(frame.resolution.xy))) {
+      let z = textureLoad(depthTex, q, 0);
+      if (z > 0.0) {
+        let delta = reconstruct(vec2<f32>(q) + 0.5, z) - wp;
+        let radius2 = radius * radius;
+        let d2 = max(dot(delta, delta), 1e-6);
+        let facing = max(dot(delta, n) * inverseSqrt(d2) - 0.1, 0.0);
+        obscurance += facing * max(1.0 - d2 / radius2, 0.0);
+      }
+    }
+    direction = vec2<f32>(-0.73737 * direction.x - 0.67549 * direction.y, 0.67549 * direction.x - 0.73737 * direction.y);
+  }
+  return 1.0 - min(0.74, obscurance * 0.40);
+}
+
 fn fresnelSchlick(cosT: f32, f0: vec3<f32>, rough: f32) -> vec3<f32> {
   return f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(clamp(1.0 - cosT, 0.0, 1.0), 5.0);
 }
@@ -1034,22 +1144,35 @@ fn farField(ro: vec3<f32>, rd: vec3<f32>, col: vec3<f32>) -> vec3<f32> {
       let x = bp.x;
       let y = bp.y;
       if (x > -165.0 && x < 465.0 && y > 0.0 && y < 185.0) {
-        let span = (x - 29.0) / 143.0;
+        let span = (x + 16.0) / 118.0;
         let along = fract(span);
-        let tower = abs(fract(span + 0.5) - 0.5) * 143.0;
+        let tower = abs(fract(span + 0.5) - 0.5) * 118.0;
         let cable = 111.0 + 69.0 * (2.0 * along - 1.0) * (2.0 * along - 1.0);
         let rung = abs(fract(y / 24.0) - 0.5);
         let truss = abs(fract(x / 9.5) - 0.5);
         let deck = abs(y - 97.0);
-        let towerLeg = tower > 6.2 && tower < 9.6;
+        let towerLeg = tower > 6.1 && tower < 10.0;
         let brace = tower < 7.5 && (abs(tower - abs(rung - 0.25) * 30.0) < 1.28 || rung < 0.044);
-        let wires = abs(y - cable) < 1.35 || (y < cable && y > 97.0 && truss < 0.044);
+        let wires = abs(y - cable) < 1.55 || (y < cable && y > 97.0 && truss < 0.065);
         let girder = deck < 4.5 && (deck > 2.7 || abs(truss * 16.0 - 4.0 - (y - 97.0)) < 1.2);
         if (towerLeg || brace || wires || girder) {
           let extinction = exp(-tb * frame.fogColor.a * 0.62);
-          c = mix(haze * 1.7, vec3<f32>(0.13, 0.13, 0.12), extinction);
+          c = mix(haze * 1.53, vec3<f32>(0.13, 0.13, 0.12), extinction);
         }
       }
+    }
+  }
+  // Low-rise silhouettes on the far shore break the otherwise flat waterline.
+  if (rd.z < -0.25 && rd.y < 0.16) {
+    let farT = (-365.0 - ro.z) / rd.z;
+    let block = ro + farT * rd;
+    let lane = block.x * 0.063;
+    let building = floor(lane);
+    let variation = hashf(pcg(bitcast<u32>(i32(building))));
+    let top = 25.0 + 31.0 * variation - select(0.0, 6.0, abs(fract(lane) - 0.5) > 0.32);
+    if (block.y > 0.0 && block.y < top && fract(lane) > 0.05) {
+      let windows = step(0.55, fract(block.y * 0.3)) * step(0.26, fract(lane * 7.0));
+      c = mix(c, haze * (1.18 + variation * 0.37 - windows * 0.07), 0.76);
     }
   }
   return c;
@@ -1187,21 +1310,43 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let ndv = max(dot(n, V), 0.0);
     let F = fresnelSchlick(ndv, f0, rough);
     let kd = (1.0 - metal) * (1.0 - F * 0.5);
-    let aoTerm = mix(0.60, 1.0, ao);
+    let aoTerm = mix(0.55, 1.0, ao);
     var c = albedo * kd * (sunE * ndl * sunVis + gi * aoTerm);
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
     if (rough < 0.35 || wet > 0.25) {
       let refl = decodeLight(textureLoad(reflTex, p, 0).rgb);
       let asphalt = mat == 1u || mat == 2u;
-      let coverage = select(1.0, mix(0.22, 0.76, wet), asphalt);
-      let broad = select(0.0, 0.36 - wet * 0.24, asphalt);
-      c += mix(refl, openShade, broad) * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
+      let coverage = select(1.0, mix(0.37, 1.0, wet), asphalt);
+      let broad = select(0.0, 0.54 - wet * 0.38, asphalt);
+      let environment = mix(refl, frame.skyHorizon.rgb, broad);
+      c += environment * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
+      if (asphalt) {
+        // Rough pavements also integrate a broad, approximately hemispherical
+        // sky lobe. Modulate by the aggregate and the local open-sky estimate.
+        let aggregate = clamp(luminance(albedo) * 17.5, 0.30, 1.75);
+        let exposure = clamp(luminance(gi) / max(0.05, luminance(frame.skyZenith.rgb)), 0.1, 1.2);
+        c += frame.skyHorizon.rgb * (0.034 + 0.072 * wet) * exposure * aggregate;
+      }
+      if (mat == 4u) { c += albedo * frame.skyHorizon.rgb * 0.28; }
     } else if (metal > 0.5) {
       // Broad metallic lobes integrate the diffuse hemisphere. Sparse mirror
       // samples add noise without recovering detail at this roughness.
       c += F * (gi * 0.65 + openShade * 0.35) * aoTerm;
     } else {
       c += gi * F * 0.5 * aoTerm;
+    }
+    if (flags >= 48.0 && mat < 35u) {
+      let rim = 0.06 + 0.62 * max(n.y, 0.0) + 0.30 * pow(1.0 - ndv, 3.0);
+      c += albedo * frame.skyHorizon.rgb * rim * aoTerm;
+    }
+    if (mat == 27u || mat == 28u) {
+      c += albedo * sunE * 0.16 * (0.25 + max(n.y, 0.0));
+    }
+    // Clearcoat on the curved vehicle bodies picks up the broad sky above
+    // the canyon, even at pixels where a sparse specular sample missed it.
+    if (mat == 24u || mat == 39u || mat == 25u) {
+      let clearcoat = 0.045 + 0.17 * pow(1.0 - ndv, 3.0);
+      c += frame.skyHorizon.rgb * clearcoat * (0.14 + 0.86 * max(n.y, 0.0));
     }
     let pe = palette[(mat & 63u) * 3u + 1u].rgb;
     c += pe * emisScale * 2.2;
@@ -1222,7 +1367,10 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
       let fireCol = blackbody(950.0 + 1700.0 * min(heat, 1.0));
       c += albedo * kd * fireCol * heat * wrap * (R * R * 2.5) / (d2 + R * R);
     }
-    color = c;
+    if (mat >= 1u && mat <= 5u && n.y > 0.65 && dist < 45.0) {
+      c *= vehicleContact(wp);
+    }
+    color = c * contactVisibility(p, wp, n, dist, flags >= 48.0, ign);
   }
 
   let slices = f32(textureDimensions(aerial).z);

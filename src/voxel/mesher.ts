@@ -281,7 +281,21 @@ export function meshVolume(volume: VoxelVolume): Uint32Array {
     }
   const writer = new QuadWriter(1024);
   greedyMeshPadded(P, sx, sy, sz, 0, 0, 0, writer);
-  return writer.snapshot();
+  const words = writer.snapshot();
+  // Corner occupancy gives a geometric normal for curved hero surfaces. Keep the
+  // actual voxel silhouette and hard material seams. Three signed seven-bit
+  // components fit above the entity vertex's material and AO fields.
+  for (let i = 0; i < words.length; i += 2) {
+    const vertex = words[i];
+    const x = (vertex & 1023), y = ((vertex >>> 10) & 511), z = ((vertex >>> 19) & 1023);
+    let nx = 0, ny = 0, nz = 0;
+    for (let k = 0; k <= 1; k++) for (let j = 0; j <= 1; j++) for (let u = 0; u <= 1; u++) {
+      if (!P[x + u + px * (y + j + py * (z + k))]) continue;
+      nx += 1 - u * 2; ny += 1 - j * 2; nz += 1 - k * 2;
+    }
+    words[i + 1] |= ((nx & 127) << 10) | ((ny & 127) << 17) | ((nz & 127) << 24);
+  }
+  return words;
 }
 
 export interface MeshRebuildStats {

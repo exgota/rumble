@@ -120,7 +120,7 @@ export function buildSanFranciscoVoxelWorld(seed: number): { world: VoxelWorld; 
   const heroCenter: Vec3 = [HERO_SHOWCASE_CENTER_XZ.x, showcaseY, HERO_SHOWCASE_CENTER_XZ.z];
   const establishingY = californiaStreetSurfaceY(74) + 1.7;
   const cameraAnchors: SanFranciscoCityLayout['cameraAnchors'] = {
-    upperCaliforniaEstablishing: anchor([1.6, establishingY, 74], [-3.5, establishingY + 2.6, -40], 62),
+    upperCaliforniaEstablishing: anchor([1.6, establishingY, 74], [-19, establishingY - 5, -40], 66),
     plazaWaterfrontWide: anchor([34, 24, -110], [-14, 34, -66], 64),
     heroShowcase: anchor([heroCenter[0] + 9, heroCenter[1] + 3.2, heroCenter[2] + 11], [heroCenter[0], heroCenter[1] + 1, heroCenter[2]], 50),
   };
@@ -167,6 +167,7 @@ function pickStyle(rng: () => number, previous: VictorianStyle | undefined, quee
 }
 
 function buildVictorianRows(ctx: CityContext, rng: () => number): void {
+  const firstUpper = HILL_LOTS.findIndex((lot) => lot.zMin === SEGMENTS.blockA[0]);
   for (const row of VICTORIAN_ROWS) {
     for (const side of [-1, 1] as const) {
       let previousPlaster: VoxelMat | undefined;
@@ -178,8 +179,13 @@ function buildVictorianRows(ctx: CityContext, rng: () => number): void {
         const plaster = pickDifferent(rng, PASTELS, [previousPlaster]);
         const accent = pickDifferent(rng, PASTELS, [plaster, previousPlaster]);
         const trim = plaster !== VoxelMat.PlasterCream && rng() < 0.3 ? VoxelMat.PlasterCream : VoxelMat.WoodTrim;
+        const upper = row.street === 'california' && lot.zMin >= SEGMENTS.blockA[0];
+        const frontage = side < 0
+          ? [VoxelMat.PlasterSlate, VoxelMat.PlasterCream, VoxelMat.PlasterTerracotta, VoxelMat.BrickWarm, VoxelMat.PlasterCream]
+          : [VoxelMat.PlasterTerracotta, VoxelMat.PlasterMint, VoxelMat.PlasterMint, VoxelMat.PlasterMint, VoxelMat.PlasterOchre];
+        const color = upper ? frontage[HILL_LOTS.indexOf(lot) - firstUpper] : plaster;
         const house = buildVictorianHouse(ctx, {
-          style,
+          style: upper ? 'italianate' : style,
           street: row.street,
           frontX: side * row.frontAbsX,
           dir: (side * row.outward) as 1 | -1,
@@ -187,12 +193,12 @@ function buildVictorianRows(ctx: CityContext, rng: () => number): void {
           zMax: lot.zMax,
           depthM: CALIFORNIA.lotDepthM,
           exposed: lot.exposed,
-          plaster,
-          accent,
-          trim,
-          garage: !turret && rng() < 0.4,
+          plaster: color,
+          accent: upper ? color : accent,
+          trim: upper ? VoxelMat.WoodTrim : trim,
+          garage: !turret && rng() < 0.4 && !upper,
           detail: row.detail,
-          turret,
+          turret: turret && !upper,
         });
         ctx.houses.push(house);
         previousPlaster = plaster;
@@ -407,7 +413,7 @@ function buildStreetFurniture(ctx: CityContext): WireSpan[] {
   };
   // California St pole line on the +X curb (VisDev 2) with corner poles on the -X curb at each
   // intersection; spans run along the curb, across each intersection and over the street.
-  const eastZ = [78, 62, 43, 33, 10, -13, -23];
+  const eastZ = [78, 69.6, 43, 33, 10, -13, -23];
   const westZ = [43, 33, -13, -23];
   const east = eastZ.map((z) => poleAt(7.6, z));
   const west = westZ.map((z) => poleAt(-7.6, z));
@@ -422,7 +428,7 @@ function buildStreetFurniture(ctx: CityContext): WireSpan[] {
     wires.push(wireSpan(west[a].armEnds[1], west[b].armEnds[1]));
   westZ.forEach((z, n) => wires.push(wireSpan(west[n].cap, east[eastZ.indexOf(z)].cap)));
   // Diagonal service drops from the mid-block +X poles to the -X corners.
-  wires.push(wireSpan(east[eastZ.indexOf(62)].cap, west[westZ.indexOf(43)].cap));
+  wires.push(wireSpan(east[eastZ.indexOf(69.6)].cap, west[westZ.indexOf(43)].cap));
   wires.push(wireSpan(east[eastZ.indexOf(10)].cap, west[westZ.indexOf(33)].cap));
   wires.push(wireSpan(east[eastZ.indexOf(10)].cap, west[westZ.indexOf(-13)].cap));
   // Cross-street pole lines (along X) on the downhill sidewalk of each intersection.
@@ -443,6 +449,13 @@ function buildStreetFurniture(ctx: CityContext): WireSpan[] {
   let salt = 1;
   for (const [zLo, zHi] of blocks) {
     for (const side of [-1, 1] as const) {
+      if (zLo === SEGMENTS.blockA[0]) {
+        for (const z of side < 0 ? [47.5, 53.9, 67.8] : [48.5, 56.3, 73.6]) {
+          buildStreetTree(ctx, side * 8.25, z, salt++);
+        }
+        for (const z of [50.5, 62.65]) buildLampPost(ctx, side * 7.65, z);
+        continue;
+      }
       for (let z = zLo + 3 + (side > 0 ? 0 : 5); z < zHi - 2; z += 10.5) {
         if (!nearPole(side * 8.2, z)) buildStreetTree(ctx, side * 8.2, z, salt++);
         const lz = z + 5.25;
@@ -502,21 +515,21 @@ function buildPlacements(ctx: CityContext): SanFranciscoCityLayout['placements']
     const grade = gradeAt(z);
     const facingUphill = Math.abs(yaw) < 1e-6;
     const pitch = Math.atan(grade) * (facingUphill ? 1 : -1);
-    return { position: [mm(x), mm(t.streetY(z)), mm(z)], yawRad: mm(yaw), pitchRad: mm(pitch) };
+    return { position: [mm(x), mm(californiaStreetSurfaceY(z)), mm(z)], yawRad: mm(yaw), pitchRad: mm(pitch) };
   };
   const onGround = (x: number, z: number, yaw: number): GroundPose => ({ position: [mm(x), mm(t.groundY(z)), mm(z)], yawRad: mm(yaw) });
   const parkedX = CALIFORNIA.roadHalfWidthM - 0.877 - 0.25;
   const cybercabsParked: GroundPose[] = [
     // +X curb: downhill traffic side, facing -Z.
-    ...[52, 66, 74, -2, 12, 26, -40].map((z) => onRoad(parkedX, z, Math.PI)),
+    ...[52, 65.1, 74, -2, 12, 26, -40].map((z) => onRoad(z === 65.1 ? 5.52 : parkedX, z, Math.PI)),
     // -X curb: uphill traffic side, facing +Z.
-    ...[48, 60, 4, 18, -48].map((z) => onRoad(-parkedX, z, 0)),
+    ...[48, 66.8, 4, 18, -48].map((z) => onRoad(z === 66.8 ? -4.96 : -parkedX, z, 0)),
   ];
   const laneX = 3.65;
   const cybercabsDriving: GroundPose[] = [onRoad(laneX, 57, Math.PI), onRoad(laneX, 27, Math.PI), onRoad(-laneX, 38, 0), onRoad(-laneX, 4, 0), onRoad(laneX, -38, Math.PI)];
   const cableCars: GroundPose[] = [
     onRoad(CALIFORNIA.trackCentersX[1], 20, Math.PI),
-    onRoad(CALIFORNIA.trackCentersX[0], 56, 0),
+    onRoad(CALIFORNIA.trackCentersX[0], 59.8, 0),
     onRoad(CALIFORNIA.trackCentersX[0], -70, 0),
   ];
   const dummies: GroundPose[] = [

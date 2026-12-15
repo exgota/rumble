@@ -32,7 +32,7 @@ out vec3 vVoxelPos;
 flat out uint vNormalId;
 flat out uint vMat;
 out float vAo;
-flat out vec3 vWorldNormal;
+out vec3 vWorldNormal;
 flat out uint vKind;
 out vec4 vPreviousClip;
 `;
@@ -43,7 +43,7 @@ in vec3 vVoxelPos;
 flat in uint vNormalId;
 flat in uint vMat;
 in float vAo;
-flat in vec3 vWorldNormal;
+in vec3 vWorldNormal;
 flat in uint vKind;
 in vec4 vPreviousClip;
 `;
@@ -97,7 +97,11 @@ void main() {
   vNormalId = aPacked.x >> 29u;
   vMat = aPacked.y & 255u;
   vAo = float((aPacked.y >> 8u) & 3u) / 3.0;
-  vWorldNormal = normalize((localToWorld * vec4(normalFromId(vNormalId), 0.0)).xyz);
+  vec3 face = normalFromId(vNormalId);
+  vec3 gradient = vec3(int(aPacked.y << 15u) >> 25, int(aPacked.y << 8u) >> 25, int(aPacked.y << 1u) >> 25);
+  float strength = (vMat == 24u || vMat == 25u || vMat >= 35u) ? 0.70 : 0.08;
+  vec3 localNormal = mix(face, normalize(gradient + face * 0.75), strength);
+  vWorldNormal = normalize((localToWorld * vec4(localNormal, 0.0)).xyz);
   vPreviousClip = frame.prevViewProj * (entityMat(uEntity, 11) * vec4(c, 1.0));
   vKind = (flags & 2u) != 0u ? 2u : 1u;
 }
@@ -264,17 +268,59 @@ void main() {
     // 0.2 m grid (the shader owns wetness instead of the per-voxel dry/wet stamp).
     vec3 wp = vWorldPos;
     float grain = hashf(hash3i(ivec3(floor(wp * 65.0))));
-    vec2 seams = abs(fract(wp.xz * vec2(0.57, 0.36) + road.ba * 0.043) - 0.5);
+    vec2 seams = abs(fract(wp.xz * vec2(0.57, 0.36) + road.ba * 0.067) - 0.5);
     float joint = smoothstep(0.0015, 0.009, min(seams.x, seams.y));
     albedo = palette.entries[3].rgb * (0.80 + 0.88 * road.r + 0.43 * road.b) * (0.56 + 0.88 * grain);
-    bevel = mix(0.58, 1.0, joint);
+    bevel = mix(0.24, 1.0, joint);
   } else {
     // per-voxel colour jitter (the micro-voxel signature)
-    albedo *= (0.87 + 0.24 * h1) * vec3(1.0 + (h2 - 0.5) * 0.06, 1.0, 1.0 - (h2 - 0.5) * 0.05);
+    albedo *= (0.936 + 0.127 * h1) * vec3(1.0 + (h2 - 0.5) * 0.06, 1.0, 1.0 - (h2 - 0.5) * 0.05);
+  }
+  if (vKind == 2u && m < 35u) {
+    vec3 coord = vVoxelPos;
+    vec4 surface = textureLod(uStreet, fract((coord.xz + coord.y * vec2(0.76, 0.27)) * 0.016), 0.0);
+    float grain = hashf(hash3i(ivec3(floor(coord * 8.0))));
+    float wear = (1.0 - smoothstep(0.0, 0.05, edge)) * smoothstep(0.48, 0.74, surface.b + 0.08 * grain);
+    float patina = 0.36 + surface.g * 0.93 + grain * 0.62;
+    if (m == 7u || m == 9u || m == 31u || m == 32u) {
+      if (m == 7u || m == 9u) {
+        albedo = mix(vec3(0.063, 0.058, 0.054), vec3(0.27, 0.087, 0.035), 0.28 * surface.r);
+        metal = 0.69;
+        rough = 0.47;
+        if (axis == 0u && coord.y > 6.0 && coord.y < 12.5) {
+          float stripe = fract((coord.z + abs(coord.y - 9.25) * 0.72) / 4.0);
+          float yellow = smoothstep(0.33, 0.50, surface.g + 0.38 * grain);
+          albedo = mix(vec3(0.028, 0.026, 0.022), vec3(0.72, 0.41, 0.047), stripe > 0.54 ? yellow : 0.0);
+          metal = 0.29;
+        }
+      }
+      if (m == 32u) albedo *= vec3(0.70, 0.70, 0.72);
+      albedo = mix(albedo * patina, vec3(0.34, 0.31, 0.29), wear * 0.40);
+      rough = clamp(rough + 0.16 * (surface.b - 0.5) - wear * 0.14, 0.36, 0.76);
+      bevel = 1.0;
+    }
+  }
+  if (m == 5u && worldVoxel) {
+    float paint = smoothstep(0.12, 0.25, min(fp.x, 1.0 - fp.x)) * smoothstep(0.26, 0.66, road.r + (h2 - 0.5) * 0.38);
+    albedo = mix(palette.entries[3].rgb, albedo * 0.64, paint);
+  }
+  if (m == 14u && worldVoxel) {
+    float moulding = abs(fract(vVoxelPos.y * 2.0) - 0.5);
+    albedo *= mix(0.90, 1.02, smoothstep(0.0, 0.1, moulding));
+    bevel = 1.0;
+  }
+  if (m == 24u || m == 25u || m >= 35u) bevel = mix(0.97, 1.0, smoothstep(0.0, 0.08, edge));
+  if ((flags & 8u) != 0u && worldVoxel) {
+    float pane = axis == 0u ? vVoxelPos.z : vVoxelPos.x;
+    float blinds = smoothstep(0.82, 0.92, fract(vWorldPos.y * 13.0));
+    float streak = hashf(pcg(uint(floor(pane * 12.0))));
+    albedo *= (0.70 + 0.40 * streak) * (1.0 - 0.22 * blinds);
+    bevel = 1.0;
   }
   bool vertical = axis != 1u;
   if ((flags & 1u) != 0u && vertical && worldVoxel) {
     // clapboard siding rows
+    bevel = 1.0;
     float fy = fract(vVoxelPos.y);
     albedo *= mix(0.8, 1.0, smoothstep(0.0, 0.2, fy)) * (fy > 0.88 ? 1.05 : 1.0);
   }
@@ -291,14 +337,15 @@ void main() {
     albedo *= 0.9 + 0.1 * sin(g * 31.0 + h1 * 6.0);
   }
   if ((flags & 32u) != 0u) {
-    albedo *= 0.72 + 0.5 * h2;
+    float leaf = hashf(hash3i(ivec3(floor(vVoxelPos * 3.0))));
+    albedo *= (0.63 + 0.74 * h2) * (0.58 + 1.1 * leaf);
     rough = 0.95;
   }
   bool wetFlag = (flags & 4u) != 0u;
   if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Damp street: the whole asphalt plane carries a glossy film, standing-water puddles sit in the
     // low fbm basins with smooth sub-voxel edges; lane paint only wets inside puddles.
-    float puddle = smoothstep(0.40, 0.65, road.g + (road.b - 0.5) * 0.12);
+    float puddle = smoothstep(0.40, 0.59, road.g + (road.b - 0.5) * 0.21);
     wet = asphaltTop ? mix(0.1, 1.0, puddle) : puddle * 0.85;
   } else if (wetFlag) {
     wet = 1.0;
@@ -333,7 +380,7 @@ void main() {
   // damp film stays slightly blurry; only standing water (and wet steel) approach mirror roughness
   if (asphaltTop && !scorched) rough = mix(0.32, 0.16, wet);
   else if (m != 4u) rough = mix(rough, metal > 0.5 ? 0.16 : 0.08, wet * wet);
-  float emisOut = cinder ? 1.6 : emissive;
+  float emisOut = cinder ? 1.6 : emissive * (vKind == 2u ? 0.28 : 1.0);
   float kindFlag = (vKind != 0u ? 16.0 : 0.0) + (vKind == 2u ? 32.0 : 0.0);
   oAlbedo = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), vAo);
   vec2 ripple = asphaltTop ? (road.ba - 0.5) * 0.026 : vec2(0.0);
@@ -629,22 +676,34 @@ vec3 farField(vec3 ro, vec3 rd, vec3 col) {
       float x = bp.x;
       float y = bp.y;
       if (x > -165.0 && x < 465.0 && y > 0.0 && y < 185.0) {
-        float span = (x - 29.0) / 143.0;
+        float span = (x + 16.0) / 118.0;
         float along = fract(span);
-        float tower = abs(fract(span + 0.5) - 0.5) * 143.0;
+        float tower = abs(fract(span + 0.5) - 0.5) * 118.0;
         float cable = 111.0 + 69.0 * (2.0 * along - 1.0) * (2.0 * along - 1.0);
         float rung = abs(fract(y / 24.0) - 0.5);
         float truss = abs(fract(x / 9.5) - 0.5);
         float deck = abs(y - 97.0);
-        bool towerLeg = tower > 6.2 && tower < 9.6;
+        bool towerLeg = tower > 6.1 && tower < 10.0;
         bool brace = tower < 7.5 && (abs(tower - abs(rung - 0.25) * 30.0) < 1.28 || rung < 0.044);
-        bool wires = abs(y - cable) < 1.35 || (y < cable && y > 97.0 && truss < 0.044);
+        bool wires = abs(y - cable) < 1.55 || (y < cable && y > 97.0 && truss < 0.065);
         bool girder = deck < 4.5 && (deck > 2.7 || abs(truss * 16.0 - 4.0 - (y - 97.0)) < 1.2);
         if (towerLeg || brace || wires || girder) {
           float extinction = exp(-tb * frame.fogColor.a * 0.62);
-          c = mix(haze * 1.7, vec3(0.13, 0.13, 0.12), extinction);
+          c = mix(haze * 1.53, vec3(0.13, 0.13, 0.12), extinction);
         }
       }
+    }
+  }
+  if (rd.z < -0.25 && rd.y < 0.16) {
+    float farT = (-365.0 - ro.z) / rd.z;
+    vec3 block = ro + farT * rd;
+    float lane = block.x * 0.063;
+    float building = floor(lane);
+    float variation = hashf(pcg(uint(int(building))));
+    float roof = 25.0 + 31.0 * variation - (abs(fract(lane) - 0.5) > 0.32 ? 6.0 : 0.0);
+    if (block.y > 0.0 && block.y < roof && fract(lane) > 0.05) {
+      float windows = step(0.55, fract(block.y * 0.3)) * step(0.26, fract(lane * 7.0));
+      c = mix(c, haze * (1.18 + variation * 0.37 - windows * 0.07), 0.76);
     }
   }
   return c;
@@ -791,18 +850,33 @@ void main() {
     float ndv = max(dot(n, V), 0.0);
     vec3 F = fresnelSchlick(ndv, f0, rough);
     vec3 kd = (1.0 - metal) * (1.0 - F * 0.5);
-    float aoTerm = mix(0.60, 1.0, ao);
+    float aoTerm = mix(0.55, 1.0, ao);
     vec3 c = albedo * kd * (sunE * ndl * sunVis + gi * aoTerm);
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
     if (rough < 0.35 || wet > 0.25) {
       vec3 refl = upsample(uRefl, p, ndcZ, n, false);
-      float coverage = mat == 1 || mat == 2 ? mix(0.22, 0.76, wet) : 1.0;
-      float broad = mat == 1 || mat == 2 ? 0.36 - wet * 0.24 : 0.0;
-      c += mix(refl, openShade, broad) * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
+      float coverage = mat == 1 || mat == 2 ? mix(0.37, 1.0, wet) : 1.0;
+      float broad = mat == 1 || mat == 2 ? 0.54 - wet * 0.38 : 0.0;
+      c += mix(refl, frame.skyHorizon.rgb, broad) * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
+      if (mat == 1 || mat == 2) {
+        float aggregate = clamp(dot(albedo, vec3(0.2126, 0.7152, 0.0722)) * 17.5, 0.30, 1.75);
+        float exposure = clamp(dot(gi, vec3(0.2126, 0.7152, 0.0722)) / max(0.05, dot(frame.skyZenith.rgb, vec3(0.2126, 0.7152, 0.0722))), 0.1, 1.2);
+        c += frame.skyHorizon.rgb * (0.034 + 0.072 * wet) * exposure * aggregate;
+      }
+      if (mat == 4) c += albedo * frame.skyHorizon.rgb * 0.28;
     } else if (metal > 0.5) {
       c += F * (gi * 0.65 + openShade * 0.35) * aoTerm;
     } else {
       c += gi * F * 0.5 * aoTerm;
+    }
+    if (flags >= 48.0 && mat < 35) {
+      float rim = 0.06 + 0.62 * max(n.y, 0.0) + 0.30 * pow(1.0 - ndv, 3.0);
+      c += albedo * frame.skyHorizon.rgb * rim * aoTerm;
+    }
+    if (mat == 27 || mat == 28) c += albedo * sunE * 0.16 * (0.25 + max(n.y, 0.0));
+    if (mat == 24 || mat == 39 || mat == 25) {
+      float clearcoat = 0.045 + 0.17 * pow(1.0 - ndv, 3.0);
+      c += frame.skyHorizon.rgb * clearcoat * (0.14 + 0.86 * max(n.y, 0.0));
     }
     vec3 pe = palette.entries[(mat & 63) * 3 + 1].rgb;
     c += pe * emisScale * 2.2;

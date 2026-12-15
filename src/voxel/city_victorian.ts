@@ -553,6 +553,20 @@ class VictorianBuilder {
         }
       }
     }
+    // Projecting pilasters and recessed spandrel panels on the upper street.
+    if (this.spec.street === 'california' && this.spec.zMin >= 44) {
+      for (let floor = 0; floor < 2; floor++) {
+        const base = this.slabTops[floor];
+        for (let u = lo(P); u < hi(P); u++) {
+          const end = u === lo(P) || u === hi(P) - 1;
+          if (end) for (let j = base + 4; j <= base + 13; j++) this.put(u, S - P - 1, j, trim);
+          for (let j = base + 13; j <= base + 14; j++) this.put(u, S - P - 1, j, j === base + 13 ? trim : this.accent);
+          this.put(u, S - P - 2, base + 14, trim);
+          this.put(u, S - P - 1, base + 1, end ? trim : this.accent);
+          this.put(u, S - P - 1, base + 2, trim);
+        }
+      }
+    }
     // Protruding sills around the bay outline.
     for (let floor = 0; floor < 2; floor++) {
       const jSill = this.slabTops[floor] + 3;

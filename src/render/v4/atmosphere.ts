@@ -100,7 +100,7 @@ fn skyView(@builtin(global_invocation_id) id: vec3<u32>) {
   let halo = smoothstep(0.58, 0.96, cosAngle);
   let warmFill = frame.skyZenith.rgb * 0.70 + frame.skyHorizon.rgb * (0.36 + halo * 0.56);
   let horizonFill = mix(frame.skyZenith.rgb * 0.38, warmFill, golden);
-  let sky = daylight * (1.0 + 0.18 * golden) + marine + horizonFill;
+  let sky = (daylight * (1.0 + 0.18 * golden) + marine + horizonFill) * mix(vec3<f32>(1.0), vec3<f32>(1.08, 1.0, 0.83), golden * halo);
   textureStore(outputLut, id.xy, vec4<f32>(sky, 1.0));
 }
 `;
@@ -137,7 +137,7 @@ fn integrate(@builtin(global_invocation_id) id: vec3<u32>) {
   let azimuth = dot(normalize(direction.xz + vec2<f32>(1e-7)), normalize(sun.xz));
   let viewSky = textureSampleLevel(sky, lutSampler, vec2<f32>(azimuth * 0.5 + 0.5, sqrt(max(0.0, direction.y))), 0.0).rgb;
   let diffuse = textureSampleLevel(multiple, lutSampler, vec2<f32>(sqrt(sun.y), 0.0), 0.0).rgb;
-  let ambient = frame.fogColor.rgb * 0.60 + min(viewSky, vec3<f32>(3.0)) * 0.22 + diffuse * 2.2;
+  let ambient = frame.fogColor.rgb * 0.74 + min(viewSky, vec3<f32>(3.0)) * 0.20 + diffuse * 2.2;
   let phase = 0.58 + 0.42 * angularPhase(dot(direction, sun), 0.63);
   let shaft = frame.sunColor.rgb * frame.sunDir.w * phase * frame.fogParams.y * 0.105;
   let jitter = fract(52.9829189 * fract(dot(vec2<f32>(id.xy), vec2<f32>(0.06711, 0.005837))) + frame.frameInfo.x * 0.61803);
@@ -150,7 +150,7 @@ fn integrate(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = frame.camPos.xyz + direction * mix(last, distanceM, jitter);
     let lit = sunVisibility(p);
     let sea = 1.0 - smoothstep(-88.0, 30.0, p.z);
-    let density = frame.fogColor.a * exp(-max(p.y, 0.0) * frame.fogParams.x) * (0.60 + 2.45 * sea);
+    let density = frame.fogColor.a * exp(-max(p.y, 0.0) * frame.fogParams.x) * (0.52 + 3.06 * sea);
     var dust = 0.0;
     for (var e = 0; e < i32(frame.frameInfo.z); e++) {
       let a = frame.explosions[2 * e];

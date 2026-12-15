@@ -1,5 +1,5 @@
 /**
- * Cybercab hero volume at 5 cm voxels.
+ * Cybercab volume at 5 cm for traffic or 2.5 cm for the foreground finish.
  *
  * Canon dimensions (manufacturer rider guide, research/references/cybercab_and_sf): overall width
  * 1,754 mm, overall height 1,408 mm, ground clearance 144 mm, step-in height 414 mm. Length is
@@ -30,13 +30,7 @@ export const CYBERCAB_WHEEL_RADIUS_M = 0.35;
 export const CYBERCAB_REAR_AXLE_Z_M = 0.72;
 export const CYBERCAB_FRONT_AXLE_Z_M = 3.47;
 
-const S = CYBERCAB_VOXEL_SIZE_M;
 const L = CYBERCAB_LENGTH_M;
-const GRID_X = 35; // 1.75 m (overall width 1.754 m)
-const GRID_Y = 28; // 1.40 m (overall height 1.408 m)
-const GRID_Z = 85; // 4.25 m
-const X0 = -(GRID_X * S) / 2;
-
 const MID_HALF_WIDTH = 0.83;
 const FLARE_HALF_WIDTH = CYBERCAB_WIDTH_M / 2;
 const ARCH_RADIUS = 0.405;
@@ -177,15 +171,19 @@ function inArchCut(ax: number, y: number, z: number): boolean {
   return ax > ARCH_INNER_X && archDistance(y, z) < ARCH_RADIUS;
 }
 
-const index = (i: number, j: number, k: number): number => i + GRID_X * (j + GRID_Y * k);
-
 export interface CybercabBuild {
   volume: VoxelVolume;
   /** Bottom centre at the tyre contact plane, local voxel units. */
   pivot: Vec3;
 }
 
-export function buildCybercabVolume(): CybercabBuild {
+export function buildCybercabVolume(voxelSize = CYBERCAB_VOXEL_SIZE_M): CybercabBuild {
+  const S = voxelSize;
+  const GRID_X = Math.round(CYBERCAB_WIDTH_M / S);
+  const GRID_Y = Math.round(CYBERCAB_HEIGHT_M / S);
+  const GRID_Z = Math.round(L / S);
+  const X0 = -(GRID_X * S) / 2;
+  const index = (i: number, j: number, k: number) => i + GRID_X * (j + GRID_Y * k);
   const n = GRID_X * GRID_Y * GRID_Z;
   const solid = new Uint8Array(n);
   const cx = (i: number): number => X0 + (i + 0.5) * S;
@@ -243,7 +241,7 @@ export function buildCybercabVolume(): CybercabBuild {
         nx /= nl;
         ny /= nl;
         nz /= nl;
-        data[id] = classifySkin(cx(i), cy(j), cz(k), nx, ny, nz);
+        data[id] = classifySkin(cx(i), cy(j), cz(k), nx, ny, nz, S);
       }
 
   // 4. Door seams: one-voxel grooves in the outer skin layer (single long door per side).
@@ -255,7 +253,7 @@ export function buildCybercabVolume(): CybercabBuild {
         const x = cx(i), y = cy(j), z = cz(k);
         const outward = x > 0 ? 1 : -1;
         if (at(solid, i + outward, j, k)) continue; // only the outermost lateral layer
-        if (isDoorSeam(y, z)) data[id] = 0;
+        if (isDoorSeam(y, z, S)) data[id] = 0;
       }
 
   // 5. Cabin interior: floor pan, dash and two forward-facing seats (hidden until carved).
@@ -288,7 +286,10 @@ export function buildCybercabVolume(): CybercabBuild {
           if (ax >= TYRE_INNER_X) {
             if (outerColumn) {
               if (d < 0.065) m = VoxelMat.MetalGunmetal;
-              else if (d < 0.27) m = VoxelMat.CybercabGold;
+              else if (d < 0.235) {
+                const spoke = Math.cos(8 * Math.atan2(y - r, z - axleZ) + d * 3.0);
+                m = spoke > 0.15 ? VoxelMat.CybercabGold : VoxelMat.MetalGunmetal;
+              } else if (d < 0.265) m = VoxelMat.MetalGunmetal;
               else if (d < r - 0.02) m = VoxelMat.DummyBlack;
             } else if (ax >= TYRE_INNER_X + S || d < r - 0.01) {
               m = d < 0.27 && ax > FLARE_HALF_WIDTH - 2 * S ? VoxelMat.MetalGunmetal : VoxelMat.DummyBlack;
@@ -302,7 +303,7 @@ export function buildCybercabVolume(): CybercabBuild {
   return { volume, pivot: [GRID_X / 2, 0, GRID_Z / 2] };
 }
 
-function isDoorSeam(y: number, z: number): boolean {
+function isDoorSeam(y: number, z: number, S: number): boolean {
   const belt = BELT.at(z);
   const front = 3.02;
   const rear = 1.47 + 0.22 * (y - 0.3);
@@ -312,7 +313,7 @@ function isDoorSeam(y: number, z: number): boolean {
   return y < 0.38 && z > rear && z < front;
 }
 
-function classifySkin(x: number, y: number, z: number, nx: number, ny: number, nz: number): number {
+function classifySkin(x: number, y: number, z: number, nx: number, ny: number, nz: number, S: number): number {
   const ax = Math.abs(x);
   const top = topAt(ax, z);
   const belt = BELT.at(z);

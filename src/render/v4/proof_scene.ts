@@ -25,6 +25,7 @@ import {
   type HeroVoxelAsset,
   type ViewmodelWeaponId,
 } from '../../voxel/assets';
+import { buildFirstPersonHands } from '../../voxel/assets_hands';
 import { Sculptor } from '../../voxel/sculpt';
 import { VoxelWorld, WORLD_ORIGIN } from '../../voxel/world';
 import type { ProofScene } from './proof_entry';
@@ -182,6 +183,8 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
   renderer.setOverheadWires(layout.overheadWires);
 
   const cab = buildCybercabAsset();
+  const silver = buildCybercabAsset('silver');
+  const hands = buildFirstPersonHands();
   const cableCar = buildCableCarAsset();
   const dummyParts = buildCrashTestDummyParts();
   const weaponIds: ViewmodelWeaponId[] = ['rocket_launcher', 'structural_winch', 'gravity_sling', 'portal_projector'];
@@ -192,7 +195,8 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
   const traffic: Array<{ id: number; position: Vec3 }> = [];
   const addTraffic = (asset: HeroVoxelAsset, position: Vec3, rotation: Quat) =>
     traffic.push({ id: renderer.addVoxelEntity(asset.volume, { pivot: asset.pivot, position, rotation }), position });
-  for (const pose of [...layout.placements.cybercabsParked, ...layout.placements.cybercabsDriving]) addTraffic(cab, pose.position, poseRotation(pose));
+  for (const pose of layout.placements.cybercabsParked) addTraffic(pose.position[2] > 55 ? silver : cab, pose.position, poseRotation(pose));
+  for (const pose of layout.placements.cybercabsDriving) addTraffic(cab, pose.position, poseRotation(pose));
   for (const pose of layout.placements.cableCars) addTraffic(cableCar, pose.position, poseRotation(pose));
   for (const [x, z, yaw] of [
     [-6, -91.6, Math.PI / 2],
@@ -249,7 +253,7 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
   const equipViewmodel = (on: boolean) => {
     // Camera space: +x right, +y up, -z forward. Yaw PI turns the +Z muzzle forward; a few degrees
     // of extra yaw/pitch aim it at screen centre from the lower right (visdev_1 framing).
-    if (on) renderer.setViewmodel(launcher.volume, launcher.pivot, [0.34, -0.47, -0.96], quatMultiply(ry(Math.PI + deg(8)), rx(deg(-6))));
+    if (on) renderer.setViewmodel(launcher.volume, launcher.pivot, [0.49, -0.59, -0.92], quatMultiply(ry(Math.PI + deg(11)), rx(deg(-8.5))), hands);
     else renderer.setViewmodel(null);
   };
   const resetShot = (r: RumbleV4Renderer, phase: number, viewmodel: boolean) => {

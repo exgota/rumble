@@ -8,6 +8,7 @@
  */
 import { VOXEL_SIZE_M, type DynamicVoxelIslandDesc, type Quat, type Vec3, type VoxelCarveBeamOp, type VoxelCarveSphereOp } from '../../shared/v4_protocol';
 import { VOXEL_MATERIAL_MASK, assertWarmEmissivePalette, buildGpuPalette, materialSpec } from '../../voxel/materials';
+import type { HeroVoxelAsset } from '../../voxel/assets';
 import type { CityStream } from '../../voxel/city_stream';
 import { MeshScheduler, type MeshQueueStats } from '../../voxel/mesh_scheduler';
 import { REGION_COUNT, WorldMeshCache, meshVolume } from '../../voxel/mesher';
@@ -86,12 +87,17 @@ export interface VoxelEntityOptions {
   ballistic?: boolean;
 }
 
-interface EntityRecord {
-  id: number;
-  volume: VoxelVolume;
+interface SharedGeometry {
   meshId: number;
   heapOffset: number;
   heapBytes: number;
+  references: number;
+}
+
+interface EntityRecord {
+  id: number;
+  volume: VoxelVolume;
+  geometry: SharedGeometry;
   pivot: Vec3;
   position: Vec3;
   rotation: Quat;
@@ -191,7 +197,8 @@ export class RumbleV4Renderer {
   private readonly entities = new Map<number, EntityRecord>();
   private nextEntityId = 1;
   private nextMeshId = 1;
-  private heap = new Uint8Array(8 * 1024 * 1024);
+  private readonly geometry = new Map<VoxelVolume, SharedGeometry>();
+  private heap = new Uint8Array(1024 * 1024);
   private heapUsed = 0;
   private heapDirtyStart = Number.POSITIVE_INFINITY;
   private heapDirtyEnd = 0;
@@ -242,7 +249,7 @@ export class RumbleV4Renderer {
     visibleRegions: 0,
     entitiesOverBudget: 0,
   };
-  private viewmodelId: number | null = null;
+  private readonly viewmodelIds = new Set<number>();
 
   private constructor(canvas: HTMLCanvasElement, backend: RenderBackend, options: RumbleV4RendererOptions) {
     this.canvas = canvas;
@@ -526,12 +533,12 @@ export class RumbleV4Renderer {
     if (aligned + bytes > this.heap.length) {
       // Compact live entities into a (possibly larger) heap.
       let live = 0;
-      for (const e of this.entities.values()) live += (e.heapBytes + 3) & ~3;
+      for (const e of this.geometry.values()) live += (e.heapBytes + 3) & ~3;
       let capacity = this.heap.length;
       while (live + bytes > capacity * 0.75) capacity *= 2;
       const next = new Uint8Array(capacity);
       let cursor = 0;
-      for (const e of this.entities.values()) {
+      for (const e of this.geometry.values()) {
         next.set(this.heap.subarray(e.heapOffset, e.heapOffset + e.heapBytes), cursor);
         e.heapOffset = cursor;
         cursor = (cursor + e.heapBytes + 3) & ~3;
@@ -547,22 +554,27 @@ export class RumbleV4Renderer {
 
   addVoxelEntity(volume: VoxelVolume, options: VoxelEntityOptions = {}): number {
     const id = this.nextEntityId++;
-    const bytes = volume.data.length;
-    const offset = this.allocateHeap(bytes);
-    this.heap.set(volume.data, offset);
-    this.heapDirtyStart = Math.min(this.heapDirtyStart, offset);
-    this.heapDirtyEnd = Math.max(this.heapDirtyEnd, offset + bytes);
-    const meshId = this.nextMeshId++;
-    this.backend.setEntityMesh(meshId, meshVolume(volume));
+    // Vehicle and articulated part instances often share the same immutable
+    // volume. Their transforms differ, but only one mesh and voxel copy is needed.
+    let geometry = this.geometry.get(volume);
+    if (!geometry) {
+      const bytes = volume.data.length;
+      const offset = this.allocateHeap(bytes);
+      this.heap.set(volume.data, offset);
+      this.heapDirtyStart = Math.min(this.heapDirtyStart, offset);
+      this.heapDirtyEnd = Math.max(this.heapDirtyEnd, offset + bytes);
+      geometry = { meshId: this.nextMeshId++, heapOffset: offset, heapBytes: bytes, references: 0 };
+      this.geometry.set(volume, geometry);
+      this.backend.setEntityMesh(geometry.meshId, meshVolume(volume));
+    }
+    geometry.references++;
     let flags = 0;
     if (options.castsShadow !== false && !options.viewmodel) flags |= ENTITY_FLAG_CASTS;
     if (options.viewmodel) flags |= ENTITY_FLAG_VIEWMODEL;
     this.entities.set(id, {
       id,
       volume,
-      meshId,
-      heapOffset: offset,
-      heapBytes: bytes,
+      geometry,
       pivot: options.pivot ?? [volume.sx / 2, 0, volume.sz / 2],
       position: options.position ?? [0, 0, 0],
       rotation: options.rotation ?? [0, 0, 0, 1],
@@ -611,21 +623,28 @@ export class RumbleV4Renderer {
   removeEntity(id: number): void {
     const e = this.entities.get(id);
     if (!e) return;
-    this.backend.deleteEntityMesh(e.meshId);
+    if (--e.geometry.references === 0) {
+      this.backend.deleteEntityMesh(e.geometry.meshId);
+      this.geometry.delete(e.volume);
+    }
     this.entities.delete(id);
-    if (this.viewmodelId === id) this.viewmodelId = null;
+    this.viewmodelIds.delete(id);
   }
 
   /** First-person viewmodel: camera-space offset (x right, y up, z back) and rotation. */
-  setViewmodel(volume: VoxelVolume | null, pivot: Vec3 = [0, 0, 0], cameraOffset: Vec3 = [0.3, -0.28, -0.62], cameraRotation: Quat = [0, 0, 0, 1]): void {
-    if (this.viewmodelId !== null) this.removeEntity(this.viewmodelId);
-    this.viewmodelId = null;
+  setViewmodel(volume: VoxelVolume | null, pivot: Vec3 = [0, 0, 0], cameraOffset: Vec3 = [0.3, -0.28, -0.62],
+    cameraRotation: Quat = [0, 0, 0, 1], hands?: HeroVoxelAsset): void {
+    for (const id of this.viewmodelIds) this.removeEntity(id);
     if (!volume) return;
-    const id = this.addVoxelEntity(volume, { pivot, viewmodel: true });
-    const e = this.entities.get(id)!;
-    e.viewOffset = cameraOffset;
-    e.viewRotation = cameraRotation;
-    this.viewmodelId = id;
+    const attach = (shape: VoxelVolume, origin: Vec3) => {
+      const id = this.addVoxelEntity(shape, { pivot: origin, viewmodel: true });
+      const e = this.entities.get(id)!;
+      e.viewOffset = cameraOffset;
+      e.viewRotation = cameraRotation;
+      this.viewmodelIds.add(id);
+    };
+    attach(volume, pivot);
+    if (hands) attach(hands.volume, hands.pivot);
   }
 
   // ---------------------------------------------------------------- effects
@@ -958,7 +977,7 @@ export class RumbleV4Renderer {
       u32[base + 32] = e.volume.sx;
       u32[base + 33] = e.volume.sy;
       u32[base + 34] = e.volume.sz;
-      u32[base + 35] = e.heapOffset;
+      u32[base + 35] = e.geometry.heapOffset;
       let min: Vec3 = [Infinity, Infinity, Infinity];
       let max: Vec3 = [-Infinity, -Infinity, -Infinity];
       for (let c = 0; c < 8; c++) {
@@ -969,7 +988,7 @@ export class RumbleV4Renderer {
       f32.set([...min, e.flags], base + 36);
       f32.set([...max, e.volume.voxelSizeM], base + 40);
       if ((e.flags & ENTITY_FLAG_CASTS) !== 0) this.bins.insert(row, min, max);
-      draws.push({ meshId: e.meshId, tableIndex: row, castsShadowMap: (e.flags & ENTITY_FLAG_CASTS) !== 0 });
+      draws.push({ meshId: e.geometry.meshId, tableIndex: row, castsShadowMap: (e.flags & ENTITY_FLAG_CASTS) !== 0 });
       row++;
     }
     this.frame[FRAME.frameInfo + 1] = row;

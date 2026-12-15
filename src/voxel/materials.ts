@@ -32,14 +32,25 @@ export const enum SurfaceFlag {
   Timber = 64,
 }
 
-export interface VoxelMaterialRenderSpec extends VoxelMaterialSpec {
+/** Local appearances for view-space art and the silver traffic finish. They
+ * are never written to world occupancy or networked destruction payloads. */
+export const enum Appearance {
+  Skin = 35,
+  Finger = 36,
+  Canvas = 37,
+  Cuff = 38,
+  Silver = 39,
+}
+
+export interface VoxelMaterialRenderSpec extends Omit<VoxelMaterialSpec, 'id'> {
+  id: number;
   flags: number;
   /** Emissive tint (sRGB 0..255). Warm only. Defaults to rgb. */
   emissiveRgb?: [number, number, number];
 }
 
 const M = (
-  id: VoxelMat,
+  id: number,
   name: string,
   rgb: [number, number, number],
   roughness: number,
@@ -61,13 +72,13 @@ export const VOXEL_MATERIALS: readonly VoxelMaterialRenderSpec[] = [
   M(VoxelMat.LaneYellow, 'Lane Yellow', [212, 166, 50], 0.7, 0, 0, 2.2, 2300, SurfaceFlag.Ground),
   M(VoxelMat.BrickRed, 'Brick Red', [146, 66, 48], 0.88, 0, 0, 1.6, 1900, SurfaceFlag.Brick),
   M(VoxelMat.BrickWarm, 'Brick Warm', [178, 106, 74], 0.88, 0, 0, 1.6, 1900, SurfaceFlag.Brick),
-  M(VoxelMat.PlasterMint, 'Plaster Mint', [138, 180, 150], 0.82, 0, 0, 0.55, 1100, SurfaceFlag.Siding),
+  M(VoxelMat.PlasterMint, 'Plaster Mint', [116, 170, 149], 0.82, 0, 0, 0.55, 1100, SurfaceFlag.Siding),
   M(VoxelMat.PlasterTerracotta, 'Plaster Terracotta', [196, 112, 80], 0.82, 0, 0, 0.55, 1100, SurfaceFlag.Siding),
   M(VoxelMat.PlasterOchre, 'Plaster Ochre', [214, 168, 92], 0.82, 0, 0, 0.55, 1100, SurfaceFlag.Siding),
   M(VoxelMat.PlasterCream, 'Plaster Cream', [230, 214, 182], 0.84, 0, 0, 0.55, 1100, SurfaceFlag.Siding),
   M(VoxelMat.PlasterSlate, 'Plaster Slate', [124, 138, 148], 0.82, 0, 0, 0.55, 1100, SurfaceFlag.Siding),
   M(VoxelMat.PlasterCoral, 'Plaster Coral', [222, 130, 112], 0.82, 0, 0, 0.55, 1100, SurfaceFlag.Siding),
-  M(VoxelMat.WoodTrim, 'Painted Wood Trim', [236, 228, 210], 0.7, 0, 0, 0.9, 650),
+  M(VoxelMat.WoodTrim, 'Painted Wood Trim', [229, 217, 194], 0.7, 0, 0, 0.9, 650),
   M(VoxelMat.WoodStud, 'Timber Stud', [184, 140, 90], 0.78, 0, 0, 2.4, 520, SurfaceFlag.Timber),
   M(VoxelMat.WoodPlank, 'Wood Plank', [126, 86, 54], 0.74, 0, 0, 1.4, 600, SurfaceFlag.Timber),
   M(VoxelMat.GlassDark, 'Glass Dark', [30, 34, 36], 0.06, 0, 0, 0.2, 2500, SurfaceFlag.Glass),
@@ -75,7 +86,7 @@ export const VOXEL_MATERIALS: readonly VoxelMaterialRenderSpec[] = [
   M(VoxelMat.RoofSlate, 'Roof Slate', [80, 76, 80], 0.78, 0, 0, 1.2, 2000),
   M(VoxelMat.TransamericaStone, 'Transamerica Quartz', [226, 222, 212], 0.66, 0, 0, 3.5, 2400),
   M(VoxelMat.TransamericaGlass, 'Transamerica Glass', [52, 56, 58], 0.08, 0, 0, 0.4, 2500, SurfaceFlag.Glass),
-  M(VoxelMat.CableCarVermilion, 'Cable Car Vermilion', [178, 40, 28], 0.42, 0, 0, 1.6, 700),
+  M(VoxelMat.CableCarVermilion, 'Cable Car Vermilion', [196, 37, 21], 0.42, 0, 0, 1.6, 700),
   M(VoxelMat.CableCarCream, 'Cable Car Cream', [236, 222, 192], 0.5, 0, 0, 1.6, 700),
   M(VoxelMat.CybercabGold, 'Cybercab Champagne Gold', [214, 190, 151], 0.28, 0.54, 0, 3.0, 2700),
   M(VoxelMat.CybercabGlass, 'Cybercab Glass', [20, 22, 24], 0.04, 0, 0, 0.6, 2500, SurfaceFlag.Glass),
@@ -88,6 +99,11 @@ export const VOXEL_MATERIALS: readonly VoxelMaterialRenderSpec[] = [
   M(VoxelMat.MetalBrass, 'Weathered Brass', [178, 136, 70], 0.36, 1, 0, 3.0, 8500),
   M(VoxelMat.EmberAmber, 'Ember Amber', [232, 132, 45], 0.5, 0, 1.5, 0.3, 900, 0, [255, 128, 36]),
   M(VoxelMat.WaterBay, 'Bay Water', [30, 52, 56], 0.04, 0, 0, 0.0, 1000, SurfaceFlag.Wet),
+  M(Appearance.Skin, 'Hand', [191, 131, 102], 0.62, 0, 0, 0, 0),
+  M(Appearance.Finger, 'Knuckle', [175, 111, 84], 0.64, 0, 0, 0, 0),
+  M(Appearance.Canvas, 'Cotton Canvas', [70, 65, 52], 0.86, 0, 0, 0, 0),
+  M(Appearance.Cuff, 'Ribbed Cuff', [42, 39, 34], 0.92, 0, 0, 0, 0),
+  M(Appearance.Silver, 'Cybercab Silver', [222, 220, 215], 0.24, 0.24, 0, 3, 2700),
 ];
 
 export function materialOf(voxel: number): VoxelMat {
