@@ -1,18 +1,14 @@
 import {
   CityBuilder,
   air,
-  black,
-  brass,
   brick,
   clay,
   coral,
   cream,
   glass,
-  iron,
   mint,
   oak,
   ochre,
-  red,
   slate,
   terracotta,
   tile,
@@ -21,8 +17,8 @@ import {
   warm,
 } from './city_construction';
 import { snap, street, type Parcel } from './city_survey';
-import { lounge, rug, table } from './city_furniture';
 import { paintedFront } from './fine_facades';
+import { victorianHouse } from './fine_nob_chinatown';
 
 export const paints = [mint, coral, ochre, slate, cream, terracotta, mint, ochre, cream, coral, slate, mint, terracotta, cream, ochre];
 
@@ -35,6 +31,8 @@ export function victorian(b: CityBuilder, lot: Parcel) {
   for (let level = 0; level <= floors; level++) {
     const y = base + 4 * level;
     b.floor({ ...lot, south: front }, level, level === floors ? tile : oak);
+    // The fine ceiling replaces the joists inside the walls; the slab and edge beams stay.
+    if (level > 0) b.box(x + 0.4, y - 0.4, z + 0.4, east - 0.4, y - 0.2, front - 0.4, air);
     if (level > 0) b.stairs(x + 0.6, y - 4, z + 3.6, oak, true);
     if (level === floors) break;
     for (let i = x + 0.4; i < east - 0.3; i += 1.6) b.box(i, y - 0.2, z, i + 0.2, y, front, walnut);
@@ -53,27 +51,12 @@ export function victorian(b: CityBuilder, lot: Parcel) {
       b.box(x + 0.4, y, line, x + 4.2, y + 3.6, line + 0.2, cream);
       b.box(x + 5.8, y, line, east - 0.4, y + 3.6, line + 0.2, cream);
       b.box(x + 0.4, y + 2.6, line, east - 0.4, y + 3.6, line + 0.2, cream);
-      for (let j = x + 0.6; j < x + 4.2; j += 1.2) b.box(j, y, line, j + 0.2, y + 3.6, line + 0.2, trim);
     }
     // The flights terminate on opposite sides of the same landing.
     b.box(x + 0.6, y, z + 9.4, x + 4, y + 2.8, z + 9.6, air);
     // Leave a hall down the east side and open landings on each end of the stairs.
     b.box(x + 4, y, z + 4, x + 4.2, y + 3.6, z + 8, cream);
-    b.box(x + 4.2, y, z + 4, x + 4.4, y + 0.2, z + 8, walnut);
-    b.box(x + 6.2, y, z + 4.4, east - 0.4, y + 1, z + 7.8, oak);
-    b.box(x + 6, y + 1, z + 4.4, east - 0.4, y + 1.2, z + 7.8, trim);
-    b.box(x + 6.4, y + 1, z + 5, east - 0.6, y + 1.2, z + 6, iron);
-    b.box(x + 6.4, y + 2, z + 5, east - 0.4, y + 3, z + 7.4, walnut);
-    table(b, x + 5.2, y, z + 1.8, 2);
-    const hearth = east - 1.6;
-    b.box(hearth - 1, y, z + 9.6, hearth + 1, y + 3.6, z + 10.2, brick);
-    b.box(hearth - 0.6, y, z + 10, hearth + 0.6, y + 1, z + 10.4, black);
-    b.box(hearth - 1.2, y + 1.2, z + 9.6, hearth + 1.2, y + 1.4, z + 10.6, trim);
-    b.post(hearth, y + 1.4, z + 10.2, y + 1.8, 0.4, brass);
-    const parlor = x + 1.4;
-    rug(b, parlor, y, front - 1.8, 3.2, 1.6, id % 2 ? slate : red);
-    if (front - z > 13 || level > 0) lounge(b, x + 1, y, z + 0.4, accent);
-    else b.box(x + 0.6, y, z + 1, x + 1, y + 2.2, z + 3, oak);
+    // Kitchen, dining, parlour, hearth and stair woodwork are fine templates (`victorianHouse`).
     // Cornice and posts return into the side walls, supporting the fine front.
     b.box(x, y + 3.6, front - 0.2, east, y + 4, front + 0.2, trim);
     for (const side of [x, east - 0.4]) b.box(side, y, front - 0.2, side + 0.4, y + 4, front + 0.2, trim);
@@ -89,5 +72,17 @@ export function victorian(b: CityBuilder, lot: Parcel) {
   b.railing(x + 0.4, z + 0.4, east - 0.6, z + 0.4, roof);
   b.post(x + 5.8, roof, z + 4, roof + 1.2, 0.8, clay);
   b.post(x + 5.8, roof + 1.2, z + 4, roof + 1.4, 1.2, brick);
+  // The fine stair replaces the 20 cm rails and balusters; treads, landing and newels stay.
+  for (let level = 1; level <= floors; level++) {
+    const y = base + 4 * (level - 1),
+      left = x + 0.6,
+      start = z + 3.6 + 5.8;
+    for (let i = 0; i < 10; i++)
+      for (const side of [left, left + 3.2]) {
+        const top = y + (side === left ? 0.2 + i * 0.2 : 4 - i * 0.2);
+        b.box(side, top, start - i * 0.4 - 0.4, side + 0.2, top + 1.2, start - i * 0.4, air);
+      }
+  }
   paintedFront(b, lot, body, accent);
+  victorianHouse(b, lot);
 }
