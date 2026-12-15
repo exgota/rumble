@@ -898,6 +898,19 @@ export class RumbleV4Renderer {
     return { viewProj };
   }
 
+  private inView(m: Mat4, min: Vec3, max: Vec3): boolean {
+    const x = 0.5 * (min[0] + max[0]), y = 0.5 * (min[1] + max[1]), z = 0.5 * (min[2] + max[2]);
+    const rx = 0.5 * (max[0] - min[0]), ry = 0.5 * (max[1] - min[1]), rz = 0.5 * (max[2] - min[2]);
+    const w = m[3] * x + m[7] * y + m[11] * z + m[15] + Math.abs(m[3]) * rx + Math.abs(m[7]) * ry + Math.abs(m[11]) * rz;
+    if (w <= 0) return false;
+    for (let i = 0; i < 2; i++) {
+      const projected = m[i] * x + m[i + 4] * y + m[i + 8] * z + m[i + 12];
+      const extent = Math.abs(m[i]) * rx + Math.abs(m[i + 4]) * ry + Math.abs(m[i + 8]) * rz;
+      if (Math.abs(projected) > w + extent) return false;
+    }
+    return true;
+  }
+
   private frustumRegions(viewProj: Mat4): number[] {
     // Planes from the combined matrix (reversed-Z: near plane z <= w, far at infinity).
     const m = viewProj;
@@ -988,7 +1001,7 @@ export class RumbleV4Renderer {
       f32.set([...min, e.flags], base + 36);
       f32.set([...max, e.volume.voxelSizeM], base + 40);
       if ((e.flags & ENTITY_FLAG_CASTS) !== 0) this.bins.insert(row, min, max);
-      draws.push({ meshId: e.geometry.meshId, tableIndex: row, castsShadowMap: (e.flags & ENTITY_FLAG_CASTS) !== 0 });
+      draws.push({ meshId: e.geometry.meshId, tableIndex: row, castsShadowMap: (e.flags & ENTITY_FLAG_CASTS) !== 0, visible: this.inView(viewProj, min, max) });
       row++;
     }
     this.frame[FRAME.frameInfo + 1] = row;

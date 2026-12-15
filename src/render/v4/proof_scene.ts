@@ -253,7 +253,7 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
   const equipViewmodel = (on: boolean) => {
     // Camera space: +x right, +y up, -z forward. Yaw PI turns the +Z muzzle forward; a few degrees
     // of extra yaw/pitch aim it at screen centre from the lower right (visdev_1 framing).
-    if (on) renderer.setViewmodel(launcher.volume, launcher.pivot, [0.49, -0.59, -0.92], quatMultiply(ry(Math.PI + deg(11)), rx(deg(-8.5))), hands);
+    if (on) renderer.setViewmodel(launcher.volume, launcher.pivot, [0.48, -0.619, -0.98], quatMultiply(ry(Math.PI + deg(9.5)), rx(deg(-8.0))), hands);
     else renderer.setViewmodel(null);
   };
   const resetShot = (r: RumbleV4Renderer, phase: number, viewmodel: boolean) => {

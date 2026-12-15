@@ -150,7 +150,8 @@ fn integrate(@builtin(global_invocation_id) id: vec3<u32>) {
     let p = frame.camPos.xyz + direction * mix(last, distanceM, jitter);
     let lit = sunVisibility(p);
     let sea = 1.0 - smoothstep(-88.0, 30.0, p.z);
-    let density = frame.fogColor.a * exp(-max(p.y, 0.0) * frame.fogParams.x) * (0.52 + 3.06 * sea);
+    let marine = sea * smoothstep(10.0, 78.0, distanceM);
+    let density = frame.fogColor.a * exp(-max(p.y, 0.0) * frame.fogParams.x) * (0.52 + 3.06 * marine);
     var dust = 0.0;
     for (var e = 0; e < i32(frame.frameInfo.z); e++) {
       let a = frame.explosions[2 * e];

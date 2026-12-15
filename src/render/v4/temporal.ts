@@ -22,7 +22,7 @@ fn fromYCoCg(c: vec3<f32>) -> vec3<f32> {
 }
 
 // Catmull-Rom history reconstruction. Each central pair of weights is positive
-// and can use one hardware bilinear sample, reducing a 4x4 kernel to nine taps.
+// and uses one bilinear sample. Drop the small diagonal terms and renormalize.
 fn sampleHistory(uv: vec2<f32>) -> vec3<f32> {
   let position = uv * frame.outputSize.xy;
   let base = floor(position - 0.5) + 0.5;
@@ -32,16 +32,16 @@ fn sampleHistory(uv: vec2<f32>) -> vec3<f32> {
   let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
   let w3 = f * f * (0.5 * f - 0.5);
   let center = base + w2 / (w1 + w2);
-  let offsets = array<vec2<f32>, 3>(base - 1.0, center, base + 2.0);
-  let weight = array<vec2<f32>, 3>(w0, w1 + w2, w3);
-  var color = vec3<f32>(0.0);
-  for (var y = 0; y < 3; y++) {
-    for (var x = 0; x < 3; x++) {
-      let tap = vec2<f32>(offsets[x].x, offsets[y].y) * frame.outputSize.zw;
-      color += textureSampleLevel(history, linearSampler, tap, 0.0).rgb * (weight[x].x * weight[y].y);
-    }
-  }
-  return color;
+  let middle = w1 + w2;
+  let scale = frame.outputSize.zw;
+  let weights = vec4<f32>(w0.x * middle.y, w3.x * middle.y, w0.y * middle.x, w3.y * middle.x);
+  let centerWeight = middle.x * middle.y;
+  var c = textureSampleLevel(history, linearSampler, center * scale, 0.0).rgb * centerWeight;
+  c += textureSampleLevel(history, linearSampler, vec2<f32>(base.x - 1.0, center.y) * scale, 0.0).rgb * weights.x;
+  c += textureSampleLevel(history, linearSampler, vec2<f32>(base.x + 2.0, center.y) * scale, 0.0).rgb * weights.y;
+  c += textureSampleLevel(history, linearSampler, vec2<f32>(center.x, base.y - 1.0) * scale, 0.0).rgb * weights.z;
+  c += textureSampleLevel(history, linearSampler, vec2<f32>(center.x, base.y + 2.0) * scale, 0.0).rgb * weights.w;
+  return c / (centerWeight + dot(weights, vec4<f32>(1.0)));
 }
 
 @fragment

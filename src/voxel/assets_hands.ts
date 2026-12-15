@@ -14,12 +14,12 @@ export function buildFirstPersonHands(): HeroVoxelAsset {
     model.add(capsuleShape(elbow, point(0.74), 0.080), Appearance.Canvas);
     model.add(capsuleShape(point(0.67), point(0.79), 0.084), Appearance.Cuff);
     model.add(capsuleShape(point(0.78), point(0.85), 0.072), Appearance.Canvas);
-    model.add(capsuleShape(point(0.84), wrist, 0.060), Appearance.Skin);
+    model.add(capsuleShape(point(0.84), wrist, 0.071), Appearance.Skin);
   };
 
   sleeve([0.414, -0.269, 0.215], [0.131, -0.123, 0.322]);
   sleeve([-0.23, -0.21, -0.24], [-0.070, -0.066, -0.064]);
-  model.add(capsuleShape([0.131, -0.123, 0.322], [0.055, -0.067, 0.398], 0.063), Appearance.Skin);
+  model.add(capsuleShape([0.131, -0.123, 0.322], [0.055, -0.067, 0.398], 0.072), Appearance.Skin);
   for (const side of [1, -1]) {
     const z = side === 1 ? 0.442 : 0.006;
     const y = side === 1 ? -0.041 : 0.00;

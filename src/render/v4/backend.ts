@@ -14,7 +14,7 @@ export interface FrameSubmission {
   entityCount: number;
   entityBins: Uint32Array;
   /** Raster draws: entity mesh id + its row in the entity table. */
-  entityDraws: Array<{ meshId: number; tableIndex: number; castsShadowMap: boolean }>;
+  entityDraws: Array<{ meshId: number; tableIndex: number; castsShadowMap: boolean; visible: boolean }>;
   /** Region indices to rasterise in the G-buffer pass (frustum culled). */
   visibleRegions: number[];
   /** Region indices for the sun shadow map pass. */

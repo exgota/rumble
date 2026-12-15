@@ -788,6 +788,7 @@ export class WebGpuBackend implements RenderBackend {
     gpass.setIndexBuffer(this.indexBuffer, 'uint32');
     gpass.setPipeline(this.pipelines.entity);
     for (const draw of s.entityDraws) {
+      if (!draw.visible) continue;
       const mesh = this.entityMeshes.get(draw.meshId);
       if (mesh) this.drawMesh(gpass, mesh, draw.tableIndex);
     }

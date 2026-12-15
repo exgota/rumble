@@ -888,6 +888,7 @@ export class WebGl2Backend implements RenderBackend {
     if (s.entityDraws.length > 0) {
       const program = this.use('entity');
       for (const draw of s.entityDraws) {
+        if (!draw.visible) continue;
         const mesh = this.entityMeshes.get(draw.meshId);
         if (!mesh) continue;
         gl.uniform1i(program.entity, draw.tableIndex);

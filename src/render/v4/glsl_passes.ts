@@ -639,7 +639,7 @@ float hgPhase(float cosT, float g) {
 }
 
 float fogDensity(vec3 p) {
-  float marine = 1.0 - smoothstep(-88.0, 30.0, p.z);
+  float marine = (1.0 - smoothstep(-88.0, 30.0, p.z)) * smoothstep(10.0, 78.0, length(p - frame.camPos.xyz));
   return frame.fogColor.a * exp(-max(p.y, 0.0) * frame.fogParams.x) * (0.60 + 2.45 * marine);
 }
 
