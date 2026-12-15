@@ -1,7 +1,8 @@
-import { CityBuilder, air, brass, brick, glass, iron, mint, oak, red, slate, smoked, steel, stone, terracotta, trim, walnut } from './city_construction';
-import { crate, planter } from './city_furniture';
+import { CityBuilder, air, brass, brick, glass, iron, mint, oak, red, slate, smoked, steel, terracotta, trim, walnut } from './city_construction';
+import { planter } from './city_furniture';
 import { masonry } from './city_blocks';
 import { links, snap, type Parcel } from './city_survey';
+import { GALLERY_COLUMNS, PIER_CRATES, PIER_DECKS, canneryDetail, onHingedLeaf, pierDetail } from './fine_bell_waterfront';
 
 export function cannery(b: CityBuilder, lot: Parcel) {
   masonry(b, lot, brick, iron);
@@ -19,43 +20,39 @@ export function cannery(b: CityBuilder, lot: Parcel) {
       const y = snap(13 + (1.4 * (i - x)) / (end - x));
       b.box(i, y - 0.4, 72, i + 0.2, y, 104, mint);
       for (const z of [72, 103.6]) b.box(i, 12.8, z, i + 0.2, y, z + 0.4, brick);
-      for (const z of [73, 79, 85, 91, 97, 103]) b.box(i, y - 0.8, z, i + 0.2, y, z + 0.4, walnut);
     }
     b.box(end - 0.2, 12.8, 72, end, 14.4, 104, smoked);
     b.box(end - 0.4, 14.2, 72, end, 14.4, 104, steel);
-    for (const z of [73, 79, 85, 91, 97, 103]) {
-      b.box(x, 12.2, z, end, 12.6, z + 0.4, iron);
-      b.beam([x, 12.4, z], [end - 0.2, 14.2, z], 0.4, oak);
-      b.beam([end - 0.2, 12.4, z], [end - 0.2, 14.2, z], 0.2, iron);
-      b.beam([end - 0.2, 12.4, z], [x + 3, 13.2, z], 0.2, iron);
-      b.post(x, 9, z, 13, 0.2, steel);
-    }
   }
+  // Catwalks, stairs and crate cores. Trusses, railings, hangers and the crates' faces are fine detail.
   for (const x of [125, 143]) {
     b.box(x, 8.4, 73, x + 2, 8.8, 103, iron);
-    for (const side of [x, x + 2]) {
-      b.railing(side, 73, side, 103, 8.8, steel);
-      for (let z = 73; z < 104; z += 6) b.post(side, 8.6, z, 12.6, 0.2, iron);
-    }
     b.stairs(x === 125 ? 125 : 142, 4.8, 75, steel);
+    // Past the stairwell the gallery stands on two columns.
+    for (const z of GALLERY_COLUMNS) b.post(x === 125 ? 126.7 : 143.3, 4.8, z, 8.4, 0.2, iron);
   }
   b.box(125, 8.4, 99, 145, 8.8, 101, iron);
-  b.railing(127, 99, 143, 99, 8.8, steel);
-  b.railing(127, 101, 143, 101, 8.8, steel);
   for (const x of [125, 143])
-    for (const z of [82, 92, 96, 100]) {
-      crate(b, x, 4.8, z);
-      if (z !== 92) crate(b, x, 6.4, z);
-    }
+    for (const z of [82, 92, 96, 100]) b.box(x, 4.8, z, x + 1.6, z === 92 ? 6.2 : 7.8, z + 1.6, oak);
+  canneryDetail(b);
 }
 
 export function piers(b: CityBuilder) {
-  for (const [x, z, east, south] of [
-    [160, 80, 182, 96],
-    [182, 76, 190, 102],
-    [160, 116, 184, 126],
-  ]) {
-    for (let a = x; a < east; a += 0.4) b.box(a, 2.4, z, a + 0.4, 2.8, south, Math.round(a * 5) % 10 ? walnut : oak);
+  for (const [x, z, east, south] of PIER_DECKS) {
+    // 20 cm planks, the size of real deck planks. Over the hinged leaves they stay the visible deck.
+    for (let a = x; a < east - 0.01; a += 0.2) {
+      const column = Math.round(a * 5);
+      const hingeLine = [166, 169.8, 173.8].some((line) => Math.abs(a - line) < 0.1);
+      if (onHingedLeaf(a + 0.1, z + 0.1) && hingeLine) {
+        b.box(a, 2.4, z, a + 0.2, 2.8, south, iron);
+        continue;
+      }
+      // Staggered 2.4 m boards in the fine deck's tones: mostly walnut, some oak, a few weathered grey.
+      for (let c = z - (column % 4) * 0.6; c < south - 0.01; c += 2.4) {
+        const tone = (column * 7 + Math.round(c * 5) * 3) % 11;
+        b.box(a, 2.4, Math.max(z, c), a + 0.2, 2.8, Math.min(south, c + 2.4), tone < 6 ? walnut : tone < 9 ? oak : slate);
+      }
+    }
     for (const side of [z, south - 0.4]) b.box(x, 2, side, east, 2.4, side + 0.4, walnut);
     for (let a = x + 2; a < east; a += 4) {
       b.box(a - 0.4, 1.8, z, a + 0.4, 2.4, south, walnut);
@@ -64,36 +61,34 @@ export function piers(b: CityBuilder) {
         b.post(a, 1.4, c, 1.8, 1, iron);
       }
     }
-    for (const c of [z + 0.4, south - 0.4])
-      for (let a = x + 1; a < east; a += 4) {
-        b.post(a, 2.8, c, 3.6, 0.4, iron);
-        b.post(a, 3.4, c, 3.6, 0.6, stone);
-      }
   }
   for (const x of [173.6, 178.4])
     for (const z of [94, 118]) {
       b.post(x, 2.8, z, 3.6, 1.4, iron);
       b.post(x, 3.6, z, 12, 0.8, terracotta);
-      b.beam([x, 3.6, z], [352 - x, 10.6, z], 0.4, terracotta);
       b.box(173, 10, z - 0.4, 179, 10.8, z + 0.4, terracotta);
       b.box(174.8, 10.4, z - 2, 177.2, 10.8, z + 2, iron);
     }
   for (const z of [89, 118]) {
     b.box(173.2, 2.8, z, 178.8, 3.2, z + 4, iron);
     for (let i = 0; i < 2; i++) b.stairs(174.2, 2.8 + i * 4, z - 1, steel);
+    // A stair post carries the upper flight from the landing.
+    b.post(177.5, 3.2, z + 0.1, 10, 0.2, iron);
   }
   b.box(174.4, 12, 103, 177.6, 12.6, 106, terracotta);
   b.post(176, 6.4, 104.6, 12.4, 0.2, iron);
   b.post(176, 6.2, 104.6, 6.6, 0.8, brass);
   b.box(173.6, 6.8, 117, 176, 9.6, 120, terracotta);
   b.box(173.6, 7.8, 117, 176, 9, 120, glass);
-  for (const [x, z] of [
-    [161, 82],
-    [180, 91],
-    [186, 87],
-    [166, 120],
-  ])
-    crate(b, x, 2.8, z);
+  for (const [x, z] of PIER_CRATES) b.box(x, 2.8, z, x + 1.6, 4.2, z + 1.6, oak);
+  // Off the hinged leaves the fine boards are the top 20 cm of the deck wherever nothing stands on it.
+  for (const [x, z, east, south] of PIER_DECKS)
+    for (let a = x; a < east - 0.01; a += 0.2)
+      for (let c = z; c < south - 0.01; c += 0.2) {
+        const i = Math.round(a * 5),
+          k = Math.round(c * 5) + 32;
+        if (!onHingedLeaf(a + 0.1, c + 0.1) && !b.world.get(i, 34, k)) b.world.set(i, 33, k, air);
+      }
   for (const [x, z] of [
     [166, 103],
     [165, 135],
@@ -111,6 +106,7 @@ export function piers(b: CityBuilder) {
     b.post(x, 0, z - 1.4, 0.6, 1.2, smoked);
     b.post(x, 0.6, z - 1.4, 0.8, 1.6, red);
   }
+  pierDetail(b);
 }
 
 /** Decks with separate four-metre truss bays and end seats. */
@@ -145,7 +141,8 @@ export function crossings(b: CityBuilder) {
     }
     for (let t = 0; t < length; t += 2) {
       for (const side of [-width / 2 + 0.1, width / 2 - 0.1]) {
-        b.beam(section(t, t % 4 ? 1.2 : 0, side), section(t + 2, t % 4 ? 0 : 1.2, side), 0.2, finish);
+        // The gantry walkway's Warren diagonals are fine detail.
+        if (style !== 'crane') b.beam(section(t, t % 4 ? 1.2 : 0, side), section(t + 2, t % 4 ? 0 : 1.2, side), 0.2, finish);
         b.beam(section(t, -0.4, side), section(t, style === 'glass' ? 2.8 : 1.2, side), 0.2, finish);
       }
       if (style === 'glass') b.beam(section(t, 2.6, -width / 2), section(t, 2.6, width / 2), 0.2, steel);

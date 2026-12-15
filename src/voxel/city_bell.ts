@@ -1,5 +1,6 @@
-import { CityBuilder, air, black, brass, concrete, cream, glass, gold, iron, mint, red, slate, steel, stone, trim, walnut } from './city_construction';
+import { CityBuilder, air, brass, concrete, cream, glass, iron, mint, red, slate, steel, stone, trim, walnut } from './city_construction';
 import { snap } from './city_survey';
+import { bellHallDetail } from './fine_bell_waterfront';
 
 export function bellHall(b: CityBuilder) {
   for (let i = 0; i < 140; i++) {
@@ -17,7 +18,7 @@ export function bellHall(b: CityBuilder) {
     }
     if (i < 3 || i >= 137) b.box(x, 5.2, front, x + 0.2, 14, back, cream);
   }
-  // The diagonal returns carry paired iron lights and a continuous projecting belt.
+  // The diagonal returns carry paired lights; the fine arcade adds their belts, sills and arches.
   for (const sx of [-1, 1])
     for (const sz of [-1, 1]) {
       for (let i = 0; i < 25; i++) {
@@ -28,8 +29,6 @@ export function bellHall(b: CityBuilder) {
           const top = y + 2.3 + Math.sqrt(Math.max(0, 1.15 ** 2 - 2 * (u - 1.1) ** 2));
           if (u >= 0.4 && u <= 1.8) b.post(x, y + 0.8, z, top, 0.4, glass);
           if (i % 6 === 0) b.post(x, y, z, y + 3.8, 0.4, stone);
-          b.post(x, y + 3.6, z, y + 4, 0.6, concrete);
-          b.post(x, y + 3.8, z, y + 4, 0.8, stone);
         }
       }
     }
@@ -83,44 +82,22 @@ export function bellHall(b: CityBuilder) {
     }
   }
   b.box(95.6, 6.8, 86, 96.4, 7.6, 90, walnut);
-  // Four enamel dials, concentric bezels, twelve brass indices and two different hands.
+  // Four stone clock walls with a brass ring. The fine clock faces cover them; falling tiers show masonry.
   for (const sign of [-1, 1])
     for (const alongZ of [false, true]) {
-      const dial = (u: number, y: number, d: number, width: number, height: number, m: number) => {
+      const wall = (u: number, y: number, d: number, height: number, m: number) => {
         const x = 96 + (alongZ ? sign * d : u),
           z = 88 + (alongZ ? u : sign * d);
-        const w = alongZ ? 0.1 : width / 2,
-          h = alongZ ? width / 2 : 0.1;
-        b.box(x - w, y, z - h, x + w, y + height, z + h, m);
+        b.box(x - 0.1, y, z - 0.1, x + 0.1, y + height, z + 0.1, m);
       };
       for (let i = -30; i < 30; i++) {
         const u = i * 0.2 + 0.1;
-        for (const d of [5.5, 5.7]) dial(u, 13.2, d, 0.2, 12, Math.abs(u) > 5 ? concrete : stone);
-        if (Math.abs(u) > 5) dial(u, 13.2, 5.9, 0.2, 12, trim);
-        for (let j = -24; j < 24; j++) {
-          const v = j * 0.2 + 0.1,
-            r = Math.hypot(u, v);
-          if (r > 4.8) continue;
-          const t = Math.atan2(u, v),
-            index = Math.abs(Math.sin(6 * t));
-          const hand = (angle: number, length: number) => r < length && Math.abs(Math.sin(t - angle)) * r < 0.16 && Math.cos(t - angle) > 0;
-          const m =
-            r > 4.5
-              ? brass
-              : r > 4.1
-                ? iron
-                : r > 3.4 && index < 0.24
-                  ? black
-                  : r < 0.4
-                    ? brass
-                    : hand(-Math.PI / 3, 2.6) || hand(Math.PI / 3, 3.6)
-                      ? black
-                      : stone;
-          dial(u, 19.2 + v - 0.1, 5.9, 0.2, 0.2, m);
-          if (m !== stone) dial(u, 19.2 + v - 0.1, 6.1, 0.2, 0.2, m);
+        for (const d of [5.5, 5.7, 5.9]) wall(u, 13.2, d, 12, Math.abs(u) > 5 ? (d > 5.8 ? trim : concrete) : stone);
+        for (let j = 0; j < 60; j++) {
+          const r = Math.hypot(u, 13.3 + j * 0.2 - 20.3);
+          if (r > 3.4 && r < 4.0) wall(u, 13.2 + j * 0.2, 5.9, 0.2, brass);
         }
       }
-      for (const y of [13.4, 14, 24.4, 25]) dial(0, y, 5.9, 12.4, 0.2, brass);
     }
   b.box(94.6, 13.2, 93.2, 97.4, 16.4, 94.4, air);
   b.box(89.6, 25, 81.6, 102.4, 25.2, 94.4, iron);
@@ -142,7 +119,6 @@ export function bellHall(b: CityBuilder) {
       }
     }
   }
-  b.post(96, 37.8, 88, 40.6, 0.4, brass);
-  b.post(96, 39.8, 88, 40.4, 0.8, gold);
-  b.post(96, 40.6, 88, 40.8, 0.2, gold);
+  b.post(96, 37.8, 88, 38.8, 0.4, brass);
+  bellHallDetail(b);
 }

@@ -79,6 +79,8 @@ export class SharedVoxelStore {
   private readonly fine = new Map<number, FineCell>();
   private readonly pristineFine = new Map<number, FineCell>();
   private readonly fineKeys = new Map<ArchitecturalDetail, number[]>();
+  /** Fine cells `clear` removed since the last settle or carve, which must check what they held. */
+  private readonly clearedFine = new Map<ArchitecturalDetail, number[]>();
 
   constructor(readonly world: VoxelWorld) {
     for (const detail of world.architecturalDetails) {
@@ -168,6 +170,9 @@ export class SharedVoxelStore {
     if (!cells.length) return;
     data = exclusiveVolume(this.world, detail).data;
     for (const index of cells) data[index] = 0;
+    const cleared = this.clearedFine.get(detail);
+    if (cleared) for (const index of cells) cleared.push(index);
+    else this.clearedFine.set(detail, cells);
     this.changedDetails.add(cell.detail);
   }
 
@@ -224,13 +229,19 @@ export class SharedVoxelStore {
 
   /** Fine craters and soot for a carve the 20 cm cells have already received. */
   finishCarve(op: VoxelCarveOp) {
-    this.refreshFine(carveArchitecturalDetails(this.world, op).changed);
+    this.refreshFine(carveArchitecturalDetails(this.world, op, this.takeClearedFine()).changed);
     if (op.kind === 'sphere' && op.strength >= 1.5) this.scorch(op.center, op.radiusM * 1.45, op.seed);
   }
 
   /** Drop fine pieces whose support was removed by a collapse rather than by a carve. */
   settle() {
-    this.refreshFine(settleArchitecturalDetails(this.world).changed);
+    this.refreshFine(settleArchitecturalDetails(this.world, this.takeClearedFine()).changed);
+  }
+
+  private takeClearedFine() {
+    const cleared = new Map(this.clearedFine);
+    this.clearedFine.clear();
+    return cleared;
   }
 
   /** Char the solid cells around a blast. Appearance only: the material is unchanged. */
@@ -281,6 +292,7 @@ export class SharedVoxelStore {
     }
     for (const [volume, cells] of this.pristineCells) volume.data.set(cells);
     this.fine.clear();
+    this.clearedFine.clear();
     for (const [key, cell] of this.pristineFine) this.fine.set(key, cell);
     primeArchitecturalDetails(this.world);
     this.removedSamples = [];
