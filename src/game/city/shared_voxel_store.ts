@@ -21,7 +21,7 @@ import { VOXEL_FLAG_SCORCHED, VOXEL_MATERIAL_MASK } from '../../voxel/materials.
 import { CHUNK_VOLUME, GRID_X, GRID_Y, GRID_Z, chunkCoordsOf, chunkIndexOf, localIndex, type VoxelWorld } from '../../voxel/world.ts';
 
 /** A cell center this far above the street still belongs to the ground layer. */
-const GROUND_TOLERANCE_M = 0.11;
+const GROUND_TOLERANCE_M = 0.001;
 /** Share of a 20 cm cell that fine cells must fill before the cell blocks players and shots. */
 const FINE_FILL_FRACTION = 0.15;
 const REMOVED_SAMPLE_LIMIT = 1500;
@@ -93,7 +93,7 @@ export class SharedVoxelStore {
   material(i: number, j: number, k: number): number {
     const raw = this.world.get(i, j, k);
     const material = raw ? simulationMaterial(raw) : (this.fine.get(cellKey(i, j, k))?.material ?? VoxelMat.Air);
-    return material !== VoxelMat.Air && this.isGround(i, j, k) ? VoxelMat.Air : material;
+    return material === VoxelMat.WaterBay || material !== VoxelMat.Air && this.isGround(i, j, k) ? VoxelMat.Air : material;
   }
 
   /** What the simulation saw before anything was destroyed. */
@@ -103,7 +103,7 @@ export class SharedVoxelStore {
     const material = raw ? simulationMaterial(raw) : (this.pristineFine.get(cellKey(i, j, k))?.material ?? VoxelMat.Air);
     const x = centerX(i),
       z = centerZ(k);
-    return material !== VoxelMat.Air && centerY(j) < streetElevationAt(x, z) + GROUND_TOLERANCE_M ? VoxelMat.Air : material;
+    return material === VoxelMat.WaterBay || material !== VoxelMat.Air && centerY(j) < streetElevationAt(x, z) + GROUND_TOLERANCE_M ? VoxelMat.Air : material;
   }
 
   private write(i: number, j: number, k: number, value: number) {

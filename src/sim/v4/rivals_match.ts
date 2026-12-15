@@ -6,8 +6,9 @@
  * kit) -> match_end at 5 KOs (1v1) / 8 KOs (2v2) -> rematch: clean map reset, kits kept, countdown.
  *
  * Map destruction is never reset between KOs; only `resetMap` on rematch restores the city.
- * The weather phase runs on total simulated time, so it cycles smoothly through every phase.
+ * Bell Exchange holds a fixed afternoon. The procedural test city cycles through the presets.
  */
+import { ExchangeEncounters, type EncounterWorld } from '../../game/city/exchange_encounters.ts';
 import {
   WEAPON_CATALOG,
   type KoCause,
@@ -35,7 +36,7 @@ export const MATCH_RULES = {
   creditWindowSec: 4,
 } as const;
 
-export interface MatchHost {
+export interface MatchHost extends EncounterWorld {
   readonly tick: number;
   readonly seed: number;
   readonly players: V4PlayerRuntime[];
@@ -59,11 +60,16 @@ export class MatchDirector {
   readonly rematchReady = new Set<number>();
   readonly killFeed: V4KillFeedEntry[] = [];
   private nextFeedId = 1;
+  readonly encounters?: ExchangeEncounters;
+  private readonly initialSpawns;
 
   constructor(
     readonly host: MatchHost,
     readonly mode: V4MatchMode
-  ) {}
+  ) {
+    this.initialSpawns = host.layout.teamSpawns.map((spawns) => spawns.slice());
+    if (host.layout.cableRoute) this.encounters = new ExchangeEncounters(host);
+  }
 
   get koTarget() {
     return MATCH_RULES.koTarget[this.mode];
@@ -71,6 +77,7 @@ export class MatchDirector {
 
   /** Control (0) -> Preset A golden hour (1) -> Control, continuous over total sim time. */
   weatherPhase(tick = this.host.tick) {
+    if (this.encounters) return 0;
     return 0.5 - 0.5 * Math.cos((2 * Math.PI * tick) / (MATCH_RULES.weatherCycleSec * TICKS_PER_SECOND));
   }
 
@@ -83,6 +90,7 @@ export class MatchDirector {
   private enter(phase: V4MatchPhase, durationSec: number | null) {
     const previous = this.phase;
     this.phase = phase;
+    if (phase === 'live' && this.encounters) this.host.traffic.departureTick = this.host.tick + ticks(4);
     this.phaseStartTick = this.host.tick;
     this.phaseEndTick = durationSec === null ? -1 : this.host.tick + ticks(durationSec);
     this.host.emitCombat({ kind: 'phase_change', phase, previous, tick: this.host.tick });
@@ -152,7 +160,8 @@ export class MatchDirector {
     if (player.pendingPicks.includes(loadout.primary) && player.pendingPicks.includes(loadout.secondary)) {
       player.pendingPicks = [];
       player.pickerOpen = this.mode === 'solo';
-      if (this.mode !== 'solo' && this.phase === 'loadout_pick' && this.host.players.every((candidate) => candidate.isBot || !candidate.pickerOpen)) this.enter('countdown', MATCH_RULES.countdownSec);
+      if (this.mode !== 'solo' && this.phase === 'loadout_pick' && this.host.players.every((candidate) => candidate.isBot || !candidate.pickerOpen))
+        this.enter('countdown', MATCH_RULES.countdownSec);
     }
     return true;
   }
@@ -194,6 +203,7 @@ export class MatchDirector {
         }
         return;
       case 'live':
+        this.encounters?.update(this.mode === 'solo');
         if (this.mode === 'solo') return;
         this.clockTicks++;
         if (!this.overtime && this.clockTicks >= ticks(MATCH_RULES.timeLimitSec)) {
@@ -217,6 +227,8 @@ export class MatchDirector {
 
   private rematch() {
     this.host.resetMap();
+    this.encounters?.reset();
+    for (const team of [0, 1]) this.host.layout.teamSpawns[team] = this.initialSpawns[team].slice();
     this.scores = [0, 0];
     this.clockTicks = 0;
     this.overtime = false;
@@ -239,6 +251,7 @@ export class MatchDirector {
   /** Called by the simulation for each KO of a tick. `killer` is null for the environment. */
   onKo(victim: V4PlayerRuntime, killer: V4PlayerRuntime | null, cause: KoCause) {
     const tick = this.host.tick;
+    this.encounters?.recordDeath(victim.mover.position);
     this.killFeed.push({
       id: this.nextFeedId++,
       killer: killer ? killer.name : 'San Francisco',

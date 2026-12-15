@@ -1,5 +1,5 @@
 /**
- * The playable client: boot, the live California Street lobby, the one-take drop into first
+ * The playable client: boot, the live Nob Hill lobby, the match cut into first
  * person, the Solo Sandbox and local matches against bots.
  */
 import * as THREE from 'three';
@@ -11,44 +11,43 @@ import { Ordnance } from './ordnance';
 import { SceneMeshes } from './scene_meshes';
 import { WorldEffects } from './world_effects';
 import { combatHudState, KNOCKOUT_CAUSES, SANDBOX_KEYS, SANDBOX_WEAPONS } from './heads_up_state';
-import { createSanFranciscoCity, SAN_FRANCISCO_TERRAIN } from '../city/san_francisco_city';
+import { createSanFranciscoCity, SAN_FRANCISCO_TERRAIN, openingPads } from '../city/san_francisco_city';
 import { RumbleV4Renderer } from '../../render/v4/renderer';
 import type { RenderBackendKind } from '../../render/v4/backend';
 import { NEUTRAL_INPUT, V4Simulation, type V4SimEvent } from '../../sim/v4';
 import type { PvpWeaponId, V4HudState, V4MatchMode, V4WeaponId, Vec3 } from '../../shared/v4_protocol';
+import { extendCityView, jetVolume } from '../city/exchange_scenery';
+import { VoxelMat } from '../../shared/v4_protocol';
+import { point } from '../../voxel/city_survey';
 import { loadSanFranciscoCity } from '../../voxel/city_stream';
 import { bootLoader } from '../../ui/v4_shell/bootLoader';
 import { lobbyShell, type Match } from '../../ui/v4_shell/lobbyShell';
-import { LobbyChoreography, lobbyCabPosition, lobbyCabYaw, lobbyCableCarZ, menuFieldOfView, trackCenter } from '../../ui/v4_shell/lobbyChoreography';
+import {
+  LobbyChoreography,
+  MATCH_CUT_SECONDS,
+  lobbyCabPosition,
+  lobbyCabYaw,
+  lobbyCableCarZ,
+  menuFieldOfView,
+  trackCenter,
+} from '../../ui/v4_shell/lobbyChoreography';
 import { combatHud } from '../../ui/v4_hud/combatHud';
 import { loadoutPicker } from '../../ui/v4_hud/loadoutPicker';
 import { deathCam, matchEnd } from '../../ui/v4_hud/matchOverlays';
 import { loadSettings, settingsOverlay, type GameSettings } from '../../ui/v4_hud/settingsOverlay';
 import { weapon as catalogWeapon, WEAPONS, type WeaponPair } from '../../ui/v4_hud/weaponCatalog';
 
-/** The lobby's road frame sits on the flat crossing, looking down California Street. */
-const LOBBY_ANCHOR: Vec3 = [0, SAN_FRANCISCO_TERRAIN.elevationAt(0, 34.2), 34.2];
+/** Level crest, with Bell Hall visible over the cable reservation. */
+const LOBBY_ANCHOR = point(7, 14.2, 60);
+const LOBBY_YAW = -1.82;
 /** Live traffic this close to the lobby stays out of the menu shot. */
 const LOBBY_CLEARING_M = 14;
 const PICK_SECONDS = 30;
 const COUNTDOWN_SECONDS = 3;
 const RIVAL_LOCK_SECONDS = 2.2;
-/** The rival's first spawn: on the street, downhill, facing the player. */
-const RIVAL_OPENING_SPOT: [number, number] = [2.6, 18];
-
 type Stage = 'menu' | 'drop' | 'picking' | 'play';
 
 const nextFrame = () => new Promise<number>(requestAnimationFrame);
-const streetHeight = (z: number) => SAN_FRANCISCO_TERRAIN.elevationAt(0, z);
-
-/** Rest a lobby vehicle on the sloping street, in the road frame. */
-function setOnStreet(object: THREE.Object3D) {
-  const z = LOBBY_ANCHOR[2] + object.position.z;
-  object.position.y = streetHeight(z) - LOBBY_ANCHOR[1];
-  object.rotation.order = 'YXZ';
-  object.rotation.x = -Math.atan((streetHeight(z + 0.5) - streetHeight(z - 0.5)) / 1);
-}
-
 export async function startGameClient(host: HTMLElement) {
   const query = new URLSearchParams(location.search);
   const progress = bootLoader(host);
@@ -58,6 +57,19 @@ export async function startGameClient(host: HTMLElement) {
 
   // ---------------------------------------------------------------- engine and city
   const startingSettings = loadSettings();
+  // Respect an explicitly saved weather selection. Fresh sessions open in clear daylight.
+  try {
+    // The drawer reads its own copy. Seed just this arena default before it opens,
+    // otherwise changing an unrelated slider silently restores the old golden hour.
+    const key = 'rumble.v4.settings';
+    const saved = JSON.parse(localStorage.getItem(key) ?? '{}');
+    if (!('weather' in saved)) {
+      startingSettings.weather = 0;
+      localStorage.setItem(key, JSON.stringify({ ...saved, weather: 0 }));
+    }
+  } catch {
+    startingSettings.weather = 0;
+  }
   const renderer = await RumbleV4Renderer.create(canvas, {
     forceBackend: (query.get('backend') as RenderBackendKind | null) ?? undefined,
     quality: startingSettings.graphics === 'ultra' || startingSettings.graphics === 'high' ? 'desktop-ultra' : 'laptop-high',
@@ -66,14 +78,17 @@ export async function startGameClient(host: HTMLElement) {
   renderer.resize(innerWidth, innerHeight);
   progress(0.16);
   const city = await loadSanFranciscoCity((fraction) => progress(0.16 + 0.32 * fraction));
+  // This district has no straight road cap or off-map financial district mesh.
+  city.world.road = undefined;
   await renderer.streamWorld(city, () => progress(0.6));
+  extendCityView(renderer, city.world);
   renderer.setOverheadWires(city.layout.overheadWires);
   progress(0.72);
   const simulationCity = createSanFranciscoCity(city.world, city.layout);
 
   let simulation: V4Simulation | null = null;
   let seed = Number(query.get('seed') ?? 1946);
-  const presenter = new CityPresenter(renderer, city.assets, (x, z) => simulation?.groundHeightAt(x, z) ?? streetHeight(z));
+  const presenter = new CityPresenter(renderer, city.assets, (x, z) => simulation?.groundHeightAt(x, z) ?? SAN_FRANCISCO_TERRAIN.elevationAt(x, z));
   const effects = new WorldEffects(renderer, simulationCity.store, presenter);
   const ordnance = new Ordnance();
   const meshes = new SceneMeshes(renderer);
@@ -87,7 +102,7 @@ export async function startGameClient(host: HTMLElement) {
     if (mode === 'solo') {
       // Run the sandbox past its two-second loadout window, so it is live the moment you land.
       simulation.begin();
-      for (let tick = 0; tick < 125; tick++) simulation.step();
+      for (let tick = 0; tick < 125; tick++) simulation.step([{ ...NEUTRAL_INPUT, yaw: simulation.layout.soloSpawn.yaw }]);
       simulation.drainEvents();
     }
     effects.publish();
@@ -107,7 +122,8 @@ export async function startGameClient(host: HTMLElement) {
     [lobby.prop, renderer.addVoxelEntity(lobby.propAsset.volume, { pivot: lobby.propAsset.pivot, viewmodel: true, castsShadow: true })],
   ] as const;
   const worldPosition = new THREE.Vector3();
-  const lobbyFrame = new THREE.Matrix4().makeTranslation(...LOBBY_ANCHOR);
+  const lobbyFrame = new THREE.Matrix4().makeRotationY(LOBBY_YAW).setPosition(...LOBBY_ANCHOR);
+  const lobbyOrientation = new THREE.Quaternion().setFromRotationMatrix(lobbyFrame);
   const firstPerson = createFirstPerson(renderer, camera);
   const hud = combatHud(host);
 
@@ -115,7 +131,11 @@ export async function startGameClient(host: HTMLElement) {
   let settings = startingSettings;
   let renderScale = 1;
   let gameFieldOfView = 68;
-  let departing = -1;
+  let horn: ReturnType<GameSound['play']>;
+  let inspectionCamera: { from: Vec3; to: Vec3; fov: number } | null = null;
+  let cutStarted = 0,
+    cutCompleted = 0,
+    cutSwitched = 0;
   let endShown = false;
   let rematchIn = -1;
   let rivalLockIn = -1;
@@ -221,22 +241,18 @@ export async function startGameClient(host: HTMLElement) {
     const mode: V4MatchMode = match === 'SOLO' ? 'solo' : match === '2V2' ? '2v2' : '1v1';
     if (simulation?.mode !== mode) await createSimulation(mode);
     stage = 'drop';
-    const eye = lobby.spawnEye().add(new THREE.Vector3(...LOBBY_ANCHOR));
-    simulation!.placePlayer(0, [eye.x, LOBBY_ANCHOR[1] + 0.02, eye.z], 0);
-    if (mode === '1v1') {
-      const [x, z] = RIVAL_OPENING_SPOT;
-      simulation!.placePlayer(1, [x, simulation!.groundHeightAt(x, z) + 0.02, z], Math.PI);
-    }
+    cutStarted = performance.now();
+    cutCompleted = cutSwitched = 0;
+    controls.look(simulation!.players[0].mover.yaw, 0);
+    firstPerson.equip(simulation!.players[0].loadout.primary, true);
     lobby.matchFound();
-    if (mode !== 'solo') sound.play('matchFound');
+    horn = undefined;
   }
 
   function arrive() {
-    departing = 0;
-    controls.look(0, 0);
+    cutCompleted = performance.now() - cutStarted;
+    horn?.stop();
     firstPerson.show(true);
-    firstPerson.equip(simulation!.players[0].loadout.primary, true);
-    renderer.resetTemporal();
     shell.firstPerson();
     if (simulation!.mode === 'solo') {
       stage = 'play';
@@ -263,7 +279,6 @@ export async function startGameClient(host: HTMLElement) {
     stage = 'menu';
     endShown = false;
     death = null;
-    departing = -1;
     rematchIn = -1;
     picker.close();
     deathScreen.close();
@@ -285,22 +300,10 @@ export async function startGameClient(host: HTMLElement) {
     lobby.cab.rotation.set(0, lobbyCabYaw, 0);
     lobby.cableCar.position.set(trackCenter, 0, lobbyCableCarZ);
     lobby.cableCar.rotation.set(0, 0, 0);
-    setOnStreet(lobby.cableCar);
-    lobby.cab.visible = lobby.cableCar.visible = lobby.prop.visible = true;
+    lobby.cableCar.visible = false;
+    lobby.cab.visible = lobby.prop.visible = true;
   }
   resetLobbyProps();
-
-  /** After the drop the champagne Cybercab drives off uphill and the cable car glides downhill. */
-  function departLobbyProps(seconds: number) {
-    if (departing < 0) return;
-    departing += seconds;
-    lobby.cab.position.z = lobbyCabPosition.z + 1.5 * departing * departing;
-    lobby.cableCar.position.z = lobbyCableCarZ - 2.2 * departing - 0.3 * departing * departing;
-    setOnStreet(lobby.cab);
-    setOnStreet(lobby.cableCar);
-    lobby.cab.visible = lobby.cab.position.z < 45;
-    lobby.cableCar.visible = lobby.cableCar.position.z > -110;
-  }
 
   // ---------------------------------------------------------------- events
   function onEvent(event: V4SimEvent) {
@@ -308,6 +311,9 @@ export async function startGameClient(host: HTMLElement) {
     effects.handle(event);
     sound.handle(event, 0);
     switch (event.kind) {
+      case 'collapse_warning':
+        renderer.spawnDust(event.position, 3, { seed: event.tick + event.memberId, density: 0.38, lifetime: event.secondsUntilDrop });
+        break;
       case 'weapon_fired':
         lastWeapon.set(event.player, event.weapon);
         if (event.player !== 0) return;
@@ -412,6 +418,64 @@ export async function startGameClient(host: HTMLElement) {
   // The drawer sits above every screen opened after it.
   host.append(host.querySelector('.rumble-drawer')!);
 
+  const compass = document.createElement('div');
+  compass.setAttribute('aria-label', 'Route to the fight');
+  compass.style.cssText =
+    'position:absolute;left:50%;top:50%;width:148px;height:148px;margin:-74px;border-radius:50%;pointer-events:none;z-index:3;background:conic-gradient(from -45deg,#ffcf42 90deg,transparent 90deg);mask:radial-gradient(circle,transparent 65%,black 66%);filter:drop-shadow(0 1px 2px black)';
+  compass.hidden = true;
+  host.append(compass);
+  let lastPulse = -1;
+  const column = jetVolume();
+  const fountains = new Map<number, number>();
+
+  function drawStreetEvents(sim: V4Simulation) {
+    const encounters = sim.match.encounters;
+    const pulse = encounters?.pulse;
+    compass.hidden = true;
+    for (const entity of fountains.values()) renderer.setEntityVisible(entity, false);
+    if (!encounters || stage !== 'play') return;
+    if (pulse && sim.tick - pulse.tick < 48 && !death && !endShown) {
+      compass.hidden = false;
+      compass.style.transform = 'rotate(' + (controls.yaw - pulse.heading) + 'rad)';
+      compass.style.opacity = String(1 - (sim.tick - pulse.tick) / 48);
+      if (lastPulse !== pulse.tick) {
+        lastPulse = pulse.tick;
+        sound.play('cableBell', inView(-Math.sin(pulse.heading - controls.yaw) * 6, 0, -Math.cos(pulse.heading - controls.yaw) * 6), 0.5);
+      }
+    }
+    for (const {
+      start,
+      position: [x, y, z],
+    } of encounters.jets) {
+      const age = sim.tick - start;
+      if (start < 0 || age >= 144) continue;
+      const height = Math.min(15, (age + 1) * 0.72, (144 - age) * 0.6);
+      let entity = fountains.get(x);
+      if (entity === undefined) {
+        entity = renderer.addVoxelEntity(column, { castsShadow: false });
+        fountains.set(x, entity);
+      }
+      renderer.setEntityVisible(entity, true);
+      renderer.setEntityTransform(entity, [x, y + height - 15, z], [0, Math.sin(sim.tick * 0.13), 0, Math.cos(sim.tick * 0.13)]);
+      renderer.spawnFragments(
+        Array.from({ length: Math.ceil(height * 3) }, (_, i) => {
+          const h = i / 3,
+            angle = sim.tick * 0.4 + i * 2.4,
+            radius = 0.08 + h * 0.023;
+          return {
+            position: [x + Math.cos(angle) * radius, y + h, z + Math.sin(angle) * radius] as Vec3,
+            size: 0.14 + 0.09 * Math.sin(i * 1.7) ** 2,
+            material: i % 4 ? VoxelMat.WaterBay : VoxelMat.TransamericaStone,
+            rotation: [0, 0, 0, 1] as [number, number, number, number],
+            velocity: [0, 0, 0] as Vec3,
+            resting: true,
+            life: 0.15,
+          };
+        })
+      );
+    }
+  }
+
   // ---------------------------------------------------------------- frame
   function updatePlay(seconds: number) {
     const sim = simulation!;
@@ -426,7 +490,10 @@ export async function startGameClient(host: HTMLElement) {
       equipSandbox(SANDBOX_WEAPONS[(((current + input.wheelSteps) % count) + count) % count]);
       input.wheelSteps = 0;
     }
-    if (input.resetCity) sound.reset();
+    if (input.resetCity) {
+      sound.reset();
+      controls.look(sim.layout.soloSpawn.yaw, 0);
+    }
     if (!paused) {
       sim.advance(seconds, [input]);
       for (const event of sim.drainEvents()) onEvent(event);
@@ -525,9 +592,9 @@ export async function startGameClient(host: HTMLElement) {
   }
 
   function placeCamera(state: V4HudState | null) {
-    if (stage === 'menu' || stage === 'drop') {
-      camera.position.copy(lobbyCamera.position).add(new THREE.Vector3(...LOBBY_ANCHOR));
-      camera.quaternion.copy(lobbyCamera.quaternion);
+    if (stage === 'menu' || (stage === 'drop' && !lobby.atDestination)) {
+      camera.position.copy(lobbyCamera.position).applyMatrix4(lobbyFrame);
+      camera.quaternion.copy(lobbyOrientation).multiply(lobbyCamera.quaternion);
       camera.fov = lobbyCamera.fov;
     } else if (death) {
       // Pull back and up from where you fell, still facing the way you were looking.
@@ -540,6 +607,8 @@ export async function startGameClient(host: HTMLElement) {
     } else {
       const eye = simulation!.snapshot().players[0].eye;
       camera.position.set(...eye);
+      if (stage === 'drop' && !settings.reducedMotion)
+        camera.position.y -= 0.18 * (1 - THREE.MathUtils.smoothstep(lobby.transitionSeconds, 0.16, MATCH_CUT_SECONDS));
       camera.rotation.set(controls.pitch, controls.yaw, 0, 'YXZ');
       camera.fov = gameFieldOfView + (settings.reducedMotion ? 0 : (state?.visor.fovBoostDeg ?? 0));
     }
@@ -552,28 +621,34 @@ export async function startGameClient(host: HTMLElement) {
     let state: V4HudState | null = null;
     let holdingCharge = false;
     if (stage === 'menu' || stage === 'drop') {
-      lobby.update(seconds);
+      // On a fresh Solo click AudioContext.resume can complete after matchFound.
+      if (stage === 'drop' && !horn && sound.play('matchFound')) horn = sound.play('foghorn', undefined, 0.85);
+      const elapsed = (performance.now() - cutStarted) / 1000;
+      lobby.update(stage === 'drop' ? Math.max(0, Math.min(MATCH_CUT_SECONDS, elapsed) - lobby.transitionSeconds) : seconds);
+      if (lobby.atDestination && !cutSwitched) {
+        cutSwitched = performance.now() - cutStarted;
+        renderer.resetTemporal();
+      }
       shell.tick(performance.now());
       if (lobby.arrived && stage === 'drop') arrive();
     }
     if (stage === 'picking' || stage === 'play') {
-      lobby.updateTraffic(seconds);
       const played = updatePlay(seconds);
       state = played.state;
       holdingCharge = played.input.breachCharge;
       if (stage === 'picking') updatePicking(seconds);
     }
-    departLobbyProps(seconds);
     shell.hints(stage === 'play' && !drawer.isOpen && !death && !endShown);
     placeCamera(state);
 
     const snapshot = sim.snapshot();
-    const inMenu = stage === 'menu' || stage === 'drop';
+    const inMenu = stage === 'menu' || (stage === 'drop' && !lobby.atDestination);
     const highResolution = settings.graphics === 'high' || settings.graphics === 'ultra';
     renderer.setResolutionFloor(highResolution ? (stage === 'menu' && renderer.backendKind === 'webgpu' ? 1 : 0.75) : 0);
     if (inMenu) {
       snapshot.dummies = [];
-      const clear = (vehicle: { position: Vec3 }) => Math.hypot(vehicle.position[0] - LOBBY_ANCHOR[0], vehicle.position[2] - LOBBY_ANCHOR[2]) > LOBBY_CLEARING_M;
+      const clear = (vehicle: { position: Vec3 }) =>
+        Math.hypot(vehicle.position[0] - LOBBY_ANCHOR[0], vehicle.position[2] - LOBBY_ANCHOR[2]) > LOBBY_CLEARING_M;
       snapshot.cybercabs = snapshot.cybercabs.filter(clear);
       snapshot.cableCars = snapshot.cableCars.filter(clear);
     }
@@ -586,15 +661,15 @@ export async function startGameClient(host: HTMLElement) {
 
     // Lobby set pieces live in the road frame.
     const transform = lobbyFrame;
-    if (!lobby.arrived) meshes.add(lobby.actor.body.root, { transform });
-    if (lobby.ghost.visible) setOnStreet(lobby.ghost);
-    lobby.prop.visible = !lobby.arrived;
+    if (inMenu) meshes.add(lobby.actor.body.root, { transform });
+    lobby.cab.visible = lobby.prop.visible = inMenu;
+    lobby.ghost.visible = false;
     for (const [object, entity] of lobbyVolumes) {
       renderer.setEntityVisible(entity, object.visible);
       if (object.visible) {
         if (object === lobby.ghost) renderer.setEntityOpacity(entity, lobby.ghostOpacity);
         const position = worldPosition.copy(object.position).applyMatrix4(transform);
-        renderer.setEntityTransform(entity, position.toArray(), object.quaternion.toArray());
+        renderer.setEntityTransform(entity, position.toArray(), lobbyOrientation.clone().multiply(object.quaternion).toArray());
       }
     }
 
@@ -610,13 +685,15 @@ export async function startGameClient(host: HTMLElement) {
       },
       meshes
     );
-    if (death) firstPerson.show(false);
+    if (death || inspectionCamera) firstPerson.show(false);
     else if (!inMenu) firstPerson.show(true);
 
     const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
     sound.listen(camera.position.toArray(), right.toArray() as Vec3, seconds);
+    drawStreetEvents(sim);
     effects.update(seconds);
-    renderer.setCamera(camera.position.toArray(), camera.position.clone().add(forward).toArray(), camera.fov);
+    if (inspectionCamera) renderer.setCamera(inspectionCamera.from, inspectionCamera.to, inspectionCamera.fov);
+    else renderer.setCamera(camera.position.toArray(), camera.position.clone().add(forward).toArray(), camera.fov);
   }
 
   let last = performance.now();
@@ -658,6 +735,11 @@ export async function startGameClient(host: HTMLElement) {
         picker,
         simulation: () => simulation,
         stats: () => renderer.stats(),
+        openingPads,
+        surveyView(from: Vec3 | null, to: Vec3, fov: number) {
+          inspectionCamera = from ? { from: point(...from), to: point(...to), fov } : null;
+          renderer.resetTemporal();
+        },
         state: () => ({
           stage,
           frames,
@@ -666,6 +748,10 @@ export async function startGameClient(host: HTMLElement) {
           mode: simulation?.mode,
           phase: simulation?.hud(0).phase,
           spawned: lobby.arrived,
+          cutSwitched,
+          cutCompleted,
+          cutSeconds: lobby.transitionSeconds,
+          buildings: city.layout.houses.length,
           explosions: effects.explosions,
           voxelsRemoved: simulation?.field.voxelsRemoved ?? 0,
           craters: simulation?.craters.craterCount ?? 0,

@@ -36,6 +36,9 @@ export interface TerrainProfile {
   elevationAt(x: number, z: number): number;
   /** dY/dZ of that surface. */
   gradeAt(x: number, z: number): number;
+  crossGradeAt?(x: number, z: number): number;
+  waterAt?(x: number, z: number): boolean;
+  railAt?(x: number, z: number): RailTrackHit | null;
   seawallZ: number;
   waterSurfaceY: number;
   seabedY: number;
@@ -118,10 +121,7 @@ export function installTerrainProfile(profile: TerrainProfile = PROCEDURAL_TERRA
   TRACK_MIN_Z = profile.trackMinZ;
   TRACK_MAX_Z = profile.trackMaxZ;
   RAIL_SEGMENTS_PER_RAIL = Math.ceil((TRACK_MAX_Z - TRACK_MIN_Z) / RAIL_SEGMENT_LENGTH_M);
-  RAIL_LINES_X = CABLE_CAR_TRACK_CENTERS_X.flatMap((center) => [
-    center - CABLE_CAR_TRACK_GAUGE_M / 2,
-    center + CABLE_CAR_TRACK_GAUGE_M / 2,
-  ]);
+  RAIL_LINES_X = CABLE_CAR_TRACK_CENTERS_X.flatMap((center) => [center - CABLE_CAR_TRACK_GAUGE_M / 2, center + CABLE_CAR_TRACK_GAUGE_M / 2]);
 }
 installTerrainProfile();
 
@@ -154,7 +154,7 @@ export function streetElevationAt(x: number, z: number): number {
 }
 
 export interface StreetSlope {
-  /** Partial derivatives of elevation. The profile depends on z only, so dYdX is 0. */
+  /** Partial derivatives of elevation. Both horizontal axes may slope. */
   dYdX: number;
   dYdZ: number;
   gradePercent: number;
@@ -167,13 +167,15 @@ export interface StreetSlope {
 /** Pristine slope of the street surface at (x, z). */
 export function streetSlopeAt(x: number, z: number): StreetSlope {
   const dYdZ = terrain.gradeAt(x, z);
-  const inverse = 1 / Math.sqrt(1 + dYdZ * dYdZ);
+  const dYdX = terrain.crossGradeAt?.(x, z) ?? 0;
+  const grade = Math.hypot(dYdX, dYdZ);
+  const inverse = 1 / Math.sqrt(1 + grade * grade);
   return {
-    dYdX: 0,
+    dYdX,
     dYdZ,
-    gradePercent: Math.abs(dYdZ) * 100,
-    normal: [0, inverse, -dYdZ * inverse],
-    downhill: dYdZ > 1e-6 ? [0, 0, -1] : dYdZ < -1e-6 ? [0, 0, 1] : [0, 0, 0],
+    gradePercent: grade * 100,
+    normal: [dYdX ? -dYdX * inverse : 0, inverse, -dYdZ * inverse],
+    downhill: grade > 1e-6 ? [dYdX ? -dYdX / grade : 0, 0, -dYdZ / grade] : [0, 0, 0],
   };
 }
 
@@ -185,6 +187,7 @@ export interface RailTrackHit {
 
 /** Which rail head (if any) lies under (x, z). */
 export function railTrackAt(x: number, z: number): RailTrackHit | null {
+  if (terrain.railAt) return terrain.railAt(x, z);
   if (z < TRACK_MIN_Z || z >= TRACK_MAX_Z) return null;
   for (let railIndex = 0; railIndex < RAIL_LINES_X.length; railIndex++) {
     if (Math.abs(x - RAIL_LINES_X[railIndex]) <= RAIL_HEAD_HALF_WIDTH_M) {
@@ -205,12 +208,8 @@ export function isOnRailTrack(x: number, z: number): boolean {
 
 /** True over open bay water beyond the Embarcadero seawall. */
 export function isBayWater(x: number, z: number): boolean {
-  return (
-    z < BAY_SEAWALL_Z &&
-    z >= SF_WORLD_BOUNDS.minZ &&
-    x >= SF_WORLD_BOUNDS.minX &&
-    x <= SF_WORLD_BOUNDS.maxX
-  );
+  if (terrain.waterAt) return terrain.waterAt(x, z);
+  return z < BAY_SEAWALL_Z && z >= SF_WORLD_BOUNDS.minZ && x >= SF_WORLD_BOUNDS.minX && x <= SF_WORLD_BOUNDS.maxX;
 }
 
 export function isInsideWorld(x: number, y: number, z: number) {
@@ -239,14 +238,7 @@ export function groundMaterialAt(x: number, z: number): VoxelMat {
   return VoxelMat.Sidewalk;
 }
 
-export type BuildingKind =
-  | 'victorian_gable'
-  | 'victorian_flat'
-  | 'commercial_brick'
-  | 'transamerica_pyramid'
-  | 'pier_shed'
-  | 'retaining_wall'
-  | 'planter';
+export type BuildingKind = 'victorian_gable' | 'victorian_flat' | 'commercial_brick' | 'transamerica_pyramid' | 'pier_shed' | 'retaining_wall' | 'planter';
 
 /** Which world direction the street-facing facade points. */
 export type FacadeDirection = 'pos_x' | 'neg_x' | 'pos_z' | 'neg_z';
@@ -299,6 +291,10 @@ export interface CityLayout {
   buildings: BuildingFootprint[];
   streets: StreetRegion[];
   trafficRoutes: TrafficRoute[];
+  cableRoute?: TrafficRoute;
+  transitElevationAt?(x: number, z: number): number;
+  cableStart?: number;
+  cabStarts?: number[];
   /** Team spawns: index 0 = crest team, index 1 = plaza team. */
   teamSpawns: [SpawnPoint[], SpawnPoint[]];
   soloSpawn: SpawnPoint;
@@ -363,9 +359,7 @@ function crossStreetRoute(id: number, name: string, centerZ: number): TrafficRou
 export function createCityLayout(seed: number): CityLayout {
   const random = new DeterministicRandom(seed ^ 0x5f0c17);
   const buildings: BuildingFootprint[] = [];
-  const add = (
-    building: Omit<BuildingFootprint, 'id' | 'baseY' | 'footingY' | 'district'> & { baseY?: number; footingY?: number }
-  ) => {
+  const add = (building: Omit<BuildingFootprint, 'id' | 'baseY' | 'footingY' | 'district'> & { baseY?: number; footingY?: number }) => {
     const range = elevationRange(building.minZ, building.maxZ);
     buildings.push({
       ...building,
@@ -584,11 +578,7 @@ export function createCityLayout(seed: number): CityLayout {
       ...uTurn(0, 74, TRAFFIC_LANE_OFFSET_X, Math.PI, 0),
     ],
   };
-  const trafficRoutes = [
-    californiaLoop,
-    crossStreetRoute(1, 'Stockton Street loop', 25),
-    crossStreetRoute(2, 'Grant Avenue loop', -21),
-  ];
+  const trafficRoutes = [californiaLoop, crossStreetRoute(1, 'Stockton Street loop', 25), crossStreetRoute(2, 'Grant Avenue loop', -21)];
 
   const crestY = streetElevationAt(0, 72);
   const plazaY = streetElevationAt(0, -76);

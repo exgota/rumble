@@ -2,121 +2,71 @@
  * The renderer's San Francisco slice as a simulation city: its street and bay profile, spawns,
  * traffic loops and the shared voxel store.
  */
-import { VOXEL_SIZE_M, VoxelMat, type Vec3, type VoxelCarveOp } from '../../shared/v4_protocol.ts';
+import { SF_WORLD_BOUNDS, VOXEL_SIZE_M, VoxelMat, type Vec3, type VoxelCarveOp } from '../../shared/v4_protocol.ts';
 import type { CityDefinition } from '../../sim/v4/simulation.ts';
-import type { CityLayout, SpawnPoint, TerrainProfile, TrafficRoute } from '../../sim/v4/terrain.ts';
-import {
-  CraterField,
-  GRID_DIM_X,
-  GRID_DIM_Y,
-  GRID_DIM_Z,
-  VoxelField,
-  chunkKeyOf,
-  type StructuralMemberDef,
-} from '../../sim/v4/voxel_field.ts';
-import { RAIL_GAUGE_HALF_CELLS, RAIL_TERMINUS_Z, SurfaceKind, classifySurface } from '../../voxel/city_ground.ts';
-import { BAY_WATER_Y, CALIFORNIA, SEGMENTS, californiaStreetSurfaceY, type SanFranciscoCityLayout } from '../../voxel/city_layout.ts';
+import type { CityLayout, SpawnPoint, TerrainProfile } from '../../sim/v4/terrain.ts';
+import { CraterField, GRID_DIM_X, GRID_DIM_Y, GRID_DIM_Z, VoxelField, chunkKeyOf, type StructuralMemberDef } from '../../sim/v4/voxel_field.ts';
+import { cabCircuit, onRail, openings, ORIGIN_X, ORIGIN_Z, point, street, surfaceElevation, tramCircuit, water } from '../../voxel/city_survey.ts';
+import { BAY_WATER_Y, type SanFranciscoCityLayout } from '../../voxel/city_layout.ts';
 import type { VoxelWorld } from '../../voxel/world.ts';
 import { SanFranciscoStructures } from './san_francisco_structures.ts';
 import { SharedVoxelStore } from './shared_voxel_store.ts';
 
-const SEABED_Y = -3.6;
-const CREST_Z = SEGMENTS.blockA[1];
-
 export const SAN_FRANCISCO_TERRAIN: TerrainProfile = {
-  elevationAt(x, z) {
-    const surface = classifySurface(x, z);
-    if (surface === SurfaceKind.Bay) return SEABED_Y;
-    const raised = surface === SurfaceKind.Road || surface === SurfaceKind.Alley ? 0 : CALIFORNIA.curbRiseM;
-    return californiaStreetSurfaceY(z) + raised;
+  elevationAt: (x, z) => surfaceElevation(x - ORIGIN_X, z - ORIGIN_Z),
+  waterAt: (x, z) => water(x - ORIGIN_X, z - ORIGIN_Z),
+  gradeAt: () => 0,
+  crossGradeAt(x, z) {
+    const a = x - ORIGIN_X,
+      c = z - ORIGIN_Z;
+    return surfaceElevation(a, c) === street(a) ? (street(a + 0.05) - street(a - 0.05)) * 10 : 0;
   },
-  gradeAt(_x, z) {
-    if (z < SEGMENTS.seawallZ || z >= CREST_Z) return 0;
-    return (californiaStreetSurfaceY(z + 0.05) - californiaStreetSurfaceY(z - 0.05)) / 0.1;
+  railAt(x, z) {
+    const hit = tramCircuit.project(x - ORIGIN_X, z - ORIGIN_Z);
+    return hit && onRail(hit.offset) ? { trackIndex: 0, railIndex: hit.offset < 0 ? 0 : 1, segmentIndex: Math.floor(hit.distance) } : null;
   },
-  seawallZ: SEGMENTS.seawallZ,
+  seawallZ: ORIGIN_Z,
   waterSurfaceY: BAY_WATER_Y,
-  seabedY: SEABED_Y,
-  promenadeY: californiaStreetSurfaceY(SEGMENTS.promenade[0]) + CALIFORNIA.curbRiseM,
-  trackCentersX: CALIFORNIA.trackCentersX,
-  trackGaugeM: 2 * RAIL_GAUGE_HALF_CELLS * VOXEL_SIZE_M,
-  trackMinZ: RAIL_TERMINUS_Z,
-  trackMaxZ: CREST_Z - 2,
+  seabedY: -3.6,
+  promenadeY: 2.8,
+  trackCentersX: [],
+  trackGaugeM: 1.08,
+  trackMinZ: 0,
+  trackMaxZ: tramCircuit.length,
 };
 
-/** Downhill and uphill Cybercab lanes on California Street. */
-export const CYBERCAB_LANE_X = 4.15;
-/** Sidewalk center line, clear of parked cars and the house setbacks. */
-const SIDEWALK_X = 10.4;
-
-const standing = (x: number, z: number, yaw: number): SpawnPoint => ({ position: [x, SAN_FRANCISCO_TERRAIN.elevationAt(x, z), z], yaw });
-
-function uTurn(centerX: number, centerZ: number, radius: number, startAngle: number, endAngle: number): [number, number][] {
-  return Array.from({ length: 7 }, (_, step) => {
-    const angle = startAngle + ((endAngle - startAngle) * (step + 1)) / 8;
-    return [centerX + Math.cos(angle) * radius, centerZ + Math.sin(angle) * radius];
-  });
-}
-
-/** A two-lane loop along a cross street, keeping right. */
-function crossStreetLoop(id: number, name: string, z: number): TrafficRoute {
-  const half = 2.5,
-    reach = 40;
-  return {
-    id,
-    name,
-    points: [
-      [-reach, z + half],
-      [reach, z + half],
-      ...uTurn(reach, z, half, Math.PI / 2, -Math.PI / 2),
-      [reach, z - half],
-      [-reach, z - half],
-      ...uTurn(-reach, z, half, -Math.PI / 2, -Math.PI * 1.5),
-    ],
-  };
+export function openingPads(index: number): [SpawnPoint[], SpawnPoint[]] {
+  const { x, z, horizontal, half } = openings[index];
+  const end = (sign: number) =>
+    [-3, 3].map((offset) => {
+      const a = x + (horizontal ? sign * half : offset),
+        c = z + (horizontal ? offset : sign * half);
+      return { position: point(a, street(a), c), yaw: horizontal ? (sign * Math.PI) / 2 : sign < 0 ? Math.PI : 0 };
+    });
+  return [end(-1), end(1)];
 }
 
 export function createSanFranciscoSimulationLayout(seed: number, city: SanFranciscoCityLayout): CityLayout {
-  const top = 72,
-    bottom = -68;
-  const crest = californiaStreetSurfaceY(top);
+  const route = cabCircuit.route('Exchange north-south');
+  const cableRoute = tramCircuit.route('Exchange east-west');
   return {
     seed,
-    // Structures come from the voxel city, not from procedural footprints.
     buildings: [],
     streets: [],
-    trafficRoutes: [
-      {
-        id: 0,
-        name: 'California Street loop',
-        points: [
-          [CYBERCAB_LANE_X, top],
-          [CYBERCAB_LANE_X, bottom],
-          ...uTurn(0, bottom, CYBERCAB_LANE_X, 0, -Math.PI),
-          [-CYBERCAB_LANE_X, bottom],
-          [-CYBERCAB_LANE_X, top],
-          ...uTurn(0, top, CYBERCAB_LANE_X, Math.PI, 0),
-        ],
-      },
-      crossStreetLoop(1, 'Upper cross street loop', (SEGMENTS.intersection1[0] + SEGMENTS.intersection1[1]) / 2),
-      crossStreetLoop(2, 'Lower cross street loop', (SEGMENTS.intersection2[0] + SEGMENTS.intersection2[1]) / 2),
-    ],
-    // Team 0 starts up the hill looking down it; team 1 starts below looking up.
-    teamSpawns: [
-      [standing(-SIDEWALK_X, 68, 0), standing(SIDEWALK_X, 56, 0), standing(-SIDEWALK_X, 46, 0)],
-      [standing(SIDEWALK_X, 14, Math.PI), standing(-SIDEWALK_X, 24, Math.PI), standing(SIDEWALK_X, -6, Math.PI)],
-    ],
-    soloSpawn: standing(-SIDEWALK_X, 68, 0),
-    // Two establishing-shot poses sit in the moving lanes. Use only the curbside spaces.
-    parkedCabs: city.placements.cybercabsParked
-      .filter(({ position }) => Math.abs(position[0]) > CYBERCAB_LANE_X + 2)
-      .map(({ position, yawRad }) => standing(position[0], position[2], yawRad - Math.PI)),
-    dummySpawns: city.placements.dummies.map((pose) => [...pose.position] as Vec3),
+    trafficRoutes: [route],
+    cableRoute,
+    transitElevationAt: (x) => street(x - ORIGIN_X),
+    cableStart: tramCircuit.project(31, 112)!.distance,
+    cabStarts: [cabCircuit.project(77.2, 91)!.distance, cabCircuit.project(120, 49)!.distance],
+    teamSpawns: openingPads(seed & 3),
+    soloSpawn: openingPads(1)[0][0],
+    parkedCabs: city.placements.cybercabsParked.map(({ position, yawRad }) => ({ position, yaw: yawRad - Math.PI })),
+    dummySpawns: city.placements.dummies.map(({ position }) => position),
     flythroughKeys: [
-      [0, [1.6, crest + 1.7, top], [-19, crest - 5, -40]],
-      [8, [-4, 17, 30], [3, 7, -10]],
-      [16, [-14, 22, -42], [-24, 30, -68]],
-      [24, [1.6, crest + 1.7, top], [-19, crest - 5, -40]],
+      [0, point(9, 16, 64), point(96, 10, 88)],
+      [8, point(70, 32, 156), point(100, 8, 110)],
+      [16, point(184, 24, 112), point(96, 16, 88)],
+      [24, point(9, 16, 64), point(96, 10, 88)],
     ],
   };
 }
@@ -146,6 +96,20 @@ export class SharedVoxelField extends VoxelField {
     return this.store.material(ix, iy, iz);
   }
 
+  /** Parallel rays on an exact cell edge give the base DDA a 0 × infinity
+   * crossing time. Trace from the middle of that same column, then restore
+   * the true hit coordinates. No moving axis or occupied cell changes. */
+  override raycast(origin: Vec3, direction: Vec3, maxDistance: number) {
+    if (direction.every((component) => Math.abs(component) > 1e-12)) return super.raycast(origin, direction, maxDistance);
+    const base = [SF_WORLD_BOUNDS.minX, SF_WORLD_BOUNDS.minY, SF_WORLD_BOUNDS.minZ];
+    const start = origin.map((v, i) =>
+      Math.abs(direction[i]) > 1e-12 ? v : base[i] + (Math.floor((v - base[i]) / VOXEL_SIZE_M) + 0.5) * VOXEL_SIZE_M
+    ) as Vec3;
+    const hit = super.raycast(start, direction, maxDistance);
+    if (hit) hit.point = origin.map((v, i) => v + direction[i] * hit.distance) as Vec3;
+    return hit;
+  }
+
   hasChunk() {
     return true;
   }
@@ -156,6 +120,12 @@ export class SharedVoxelField extends VoxelField {
     if (material === VoxelMat.Air) this.store.clear(ix, iy, iz);
     else this.store.place(ix, iy, iz, material);
     return chunkKeyOf(ix, iy, iz);
+  }
+
+  /** A hinged plank moves intact. Do not emit chips for every frame of its travel. */
+  lowerDeckCell(x: number, y: number, z: number, delta: number, material: number) {
+    this.store.place(x, y, z, VoxelMat.Air);
+    this.store.place(x, y - delta, z, material);
   }
 
   clearDetachedMember(member: StructuralMemberDef, dirty: Set<number>) {

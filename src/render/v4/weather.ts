@@ -34,22 +34,22 @@ export interface WeatherState {
 }
 
 const CONTROL = {
-  sunDir: normalize([0.52, 1.0, -0.42]),
-  sunIntensity: 3.3,
-  sunColor: [1.0, 0.96, 0.9] as Vec3,
-  skyZenith: [0.31, 0.53, 0.88] as Vec3,
-  skyHorizon: [0.84, 1.01, 1.15] as Vec3,
-  hazeStrength: 0.25,
-  sunGlow: 0.6,
+  sunDir: normalize([-0.5043, 0.7880, 0.3531]),
+  sunIntensity: 3.65,
+  sunColor: [1.0, 0.955, 0.86] as Vec3,
+  skyZenith: [0.056, 0.266, 0.578] as Vec3,
+  skyHorizon: [0.565, 0.745, 0.823] as Vec3,
+  hazeStrength: 0.055,
+  sunGlow: 0.32,
   fogColor: [0.62, 0.7, 0.78] as Vec3,
   fogDensity: 0.0024,
   fogHeightFalloff: 0.03,
-  shaftStrength: 0.45,
+  shaftStrength: 0.16,
   giStrength: 1.0,
   reflectionStrength: 1.0,
-  exposure: 0.82,
+  exposure: 0.84,
   ambientGround: [0.29, 0.275, 0.25] as Vec3,
-  grade: { contrast: 0.99, saturation: 0.95, warmth: 0.03, vignette: 0.16 },
+  grade: { contrast: 0.99, saturation: 1.08, warmth: 0.03, vignette: 0.08 },
 };
 
 const GOLDEN = {
@@ -68,7 +68,7 @@ const GOLDEN = {
   reflectionStrength: 1.1,
   exposure: 0.84,
   ambientGround: [0.38, 0.32, 0.26] as Vec3,
-  grade: { contrast: 1.22, saturation: 1.02, warmth: 0.52, vignette: 0.16 },
+  grade: { contrast: 1.22, saturation: 1.02, warmth: 0.52, vignette: 0.08 },
 };
 
 const smooth = (t: number): number => t * t * (3 - 2 * t);
@@ -77,7 +77,7 @@ export function weatherAt(phaseIn: number): WeatherState {
   const phase = Math.min(1, Math.max(0, phaseIn));
   const t = smooth(phase);
   // Fog density blends in log space so haze thickens perceptually evenly.
-  const fogDensity = Math.exp(lerp(Math.log(CONTROL.fogDensity), Math.log(GOLDEN.fogDensity), t));
+  const fogDensity = t * Math.exp(lerp(Math.log(CONTROL.fogDensity), Math.log(GOLDEN.fogDensity), t));
   return {
     phase,
     scattering: [lerp(1.02, 0.93, t), lerp(0.0042, 0.0108, t), lerp(0.74, 0.68, t), lerp(1.0, 0.82, t)],

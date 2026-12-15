@@ -24,20 +24,8 @@ import {
   type VoxelCarveSphereOp,
 } from '../../shared/v4_protocol.ts';
 import { hashUnit3, type StateHasher } from './deterministic_random.ts';
-import {
-  ColliderRegistry,
-  DEBRIS_GROUPS,
-  type ColliderOwner,
-  FRESH_DEBRIS_GROUPS,
-  SOLID_OVERLAP_QUERY_GROUPS,
-  STRUCTURE_GROUPS,
-} from './physics_registry.ts';
-import {
-  RAIL_LINE_COUNT,
-  RAIL_SEGMENTS_PER_RAIL,
-  railTrackAt,
-  streetElevationAt,
-} from './terrain.ts';
+import { ColliderRegistry, DEBRIS_GROUPS, type ColliderOwner, FRESH_DEBRIS_GROUPS, SOLID_OVERLAP_QUERY_GROUPS, STRUCTURE_GROUPS } from './physics_registry.ts';
+import { RAIL_LINE_COUNT, RAIL_SEGMENTS_PER_RAIL, railTrackAt, streetElevationAt } from './terrain.ts';
 import {
   CraterField,
   GRID_DIM_X,
@@ -60,16 +48,7 @@ import {
   voxelMinZ,
   type StructuralMemberDef,
 } from './voxel_field.ts';
-import {
-  FIXED_STEP_SEC,
-  clamp,
-  fromRapierRotation,
-  fromRapierVector,
-  isFiniteQuat,
-  isFiniteVec3,
-  pointSegmentDistance,
-  rotateVec3,
-} from './vector_math.ts';
+import { FIXED_STEP_SEC, clamp, fromRapierRotation, fromRapierVector, isFiniteQuat, isFiniteVec3, pointSegmentDistance, rotateVec3 } from './vector_math.ts';
 
 const AIR = VoxelMat.Air as number;
 const VOXEL_VOLUME_M3 = VOXEL_SIZE_M * VOXEL_SIZE_M * VOXEL_SIZE_M;
@@ -129,18 +108,7 @@ const WINCH_CAPACITY: Record<StructuralMemberDef['kind'], number> = {
   pile: 1.2e5,
 };
 
-export type FractureCause =
-  | 'rocket'
-  | 'mortar'
-  | 'carbine'
-  | 'cutter'
-  | 'charge'
-  | 'bore'
-  | 'airstrike'
-  | 'impact'
-  | 'winch'
-  | 'vortex'
-  | 'collapse';
+export type FractureCause = 'rocket' | 'mortar' | 'carbine' | 'cutter' | 'charge' | 'bore' | 'airstrike' | 'impact' | 'winch' | 'vortex' | 'collapse';
 
 export interface VoxelIsland {
   islandId: number;
@@ -219,6 +187,9 @@ export class FractureSystem {
   private readonly lastPunchTick: Int32Array;
   private readonly staticColliders: (R.Collider | null)[];
   private pending: PendingCollapse[] = [];
+  private readonly hinges = new Map<number, { start: number; offsets: Int8Array }>();
+  private readonly lowered = new Set<number>();
+  private readonly islandLimit: number;
   private nextIslandId = 1;
   tick = 0;
   /** Pre-step velocity of non-island bodies (Cybercabs, cable cars, dummies), supplied by the simulation. */
@@ -241,6 +212,7 @@ export class FractureSystem {
     readonly seed: number
   ) {
     const count = generator.members.length;
+    this.islandLimit = 'islandLimit' in generator && typeof generator.islandLimit === 'number' ? generator.islandLimit : MAX_ACTIVE_ISLANDS;
     this.totalSolid = new Int32Array(count).fill(-1);
     this.removed = new Int32Array(count);
     this.layerTotals = new Array(count).fill(null);
@@ -526,7 +498,9 @@ export class FractureSystem {
 
   /** Every section currently creaking. */
   collapseWarnings() {
-    return this.pending.filter((entry) => entry.warned).map((entry) => ({ memberId: entry.memberId, position: this.generator.members[entry.memberId].center, dropTick: entry.tick }));
+    return this.pending
+      .filter((entry) => entry.warned)
+      .map((entry) => ({ memberId: entry.memberId, position: this.generator.members[entry.memberId].center, dropTick: entry.tick }));
   }
 
   /** A grouped tower tier creaks and drops as one section. */
@@ -581,9 +555,9 @@ export class FractureSystem {
   private propagateSupportLoss(memberId: number, lean: Vec3, cause: FractureCause, instigator: number) {
     const generator = this.generator;
     for (const dependentId of generator.members[memberId].dependents) {
-      if (generator.detached[dependentId]) continue;
+      if (generator.detached[dependentId] || this.lowered.has(dependentId)) continue;
       const dependent = generator.members[dependentId];
-      if (dependent.supportRule === 'single') {
+      if (dependent.supportRule === 'single' || !dependent.supporters.includes(memberId)) {
         this.detachMember(dependentId, lean, 'collapse', 0.4, instigator);
         continue;
       }
@@ -604,7 +578,13 @@ export class FractureSystem {
           kept[2] += supporter.center[2] * weight;
         }
       }
-      if (total <= 0 || remaining >= total * 0.4) continue;
+      // A rectangular frame with just two adjacent bearings left pivots over that edge.
+      const edgeLoss =
+        dependent.supporters.length === 4 &&
+        total === 4 &&
+        remaining === 2 &&
+        Math.hypot(all[0] / total - kept[0] / remaining, all[2] / total - kept[2] / remaining) > 0.1;
+      if (total <= 0 || (remaining >= total * 0.4 && !edgeLoss)) continue;
       let direction: Vec3 = lean;
       if (remaining > 0) {
         const tilt: Vec3 = [all[0] / total - kept[0] / remaining, 0, all[2] / total - kept[2] / remaining];
@@ -612,7 +592,15 @@ export class FractureSystem {
         if (length > 0.05) direction = [tilt[0] / length, 0, tilt[2] / length];
       }
       const warned = needsWarning(dependent);
-      this.schedule(this.collapseKey(dependentId), this.tick + (warned ? COLLAPSE_WARNING_TICKS : CASCADE_DELAY_TICKS), direction, cause, 0.6, warned, instigator);
+      this.schedule(
+        this.collapseKey(dependentId),
+        this.tick + (warned ? COLLAPSE_WARNING_TICKS : CASCADE_DELAY_TICKS),
+        direction,
+        cause,
+        0.6,
+        warned,
+        instigator
+      );
     }
   }
 
@@ -624,7 +612,15 @@ export class FractureSystem {
     const member = this.generator.members[memberId];
     if (warned) {
       const secondsUntilDrop = (tick - this.tick) * FIXED_STEP_SEC;
-      this.emit({ kind: 'collapse_warning', memberId, buildingId: member.buildingId, story: member.story, position: member.center, secondsUntilDrop, tick: this.tick });
+      this.emit({
+        kind: 'collapse_warning',
+        memberId,
+        buildingId: member.buildingId,
+        story: member.story,
+        position: member.center,
+        secondsUntilDrop,
+        tick: this.tick,
+      });
     } else this.emit({ kind: 'collapse_cascade', buildingId: member.buildingId, story: member.story, position: member.center, tick });
   }
 
@@ -636,7 +632,9 @@ export class FractureSystem {
     const center: Vec3 = [point[0], this.craters.groundHeightAt(point[0], point[2]) + half[1] + 0.05, point[2]];
     const mass = voxels.length * MATERIAL_PROPERTIES[VoxelMat.Sidewalk].density * VOXEL_VOLUME_M3;
     this.craters.carveSphere([point[0], center[1] - half[1], point[2]], 0.6, 0.6, (this.seed + this.nextIslandId * 977) | 0);
-    const body = this.world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(center[0], center[1], center[2]).setLinearDamping(0.05).setAngularDamping(0.25).setCanSleep(true));
+    const body = this.world.createRigidBody(
+      R.RigidBodyDesc.dynamic().setTranslation(center[0], center[1], center[2]).setLinearDamping(0.05).setAngularDamping(0.25).setCanSleep(true)
+    );
     const islandId = this.nextIslandId++;
     const collider = this.world.createCollider(
       R.ColliderDesc.cuboid(half[0] - 0.02, half[1] - 0.02, half[2] - 0.02)
@@ -649,8 +647,21 @@ export class FractureSystem {
       body
     );
     this.registry.set(collider.handle, { type: 'island', islandId });
-    const desc: DynamicVoxelIslandDesc = { islandId, voxelSizeM: VOXEL_SIZE_M, dims, voxels, position: center, rotation: [0, 0, 0, 1], massKg: mass, kind: 'debris' };
-    const originVoxel: [number, number, number] = [voxelIndexX(center[0] - half[0] + 0.01), voxelIndexY(center[1] - half[1] + 0.01), voxelIndexZ(center[2] - half[2] + 0.01)];
+    const desc: DynamicVoxelIslandDesc = {
+      islandId,
+      voxelSizeM: VOXEL_SIZE_M,
+      dims,
+      voxels,
+      position: center,
+      rotation: [0, 0, 0, 1],
+      massKg: mass,
+      kind: 'debris',
+    };
+    const originVoxel: [number, number, number] = [
+      voxelIndexX(center[0] - half[0] + 0.01),
+      voxelIndexY(center[1] - half[1] + 0.01),
+      voxelIndexZ(center[2] - half[2] + 0.01),
+    ];
     const island: VoxelIsland = {
       islandId,
       desc,
@@ -910,7 +921,14 @@ export class FractureSystem {
         clamp(position[2], voxelMinZ(box[2]), voxelMinZ(box[5])),
       ];
       this.carveSphere(
-        { kind: 'sphere', center: point, radiusM: clamp(impulse / strength, 0.5, 1.2), strength: 2.2, seed: (this.tick * 131 + memberId) | 0, exposeStuds: true },
+        {
+          kind: 'sphere',
+          center: point,
+          radiusM: clamp(impulse / strength, 0.5, 1.2),
+          strength: 2.2,
+          seed: (this.tick * 131 + memberId) | 0,
+          exposeStuds: true,
+        },
         'impact'
       );
     }
@@ -990,11 +1008,7 @@ export class FractureSystem {
         for (let x = 0; x < dims[0]; x++) {
           const material = voxels[x + dims[0] * (y + dims[1] * z)];
           if (material === AIR) continue;
-          const local: Vec3 = [
-            (x + 0.5) * VOXEL_SIZE_M - half[0],
-            (y + 0.5) * VOXEL_SIZE_M - half[1],
-            (z + 0.5) * VOXEL_SIZE_M - half[2],
-          ];
+          const local: Vec3 = [(x + 0.5) * VOXEL_SIZE_M - half[0], (y + 0.5) * VOXEL_SIZE_M - half[1], (z + 0.5) * VOXEL_SIZE_M - half[2]];
           const world = rotateVec3(island.rotation, local);
           const ix = voxelIndexX(island.position[0] + world[0]),
             iy = voxelIndexY(island.position[1] + world[1]),
@@ -1036,6 +1050,41 @@ export class FractureSystem {
     for (const island of this.islands) if (!island.settled) island.linearVelocity = fromRapierVector(island.body.linvel());
   }
 
+  /** Lower the two pier leaves around the surviving outer bents. Shift only surviving
+   * columns, preserving player-made holes and the same grid for movement and rendering. */
+  private advanceHinges() {
+    for (const [id, hinge] of this.hinges) {
+      const member = this.generator.members[id];
+      const [x0, y0, z0, x1, y1, z1] = member.box;
+      const sign = (member as StructuralMemberDef & { hinge: number }).hinge;
+      const progress = Math.min(1, (this.tick - hinge.start) / 24);
+      const drop = 1.6 * progress * progress;
+      for (let x = x0; x < x1; x++) {
+        const along = sign > 0 ? x - x0 + 0.5 : x1 - x - 0.5;
+        const offset = Math.round((drop * along) / (x1 - x0) / VOXEL_SIZE_M);
+        const delta = offset - hinge.offsets[x - x0];
+        if (delta <= 0) continue;
+        hinge.offsets[x - x0] = offset;
+        for (let z = z0; z < z1; z++)
+          for (let y = y0 + delta; y < y1; y++) {
+            const material = this.field.get(x, y, z);
+            if (!material || material === VoxelMat.WaterBay) continue;
+            if ('lowerDeckCell' in this.field && typeof this.field.lowerDeckCell === 'function') {
+              this.field.lowerDeckCell(x, y, z, delta, material);
+            } else {
+              this.field.set(x, y, z, AIR);
+              this.field.set(x, y - delta, z, material);
+            }
+          }
+      }
+      const collider = this.staticColliders[id];
+      const angle = -sign * Math.atan(drop / 4);
+      collider?.setTranslation({ x: member.center[0], y: 2.6 - drop / 2, z: member.center[2] });
+      collider?.setRotation({ x: 0, y: 0, z: Math.sin(angle / 2), w: Math.cos(angle / 2) });
+      if (progress === 1) this.hinges.delete(id);
+    }
+  }
+
   /** Copy body transforms before the Rapier step so snapshots can interpolate. */
   beginStep(tick: number) {
     this.tick = tick;
@@ -1048,9 +1097,17 @@ export class FractureSystem {
   /** After the Rapier step: cascades, fresh grace, settling, culling. Returns NaN count. */
   endStep(): number {
     let invalid = 0;
+    this.advanceHinges();
     while (this.pending.length > 0 && this.pending[0].tick <= this.tick) {
       const entry = this.pending.shift()!;
       if (this.generator.detached[entry.memberId]) continue;
+      const member = this.generator.members[entry.memberId];
+      if ('hinge' in member && !this.lowered.has(member.id) && member.supporters.filter((id) => this.generator.detached[id]).length >= 2) {
+        this.lowered.add(member.id);
+        this.hinges.set(member.id, { start: this.tick, offsets: new Int8Array(member.box[3] - member.box[0]) });
+        continue;
+      }
+      this.hinges.delete(member.id);
       if (entry.warned) this.dropMember(entry.memberId, entry.lean, entry.cause, entry.kick, entry.instigator);
       else this.detachMember(entry.memberId, entry.lean, entry.cause, entry.kick, entry.instigator);
     }
@@ -1109,9 +1166,11 @@ export class FractureSystem {
       }
       active++;
     }
-    if (active > MAX_ACTIVE_ISLANDS) {
+    // Leave rows for fine architecture, off-map city views, traffic and fountains.
+    const limit = this.islandLimit;
+    if (active > limit) {
       const movers = this.islands.filter((island) => !island.settled).sort((a, b) => a.createdTick - b.createdTick || a.islandId - b.islandId);
-      for (let index = 0; index < active - MAX_ACTIVE_ISLANDS; index++) this.settle(movers[index]);
+      for (let index = 0; index < active - limit; index++) this.settle(movers[index]);
     }
     return invalid;
   }

@@ -57,7 +57,14 @@ const MAX_CABS = 14;
 const PARKING_ROUTE = -1;
 
 export type TrafficEvent =
-  | { kind: 'cable_car_bell'; carIndex: number; position: Vec3; partialsHz: readonly [number, number, number]; reason: 'departure' | 'crossing' | 'warning'; tick: number }
+  | {
+      kind: 'cable_car_bell';
+      carIndex: number;
+      position: Vec3;
+      partialsHz: readonly [number, number, number];
+      reason: 'departure' | 'crossing' | 'warning';
+      tick: number;
+    }
   | { kind: 'cable_car_derailed'; carIndex: number; position: Vec3; velocity: Vec3; cause: 'broken_rail' | 'blast'; tick: number }
   | { kind: 'cybercab_wrecked'; cabId: number; position: Vec3; cause: 'blast' | 'sling' | 'crater' | 'vortex' | 'impact'; tick: number }
   | { kind: 'cybercab_spawned'; cabId: number; routeId: number; position: Vec3; tick: number }
@@ -141,6 +148,7 @@ export interface Cybercab extends Pose {
 export interface CableCar extends Pose {
   index: number;
   trackIndex: number;
+  distance: number;
   z: number;
   direction: 1 | -1;
   speed: number;
@@ -196,6 +204,8 @@ export class TrafficSystem {
   readonly cabs: Cybercab[] = [];
   readonly cableCars: CableCar[] = [];
   readonly dummies: CrashTestDummy[] = [];
+  departureTick = 0;
+  private readonly circuit?: CompiledRoute;
   private readonly routes: CompiledRoute[];
   private nextCabId = 1;
   private readonly random: DeterministicRandom;
@@ -211,17 +221,25 @@ export class TrafficSystem {
     readonly layout: CityLayout,
     seed: number
   ) {
+    if (layout.cableRoute) {
+      this.circuit = compileRoute(layout.cableRoute);
+      this.departureTick = Infinity;
+    }
     this.routes = layout.trafficRoutes.map(compileRoute);
     this.random = new DeterministicRandom(seed ^ 0x7a11c);
   }
 
   spawnInitial(trainingDummies = true) {
     this.routes.forEach((compiled, routeId) => {
-      const count = CAB_TARGET_COUNTS[routeId] ?? 1;
+      const count = this.layout.cabStarts?.length ?? CAB_TARGET_COUNTS[routeId] ?? 1;
       for (let index = 0; index < count; index++) {
-        this.spawnCab(routeId, (compiled.length * index) / count + this.random.range(0, 6), 0);
+        this.spawnCab(routeId, this.layout.cabStarts?.[index] ?? (compiled.length * index) / count + this.random.range(0, 6), 0);
       }
     });
+    if (this.circuit) {
+      const { x, z } = routeSample(this.circuit, this.layout.cableStart ?? 0);
+      this.spawnCableCar(0, x, z, 1);
+    }
     CABLE_CAR_TRACK_CENTERS_X.forEach((x, trackIndex) => {
       // Track 0 (-X) runs uphill from the plaza, track 1 (+X) downhill from the crest.
       const z = trackIndex === 0 ? -70 : 66;
@@ -236,9 +254,14 @@ export class TrafficSystem {
   }
 
   private cabPose(routeId: number, distance: number) {
-    const sample = routeSample(this.routes[routeId], distance);
-    const y = streetElevationAt(sample.x, sample.z);
-    const ahead = streetElevationAt(sample.x + sample.headingX, sample.z + sample.headingZ);
+    return this.circuitPose(this.routes[routeId], distance);
+  }
+
+  private circuitPose(route: CompiledRoute, distance: number) {
+    const sample = routeSample(route, distance);
+    const grade = this.layout.transitElevationAt ?? streetElevationAt;
+    const y = grade(sample.x, sample.z);
+    const ahead = grade(sample.x + sample.headingX, sample.z + sample.headingZ);
     const yaw = Math.atan2(-sample.headingX, -sample.headingZ);
     const pitch = Math.atan(ahead - y);
     return { position: [sample.x, y, sample.z] as Vec3, rotation: quatFromYawPitch(yaw, pitch), heading: [sample.headingX, 0, sample.headingZ] as Vec3 };
@@ -293,7 +316,7 @@ export class TrafficSystem {
 
   private spawnCableCar(trackIndex: number, x: number, z: number, direction: 1 | -1) {
     const y = streetElevationAt(x, z);
-    const rotation = this.cableCarRotation(x, z);
+    const rotation = this.circuit ? this.circuitPose(this.circuit, this.layout.cableStart ?? 0).rotation : this.cableCarRotation(x, z);
     const body = this.world.createRigidBody(
       R.RigidBodyDesc.kinematicPositionBased().setTranslation(x, y, z).setRotation(toRapierRotation(rotation)).setCcdEnabled(true)
     );
@@ -312,11 +335,12 @@ export class TrafficSystem {
     const car: CableCar = {
       index: this.cableCars.length,
       trackIndex,
+      distance: this.layout.cableStart ?? 0,
       z,
       direction,
       speed: 0,
       mode: 'dwell',
-      dwellTicks: 90,
+      dwellTicks: this.circuit ? 1 : 90,
       bellCooldown: 0,
       body,
       collider,
@@ -374,7 +398,11 @@ export class TrafficSystem {
           .setCcdEnabled(true)
       );
       const collider = this.world.createCollider(
-        R.ColliderDesc.cuboid(spec.half[0], spec.half[1], spec.half[2]).setMass(spec.mass).setFriction(0.8).setRestitution(0.2).setCollisionGroups(DUMMY_GROUPS),
+        R.ColliderDesc.cuboid(spec.half[0], spec.half[1], spec.half[2])
+          .setMass(spec.mass)
+          .setFriction(0.8)
+          .setRestitution(0.2)
+          .setCollisionGroups(DUMMY_GROUPS),
         body
       );
       this.registry.set(collider.handle, { type: 'dummy', index, part: partIndex });
@@ -421,6 +449,10 @@ export class TrafficSystem {
 
   /** Drive kinematic targets before the Rapier step. */
   drive(env: TrafficEnvironment) {
+    if (env.tick < this.departureTick) {
+      for (const dummy of this.dummies) this.driveDummy(dummy, env);
+      return;
+    }
     for (const cab of this.cabs) if (cab.mode === 'driving') this.driveCab(cab, env);
     for (const car of this.cableCars) if (car.mode !== 'derailed') this.driveCableCar(car, env);
     for (const dummy of this.dummies) this.driveDummy(dummy, env);
@@ -483,6 +515,17 @@ export class TrafficSystem {
         reason = 'vehicle';
       }
     }
+    if (this.circuit)
+      for (const car of this.cableCars) {
+        for (let time = 0; time <= 1.5; time += 0.25) {
+          const future = routeSample(compiled, cab.distance + Math.max(cab.speed, 4) * time);
+          if (Math.hypot(future.x - car.position[0] - car.velocity[0] * time, future.z - car.position[2] - car.velocity[2] * time) < 5.5) {
+            obstacle = 0;
+            reason = 'vehicle';
+            break;
+          }
+        }
+      }
     const stopping = (cab.speed * cab.speed) / (2 * CAB_BRAKE) + 2.5;
     const shouldBrake = obstacle - 2 < stopping;
     if (shouldBrake) {
@@ -491,6 +534,7 @@ export class TrafficSystem {
       cab.lastBrakeReason = reason ?? 'none';
     } else {
       const target = here.headingZ !== 0 && Math.abs(here.headingX) > 0.2 ? CAB_CRUISE_SPEED * 0.55 : CAB_CRUISE_SPEED;
+      cab.lastBrakeReason = 'none';
       cab.speed = cab.speed < target ? Math.min(target, cab.speed + CAB_ACCEL * FIXED_STEP_SEC) : Math.max(target, cab.speed - CAB_BRAKE * FIXED_STEP_SEC);
     }
     cab.braking = shouldBrake;
@@ -542,7 +586,11 @@ export class TrafficSystem {
   private replenishCabs(env: TrafficEnvironment) {
     this.routes.forEach((compiled, routeId) => {
       const driving = this.cabs.filter((cab) => cab.mode === 'driving' && cab.routeId === routeId);
-      if (driving.length >= (CAB_TARGET_COUNTS[routeId] ?? 1) || this.cabs.length >= MAX_CABS + (this.layout.parkedCabs?.length ?? 0)) return;
+      if (
+        driving.length >= (this.layout.cabStarts?.length ?? CAB_TARGET_COUNTS[routeId] ?? 1) ||
+        this.cabs.length >= MAX_CABS + (this.layout.parkedCabs?.length ?? 0)
+      )
+        return;
       // Spawn at the free point farthest from other cabs and players.
       let bestDistance = 0,
         bestScore = -1;
@@ -575,7 +623,8 @@ export class TrafficSystem {
   private brokenTruckInstigator(car: CableCar, env: TrafficEnvironment): number | null {
     const lead = car.z + car.direction * (CABLE_CAR_DIMENSIONS.lengthM / 2 - 1);
     for (const offset of [-0.5, 0, 0.5]) {
-      const segment = Math.floor((lead + offset - TRACK_MIN_Z) / RAIL_SEGMENT_LENGTH_M);
+      const distance = this.circuit ? (car.distance + CABLE_CAR_DIMENSIONS.lengthM / 2 - 1 + offset) % this.circuit.length : lead + offset - TRACK_MIN_Z;
+      const segment = Math.floor(distance / RAIL_SEGMENT_LENGTH_M);
       for (const rail of [car.trackIndex * 2, car.trackIndex * 2 + 1]) if (env.isRailSegmentBroken(rail, segment)) return env.railInstigator(rail, segment);
     }
     return null;
@@ -583,7 +632,7 @@ export class TrafficSystem {
 
   private driveCableCar(car: CableCar, env: TrafficEnvironment) {
     car.bellCooldown = Math.max(0, car.bellCooldown - 1);
-    const x = CABLE_CAR_TRACK_CENTERS_X[car.trackIndex];
+    const x = car.position[0];
     if (car.mode === 'dwell') {
       car.dwellTicks--;
       if (car.dwellTicks <= 0) {
@@ -603,14 +652,27 @@ export class TrafficSystem {
       }
       let blocked = false;
       for (const player of env.playerPositions) {
-        const ahead = (player[2] - car.z) * car.direction;
-        if (Math.abs(player[0] - x) < 1.6 && ahead > CABLE_CAR_DIMENSIONS.lengthM / 2 && ahead < 18 && Math.abs(player[1] - car.position[1]) < 3) {
+        const tangent = this.circuit ? routeSample(this.circuit, car.distance) : { headingX: 0, headingZ: car.direction };
+        const ahead = (player[0] - x) * tangent.headingX + (player[2] - car.z) * tangent.headingZ;
+        const lateral = (player[0] - x) * tangent.headingZ - (player[2] - car.z) * tangent.headingX;
+        if (Math.abs(lateral) < 1.6 && ahead > CABLE_CAR_DIMENSIONS.lengthM / 2 && ahead < 18 && Math.abs(player[1] - car.position[1]) < 3) {
           this.ring(car, 'warning', env);
           if (ahead < CABLE_CAR_DIMENSIONS.lengthM / 2 + 4) blocked = true;
         }
       }
       const target = blocked ? 0 : CABLE_SPEED_MPS;
       car.speed = car.speed < target ? Math.min(target, car.speed + 0.8 * FIXED_STEP_SEC) : Math.max(target, car.speed - 2.5 * FIXED_STEP_SEC);
+      if (this.circuit) {
+        car.distance = (car.distance + car.speed * FIXED_STEP_SEC) % this.circuit.length;
+        const pose = this.circuitPose(this.circuit, car.distance);
+        car.position = pose.position;
+        car.z = pose.position[2];
+        car.rotation = pose.rotation;
+        car.velocity = [pose.heading[0] * car.speed, 0, pose.heading[2] * car.speed];
+        car.body.setNextKinematicTranslation(toRapierVector(car.position));
+        car.body.setNextKinematicRotation(toRapierRotation(car.rotation));
+        return;
+      }
       const before = car.z;
       car.z += car.direction * car.speed * FIXED_STEP_SEC;
       for (const crossing of [30, 20, -16, -26]) {
@@ -626,6 +688,7 @@ export class TrafficSystem {
         car.speed = 0;
       }
     }
+    if (this.circuit) return;
     const y = streetElevationAt(x, car.z);
     car.position = [x, y, car.z];
     car.rotation = this.cableCarRotation(x, car.z);
@@ -644,7 +707,12 @@ export class TrafficSystem {
     car.mode = 'derailed';
     const forward = Math.max(car.speed, 3) * car.direction;
     const lateral = (car.trackIndex === 0 ? -1 : 1) * (1.2 + this.random.next());
-    const velocity: Vec3 = [lateral + deltaV[0], 5.5 + deltaV[1], forward + deltaV[2]];
+    const heading = this.circuit ? routeSample(this.circuit, car.distance) : { headingX: 0, headingZ: 1 };
+    const velocity: Vec3 = [
+      lateral * heading.headingZ + forward * heading.headingX + deltaV[0],
+      5.5 + deltaV[1],
+      forward * heading.headingZ - lateral * heading.headingX + deltaV[2],
+    ];
     car.body.setBodyType(R.RigidBodyType.Dynamic, true);
     car.body.setLinvel(toRapierVector(velocity), true);
     car.body.setAngvel({ x: -car.direction * 1.1, y: (this.random.next() - 0.5) * 1.6, z: lateral * 0.35 }, true);
