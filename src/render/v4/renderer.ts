@@ -1553,7 +1553,8 @@ export class RumbleV4Renderer {
       debris: D,
       debrisCount: count,
       drawWires: this.wiresUploaded,
-      drawDistrict: !!this.world?.road,
+      // The off-map financial district belongs to the California Street slice, whose road has no fitted planes.
+      drawDistrict: !!this.world?.road && !this.world.road.planes,
       canopy: this.canopy.select(this.camPos, this.camTarget, this.fovDeg, this.outputWidth / this.outputHeight, this.settings.leaves),
       leafCubes: this.canopy.count,
       meshDraws,

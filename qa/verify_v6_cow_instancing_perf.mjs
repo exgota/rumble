@@ -94,7 +94,6 @@ async function bootHarness(browser, origin, configuration) {
     renderer.resize(configuration.width, configuration.height);
     const city = await loadSanFranciscoCity();
     // The game drops the straight road cap and the off-map district for Bell Exchange.
-    city.world.road = undefined;
     await renderer.streamWorld(city);
     await renderer.finishMeshing();
     extendCityView(renderer);

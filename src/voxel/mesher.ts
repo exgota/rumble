@@ -4,7 +4,7 @@
  *
  * Packed vertex (2 x u32, 4 vertices per quad, drawn with a shared quad index buffer):
  *   word0 = x | y << 10 | z << 19 | normalId << 29        (voxel-corner coordinates, y < 512)
- *   word1 = voxelByte | ao << 8 | road grade (per mille) << 10 | signed vertical millimetres << 20
+ *   word1 = voxelByte | ao << 8 | street grade (per mille fall toward +X) << 10 | signed vertical millimetres << 20
  * normalId: 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z.
  * Entity volume meshes (meshVolume) instead carry a signed seven-bit normal in bits 10-30 of word1.
  */
@@ -16,6 +16,8 @@ import {
   CHUNKS_X,
   CHUNKS_Y,
   CHUNKS_Z,
+  GRID_X,
+  GRID_Z,
   chunkCoordsOf,
   chunkIndexOf,
   type VoxelWorld,
@@ -193,34 +195,70 @@ const chunkWriter = new QuadWriter(4096);
 const CELL_MM = VOXEL_SIZE_M * 1000;
 const ORIGIN_MM = WORLD_ORIGIN[1] * 1000;
 
-/** Move only existing road faces. At a 20 cm riser both top edges land on the
- * same seam. Exposed lower layers of a crater retain their original heights.
- * Store the correction in the unused bits of the packed vertex, including for shadows. */
+const exclusionMasks = new WeakMap<object, Uint8Array>();
+/** Street paving: roadway, sidewalk, rails and slot iron, paint, granite curb and quay slate. */
+const PAVING = new Uint8Array(64);
+for (const material of [
+  VoxelMat.Asphalt, VoxelMat.WetAsphalt, VoxelMat.Sidewalk, VoxelMat.SteelRail, VoxelMat.LaneYellow, VoxelMat.WoodTrim,
+  VoxelMat.TransamericaStone, VoxelMat.MetalGunmetal, VoxelMat.PlasterSlate,
+]) PAVING[material] = 1;
+
+/** One byte per ground column: 1 where the street grade does not apply. Built once per descriptor,
+ * in each thread that fits meshes. */
+function exclusionMask(road: NonNullable<VoxelWorld['road']>): Uint8Array {
+  let mask = exclusionMasks.get(road);
+  if (mask) return mask;
+  mask = new Uint8Array(GRID_X * GRID_Z);
+  const rectangles = road.exclusions ?? [];
+  for (let n = 0; n + 3 < rectangles.length; n += 4) {
+    const i0 = Math.max(0, rectangles[n]), i1 = Math.min(GRID_X, rectangles[n + 2]);
+    for (let k = Math.max(0, rectangles[n + 1]); k < Math.min(GRID_Z, rectangles[n + 3]); k++) mask.fill(1, k * GRID_X + i0, k * GRID_X + i1);
+  }
+  exclusionMasks.set(road, mask);
+  return mask;
+}
+
+/** Lay the pristine ground on the continuous street grade. Only corners that sit on the ground's
+ * original top plane move, by less than a voxel, so a 20 cm riser collapses onto the seam between
+ * its two treads while crater floors, crater walls below the surface and everything standing on
+ * the street keep their voxel heights. The correction lives in unused bits of the packed vertex,
+ * so the main draw, depth prepass and sun all see the same surface. */
 export function fitRoadSurface(road: NonNullable<VoxelWorld['road']>, words: Uint32Array): void {
+  const planes = road.planes;
+  if (!planes) return;
+  const mask = exclusionMask(road);
   for (let i = 0; i < words.length; i += WORDS_PER_QUAD) {
-    const first = words[i], opposite = words[i + 4];
-    const center = ((first & 1023) + (opposite & 1023)) * 0.5;
-    if (center < road.first || center > road.end) continue;
-    const direction = first >>> 29;
-    const top = direction === 2;
-    const curb = direction < 2 && (center === road.first || center === road.end);
-    const material = words[i + 1] & 63;
-    if (!curb && (material < VoxelMat.Asphalt || material > VoxelMat.LaneYellow)) continue;
-    const z0 = (first >>> 19) & 1023;
-    const z1 = (opposite >>> 19) & 1023;
-    const rise = road.heights[z1] - road.heights[z0];
-    const slope = top && z1 !== z0 ? Math.round(1000 * rise / (CELL_MM * (z1 - z0))) : 0;
-    const slot = direction >= 2 && road.slots.includes(Math.floor(center));
-    const slotEdge = direction < 2 && (road.slots.includes(center) || road.slots.includes(center - 1));
-    const quantized = Math.round((road.heights[z1] + road.heights[z0]) * 0.5 / CELL_MM) * CELL_MM;
+    const normal = words[i] >>> 29;
+    if (normal === 3) continue;
+    const axis = normal >> 1;
+    let x0 = 1023, x1 = 0, z0 = 1023, z1 = 0;
     for (let j = i; j < i + WORDS_PER_QUAD; j += 2) {
-      const row = (words[j] >>> 19) & 1023;
-      const height = ORIGIN_MM + ((words[j] >>> 10) & 511) * CELL_MM;
-      const recessed = slot || (slotEdge && height < quantized);
-      const delta = road.heights[row] - height - (recessed ? CELL_MM : 0);
-      if (curb && height !== quantized) continue;
-      if (Math.abs(delta) <= CELL_MM * 0.6) words[j + 1] |= (delta << 20) | (slope << 10);
+      const x = words[j] & 1023, z = (words[j] >>> 19) & 1023;
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+      z0 = Math.min(z0, z); z1 = Math.max(z1, z);
     }
+    const material = words[i + 1] & 63;
+    let moved = false;
+    for (let j = i; j < i + WORDS_PER_QUAD; j += 2) {
+      const x = words[j] & 1023, y = (words[j] >>> 10) & 511, z = (words[j] >>> 19) & 1023;
+      if (x < road.first || x > road.end) continue;
+      // The column of the solid cell that owns this face, at this corner.
+      const column = axis === 0 ? (normal === 0 ? x - 1 : x) : x === x0 ? x0 : x1 - 1;
+      const row = axis === 2 ? (normal === 4 ? z - 1 : z) : z === z0 ? z0 : z1 - 1;
+      if (column < 0 || column >= GRID_X || row < 0 || row >= GRID_Z || mask[column + row * GRID_X]) continue;
+      // Treads are paving. A floor laid at street level inside a building stays level.
+      const tread = y === planes[column] && (normal !== 2 || PAVING[material]);
+      const riser = axis === 0 && y === planes[normal === 0 ? x : x - 1];
+      if (!tread && !riser) continue;
+      const delta = road.heights[x] - (ORIGIN_MM + y * CELL_MM);
+      if (Math.abs(delta) > CELL_MM * 0.6) continue;
+      words[j + 1] |= delta << 20;
+      moved = true;
+    }
+    if (!moved || normal !== 2 || x1 === x0) continue;
+    // Per mille fall toward +x across the tread, for the shading normal.
+    const grade = Math.max(0, Math.min(1023, Math.round((1000 * (road.heights[x0] - road.heights[x1])) / (CELL_MM * (x1 - x0)))));
+    for (let j = i + 1; j < i + WORDS_PER_QUAD; j += 2) words[j] |= grade << 10;
   }
 }
 

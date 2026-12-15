@@ -23,7 +23,8 @@ import {
   CYBERCAB_SHADING_PROFILE, CYBERCAB_WHEEL_RADIUS_M, CYBERCAB_WIDTH_M,
 } from '../../voxel/assets_cybercab';
 import { GLSL_COMMON, GLSL_FRAME, GLSL_TRACE, glslHeader, type GlslOptions } from './glsl_common';
-import { LANE_LINE_X, LANE_LINE_ZONE, STREET_SURFACE_HEIGHT } from './wgsl';
+import { farFieldSource } from './bay_bridge';
+import { STREET, streetFieldSource } from './street_markings';
 
 /** The WebGPU path's Cybercab body normal (CYBERCAB_NORMAL_WGSL in wgsl.ts) for the fallback. */
 const CYBERCAB_NORMAL_GLSL = /* glsl */ `
@@ -159,14 +160,10 @@ const DECODE_CORNER = /* glsl */ `
 vec3 decodeCorner(uint w0) {
   return vec3(float(w0 & 1023u), float((w0 >> 10u) & 511u), float((w0 >> 19u) & 1023u));
 }
+// Lay the pristine ground on the continuous street grade (see fitRoadSurface).
 vec3 streetCorner(vec3 c, uint attributes) {
   vec3 p = ORIGIN + c * VOXEL;
   p.y += float(int(attributes) >> 20) * 0.001;
-  vec2 centers = frame.tracks.xy;
-  float offset = p.x - (p.x > 0.5 * (centers.x + centers.y) ? centers.y : centers.x);
-  if (abs(offset) < 0.51 * VOXEL && p.z >= frame.tracks.z && (attributes & 63u) <= 5u) {
-    p.x += sign(offset) * (frame.tracks.w - VOXEL * 0.5);
-  }
   return p;
 }
 `;
@@ -186,7 +183,8 @@ void main() {
   vNormalId = aPacked.x >> 29u;
   vMat = aPacked.y & 255u;
   vAo = float((aPacked.y >> 8u) & 3u) / 3.0;
-  vWorldNormal = normalFromId(vNormalId) - vec3(0.0, 0.0, float((aPacked.y >> 10u) & 1023u) * 0.001);
+  // The street grade falls toward +x.
+  vWorldNormal = normalFromId(vNormalId) + vec3(float((aPacked.y >> 10u) & 1023u) * 0.001, 0.0, 0.0);
   vPreviousClip = vec4(0.0);
   vKind = 0u;
 }
@@ -451,10 +449,38 @@ void main() {
   return /* glsl */ `${head}
 ${FACADE_FINISH_GLSL}
 ${TREE_SURFACE_GLSL}
+${streetFieldSource('glsl')}
 void main() {
   vec3 nl = normalFromId(vNormalId);
   ivec3 cell = ivec3(floor(vVoxelPos - nl * 0.5));
   uint m = vMat & 63u;
+  // The pristine street surface takes its paving from the surveyed field, not from the 0.2 m
+  // cells: roadway, granite curb and the sidewalk edge follow the loop curves exactly. Crater
+  // floors lie a voxel or more below the grade and keep their cells.
+  vec2 streetPoint = streetPlan(vWorldPos);
+  vec2 tramNearest = vec2(1e4, 0.0);
+  vec2 cabNearest = vec2(1e4, 0.0);
+  float tramDistance = 1e4;
+  float cabDistance = 1e4;
+  float curbDistance = 1e4;
+  bool paved = false;
+  bool paving = m == 1u || m == 2u || m == 3u || m == 4u || m == 5u || m == 12u || m == 14u || m == 20u || m == 31u;
+  if (vKind == 0u && vNormalId == 2u && paving && abs(vWorldPos.y - streetGradeY(streetPoint.x)) < 0.06) {
+    tramNearest = tramOffset(streetPoint);
+    cabNearest = cabOffset(streetPoint);
+    tramDistance = length(tramNearest);
+    cabDistance = length(cabNearest);
+    curbDistance = min(min(tramDistance - ${STREET.tramHalfWidth}, cabDistance - ${STREET.cabHalfWidth}), crestGap(streetPoint));
+    if (curbDistance < 0.0) {
+      m = 1u;
+      paved = true;
+    } else if (curbDistance < ${STREET.curb}) {
+      m = 20u;
+    } else if (curbDistance < ${STREET.curb} + 0.4) {
+      m = 3u;
+    }
+  }
+  bool curbStone = m == 20u && curbDistance < ${STREET.curb};
   int mi = int(m);
   bool scorched = (vMat & 64u) != 0u;
   bool car = (vMat & 128u) != 0u;
@@ -489,18 +515,16 @@ void main() {
   float lanePaint = 0.0;
   float roadRoughness = 0.0;
   float railCrown = 0.0;
+  float gutter = 0.0;
   vec2 pavementFootprint = max(fwidth(vWorldPos.xz) * 0.5, vec2(0.004));
-  float railFootprint = clamp(fwidth(vVoxelPos.x) * 0.5, 0.01, 0.45);
-  bool crosswalk = m == 3u && abs(vWorldPos.x) < 8.8 &&
-      (abs(vWorldPos.z - 38.0) < 6.0 || abs(vWorldPos.z + 18.0) < 6.0);
-  bool asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u || m == 5u || crosswalk);
-  // Broken road edges only: the walls of the wet cable channels keep their own surface.
-  bool channel = vWorldPos.z >= frame.tracks.z && min(abs(frame.tracks.x - vWorldPos.x), abs(frame.tracks.y - vWorldPos.x)) < frame.tracks.w + 0.02;
-  bool cutPavement = worldVoxel && axis != 1u && (m == 1u || m == 2u || m == 5u) && !channel;
+  vec2 planX = dFdx(vWorldPos.xz);
+  vec2 planY = dFdy(vWorldPos.xz);
+  bool asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u || m == 5u);
+  bool cutPavement = worldVoxel && axis != 1u && (m == 1u || m == 2u || m == 5u);
   float bevel = mix(0.8, 1.0, smoothstep(0.0, 0.075, edge));
   if (vKind == 2u) bevel = mix(0.86, 1.0, smoothstep(0.0, 0.1, edge));
   vec4 road = vec4(0.0);
-  if (worldVoxel && axis == 1u && ((flags & 16u) != 0u || crosswalk)) {
+  if (worldVoxel && axis == 1u && (flags & 16u) != 0u) {
     road = textureLod(uStreet, (vWorldPos.xz - ORIGIN.xz) / (GRID.xz * VOXEL), 0.0);
   }
   if (asphaltTop) {
@@ -530,23 +554,69 @@ void main() {
       float paint = smoothstep(0.17, 0.31, min(fp.x, 1.0 - fp.x)) * smoothstep(0.52, 0.77, road.r + (grain - 0.5) * 0.52);
       albedo = mix(albedo, p0.rgb * 0.52, paint);
     }
-    if (crosswalk) {
-      lanePaint = 0.46 * smoothstep(0.25, 0.61, wear.r + 0.2 * road.r - 0.28 * stoneHeight);
-      albedo = mix(albedo, p0.rgb, lanePaint);
-    }
-    // Worn white lines part the cable lanes from the driving lanes: 3.2 m dashes every 4.6 m.
-    float z = wp.z;
-    float lane = abs(abs(wp.x) - ${f(LANE_LINE_X)});
-    if (frame.tracks.x > -999.0 && lane < 0.07 + pavementFootprint.x && z >= frame.tracks.z && ${LANE_LINE_ZONE}
-        && abs(wp.y - (${STREET_SURFACE_HEIGHT})) < 0.07) {
-      float line = 1.0 - smoothstep(0.062 - pavementFootprint.x, 0.062 + pavementFootprint.x, lane);
-      float dash = 1.0 - smoothstep(1.6 - pavementFootprint.y, 1.6 + pavementFootprint.y, abs(fract(z / 4.6) - 0.5) * 4.6);
-      float flake = valueNoise3(vec3(wp.x * 31.0, 7.3, z * 9.0));
-      float worn = smoothstep(0.52, 0.74, flake * 0.6 + road.r * 0.7 - stoneHeight * 0.45);
-      lanePaint = line * dash * (0.15 + 0.85 * worn) * (1.0 - 0.8 * fissure);
-      albedo = mix(albedo, vec3(0.40, 0.385, 0.34) * (0.7 + 0.6 * grain), lanePaint);
+    if (paved) {
+      // Paint, rails and slot at true size. Each band integrates over the pixel footprint measured
+      // across the line, so a rail seen end-on stays sharp and one seen across stays smooth.
+      float alongX = streetFootprint(vec2(1.0, 0.0), planX, planY);
+      float alongZ = streetFootprint(vec2(0.0, 1.0), planX, planY);
+      float zebra = 0.0;
+      if (tramDistance < ${STREET.tramHalfWidth}) {
+${STREET.tramCrossings.map(([x, half]) => `        zebra = max(zebra, streetBand(streetPoint.x, ${x} - ${half}, ${x} + ${half}, alongX) * streetBand(abs(fract(streetPoint.y / 1.2 + 0.25) - 0.5), 0.0, 0.25, alongZ / 1.2));`).join('\n')}
+      }
+      if (cabDistance < ${STREET.cabHalfWidth}) {
+${STREET.cabCrossings.map(([z, half]) => `        zebra = max(zebra, streetBand(streetPoint.y, ${z} - ${half}, ${z} + ${half}, alongZ) * streetBand(abs(fract(streetPoint.x / 1.2 + 0.25) - 0.5), 0.0, 0.25, alongX / 1.2));`).join('\n')}
+      }
+      // Double yellow centre lines on the cab road, clear of the cable car tracks and the crossings.
+      float yellow = 0.0;
+      if (tramDistance > ${STREET.tramHalfWidth} && zebra == 0.0 && cabDistance < 0.3) {
+        yellow = streetBand(cabDistance, 0.05, 0.15, streetFootprint(cabNearest, planX, planY));
+      }
+      if (max(zebra, yellow) > 0.0) {
+        // Worn paint: the flaking breaks up where the aggregate stands proud.
+        float flake = valueNoise3(vec3(wp.x * 23.0, 3.1, wp.z * 23.0));
+        float worn = 0.55 + 0.45 * smoothstep(0.30, 0.66, flake * 0.6 + road.r * 0.7 - stoneHeight * 0.45);
+        vec3 white = vec3(0.47, 0.455, 0.41) * (0.8 + 0.4 * grain);
+        lanePaint = max(zebra, yellow) * worn * (1.0 - 0.8 * fissure);
+        albedo = mix(albedo, mix(white, vec3(0.50, 0.33, 0.055), step(zebra, yellow)), lanePaint);
+      }
+      vec2 railNearest = streetNearer(tramNearest, sidingOffset(streetPoint));
+      float railDistance = length(railNearest);
+      if (railDistance < ${STREET.rail} + 0.2) {
+        // Twin rails at 1.067 m gauge with the flangeways inside them, and the cable slot
+        // between its two steel slot rails on the centreline.
+        float d = railDistance;
+        float w = streetFootprint(railNearest, planX, planY);
+        float head = streetBand(d, ${STREET.rail}, ${STREET.rail} + 0.065, w);
+        float groove = streetBand(d, ${STREET.rail} - 0.04, ${STREET.rail}, w);
+        float seat = streetBand(d, ${STREET.rail} - 0.07, ${STREET.rail} + 0.10, w);
+        float slotIron = streetBand(d, 0.011, 0.075, w);
+        float slot = streetBand(d, 0.0, 0.011, w);
+        float streak = valueNoise3(vec3(wp.x * 9.0, 1.9, wp.z * 9.0));
+        float polished = streetBand(d, ${STREET.rail} + 0.006, ${STREET.rail} + 0.052, w) * (0.55 + 0.45 * smoothstep(0.2, 0.7, streak));
+        vec3 steel = mix(vec3(0.16, 0.12, 0.09), vec3(0.58, 0.57, 0.55), polished) * (0.85 + 0.3 * streak);
+        albedo = mix(albedo, vec3(0.040, 0.034, 0.028), max(seat, slotIron) * 0.6);
+        albedo = mix(albedo, steel, max(head, slotIron * 0.7));
+        albedo = mix(albedo, vec3(0.012, 0.010, 0.008), max(groove, slot));
+        metal = max(head, slotIron);
+        roadRoughness = mix(roadRoughness, mix(0.30, 0.14, polished), metal);
+        lanePaint = lanePaint * (1.0 - max(seat, slotIron));
+        railCrown = sign(d - ${STREET.rail} - 0.0325) * 0.25 * head * clamp(1.5 - 60.0 * w, 0.0, 1.0);
+      }
+      gutter = 1.0 - smoothstep(0.0, 0.45, -curbDistance);
+      albedo *= 1.0 - 0.3 * gutter;
     }
     bevel = mix(0.24, 1.0, joint) * (1.0 - 0.74 * fissure);
+  } else if (curbStone) {
+    // Granite kerb: a pale dressed top with a darker arris on the gutter side.
+    vec3 wp = vWorldPos;
+    vec4 speck = materialSample(wp.xz, 1.3, 4.0, pixel);
+    float w = max(min(pavementFootprint.x, pavementFootprint.y), 0.002);
+    albedo = vec3(0.34, 0.33, 0.31) * (0.72 + 0.56 * speck.r);
+    float arris = streetBand(curbDistance, 0.0, 0.035, w);
+    albedo = mix(albedo, vec3(0.10, 0.095, 0.088), arris);
+    rough = 0.72;
+    microNormal = faceRelief((speck.gb - 0.502) * 0.6, 1u);
+    bevel = 1.0;
   } else if (cutPavement) {
     // A broken edge shows dry aggregate standing proud of the dark binder.
     vec2 coord = vec2(axis == 0u ? vWorldPos.z : vWorldPos.x, -vWorldPos.y);
@@ -705,54 +775,15 @@ void main() {
     if (cluster || worldVoxel) microNormal = faceRelief(leaf.relief, axis);
   }
   bool wetFlag = (flags & 4u) != 0u;
-  if (((flags & 16u) != 0u || crosswalk) && axis == 1u && worldVoxel) {
+  if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Water fills wheel ruts and cracks first and leaves stone crowns standing proud.
     float level = road.g + (road.b - 0.5) * 0.23 + 0.06 * fissure - 0.548;
-    float pool = smoothstep(-0.015, 0.035, level - 0.09 * stoneHeight);
+    float pool = max(smoothstep(-0.015, 0.035, level - 0.09 * stoneHeight), 0.8 * gutter);
     wet = asphaltTop ? mix(0.30, 1.0, pool) : pool * 0.85;
     float damp = mix(clamp(0.31 + 0.45 * stoneHeight, 0.18, 0.50), 0.42, lanePaint);
     roadRoughness = mix(damp, 0.045, pool);
   } else if (wetFlag) {
     wet = 1.0;
-  }
-  if (m == 4u && axis == 1u && worldVoxel) {
-    // Cable car rail along z: an 8 cm head with a polished running band, the wheel flange
-    // groove beside it toward the slot and a grimed concrete seat on both sides.
-    float centre = vWorldPos.x > 0.5 * (frame.tracks.x + frame.tracks.y) ? frame.tracks.y : frame.tracks.x;
-    float gauge = (fp.x - 0.5) * sign(centre - vWorldPos.x);
-    float edgeWidth = railFootprint;
-    float head = 1.0 - smoothstep(0.2 - edgeWidth, 0.2 + edgeWidth, abs(fp.x - 0.5));
-    float groove = smoothstep(0.2 - edgeWidth, 0.2 + edgeWidth, gauge) * (1.0 - smoothstep(0.36 - edgeWidth, 0.36 + edgeWidth, gauge));
-    float band = 1.0 - smoothstep(0.07 - edgeWidth, 0.07 + edgeWidth, abs(gauge - 0.08));
-    float streak = valueNoise3(vec3(vWorldPos.x * 70.0, 0.0, vWorldPos.z * 1.7));
-    float patina = valueNoise3(vec3(vWorldPos.x * 9.0, 4.2, vWorldPos.z * 0.9));
-    float polished = band * smoothstep(0.18, 0.62, patina);
-    vec3 steel = mix(vec3(0.11, 0.080, 0.056), vec3(0.48, 0.41, 0.32), polished) * (0.78 + 0.44 * streak);
-    albedo = mix(vec3(0.036, 0.030, 0.024) * (0.6 + 0.8 * patina), steel, head);
-    albedo = mix(albedo, vec3(0.011, 0.009, 0.007), groove);
-    metal = head;
-    rough = mix(mix(0.62, 0.90, groove), mix(0.31, 0.155, polished) + 0.08 * (streak - 0.5), head);
-    wet = mix(0.20 * (1.0 - groove), 0.54, head);
-    // The rounded crown turns only a thin line of the head toward the low sun.
-    railCrown = (fp.x - 0.5) * 1.4 * head * clamp(1.5 - 6.0 * edgeWidth, 0.0, 1.0);
-    bevel = 1.0;
-  }
-  if (asphaltTop && vWorldPos.z >= frame.tracks.z) {
-    vec2 delta = abs(frame.tracks.xy - vWorldPos.x);
-    float lip = min(delta.x, delta.y) - frame.tracks.w;
-    float edgeWidth = railFootprint * VOXEL;
-    // A narrow steel angle lines the cable slot, set in a strip of grimed concrete.
-    float seat = 1.0 - smoothstep(0.085 - edgeWidth, 0.085 + edgeWidth, lip);
-    float angle = 1.0 - smoothstep(0.024 - edgeWidth, 0.024 + edgeWidth, lip);
-    float slotFloor = 1.0 - smoothstep(-edgeWidth, edgeWidth, lip);
-    float streak = valueNoise3(vec3(vWorldPos.x * 70.0, 1.9, vWorldPos.z * 1.7));
-    albedo = mix(albedo, vec3(0.034, 0.028, 0.022), seat);
-    albedo = mix(albedo, vec3(0.17, 0.132, 0.095) * (0.72 + 0.56 * streak), angle);
-    albedo = mix(albedo, vec3(0.022, 0.018, 0.014), slotFloor);
-    metal = 0.9 * angle * (1.0 - slotFloor);
-    roadRoughness = mix(mix(roadRoughness, 0.62, seat), 0.36 + 0.1 * (streak - 0.5), angle);
-    wet = mix(wet, 0.30, seat);
-    bevel = mix(bevel, 1.0, seat);
   }
   float emissive = 0.0;
   if (length(p1.rgb) > 0.0) {
@@ -797,7 +828,7 @@ void main() {
   albedo *= mix(1.0, 0.72, wet * (1.0 - metal));
   // damp film stays slightly blurry; only standing water (and wet steel) approach mirror roughness
   if (asphaltTop && !scorched) rough = roadRoughness;
-  else if (m != 4u) rough = mix(rough, metal > 0.5 ? 0.16 : 0.08, wet * wet);
+  else rough = mix(rough, metal > 0.5 ? 0.16 : 0.08, wet * wet);
   float emisOut = cinder ? 1.6 : emissive * (vKind == 2u ? 0.28 : 1.0);
   if (vKind == 3u && m == 33u) emisOut = 0.2 + 8.0 * vAo;
   if (anchored && m == 26u) emisOut *= 0.38;
@@ -1228,70 +1259,7 @@ float shadowLit(vec3 p) {
   return textureLod(uShadowMap, vec3(uv, ref), 0.0);
 }
 
-// Far field beyond the voxel slice: the East Bay range and shore town, Yerba Buena Island and the
-// suspension bridge. Each layer tints the sky behind it, so it stays attached to the horizon at
-// every weather phase.
-vec3 farField(vec3 ro, vec3 rd, vec3 col) {
-  vec3 c = col;
-  if (rd.y < 0.46 && rd.z < -0.001) {
-    float golden = smoothstep(0.0, 1.0, frame.prevCamPos.w);
-    // Backlit layers keep the sky's brightness but little of its colour.
-    vec3 veil = mix(col, mix(vec3(luminance(col)), col, 0.55), golden);
-    float th = (-5200.0 - ro.z) / rd.z;
-    if (th > 0.0) {
-      vec3 hp = ro + rd * th;
-      float ridge = 450.0 + 520.0 * (fbm3(vec3(hp.x * 0.0011, 0.0, 3.0)) - 0.5) + 420.0 * (fbm3(vec3(hp.x * 0.0045, 1.0, 7.0)) - 0.5);
-      // Haze pools at the shore, so the range reads strongest along its crest.
-      float range = smoothstep(-7.0, 7.0, ridge - hp.y) * (0.45 + 0.55 * smoothstep(0.0, ridge, hp.y));
-      c = mix(c, veil * mix(vec3(0.66, 0.72, 0.80), vec3(0.43, 0.42, 0.41), golden), range);
-      float lot = hp.x / 41.0;
-      float size = hashf(hash3i(ivec3(int(floor(lot)), 17, 5)));
-      if (hp.y > -2.0 && hp.y < 16.0 + 96.0 * size * size * size && fract(lot) < 0.74) {
-        c = mix(c, veil * vec3(0.56, 0.54, 0.52), 0.40);
-      }
-    }
-    float ti = (-1500.0 - ro.z) / rd.z;
-    if (ti > 0.0) {
-      vec3 hp = ro + rd * ti;
-      float across = (hp.x - 75.0) / 125.0;
-      float shoulder = (hp.x + 65.0) / 70.0;
-      // A summit and a lower shoulder with a wooded, broken skyline.
-      float hill = max(exp(-across * across), 0.55 * exp(-shoulder * shoulder));
-      float crest = 108.0 * hill * (0.62 + 0.76 * fbm3(vec3(hp.x * 0.030, 2.0, 5.0)));
-      float island = smoothstep(-2.0, 2.0, crest - hp.y) * smoothstep(4.0, 12.0, crest) * (0.50 + 0.50 * smoothstep(0.0, crest + 1.0, hp.y));
-      c = mix(c, veil * mix(vec3(0.52, 0.62, 0.72), vec3(0.37, 0.35, 0.31), golden), island);
-    }
-    // Perspective intersection with a distant bridge crossing the bay obliquely.
-    // Tower legs, cross bracing, deck truss, hangers and parabolic main cables
-    // remain fixed in world coordinates as the camera travels downhill.
-    float denominator = rd.z - 0.76 * rd.x;
-    float tb = (-660.0 - ro.z + 0.76 * ro.x) / min(-0.001, denominator);
-    if (denominator < -0.01 && tb > 0.0) {
-      vec3 bp = ro + rd * tb;
-      float x = bp.x;
-      float y = bp.y / 1.18;
-      if (x > -165.0 && x < 465.0 && y > 0.0 && y < 185.0) {
-        float span = (x + 16.0) / 118.0;
-        float along = fract(span);
-        float tower = abs(fract(span + 0.5) - 0.5) * 118.0;
-        float cable = 111.0 + 69.0 * (2.0 * along - 1.0) * (2.0 * along - 1.0);
-        float rung = abs(fract(y / 24.0) - 0.5);
-        float truss = abs(fract(x / 9.5) - 0.5);
-        float deck = abs(y - 97.0);
-        bool towerLeg = tower > 6.1 && tower < 10.0;
-        bool brace = tower < 7.5 && (abs(tower - abs(rung - 0.25) * 30.0) < 1.28 || rung < 0.044);
-        bool wires = abs(y - cable) < 1.55 || (y < cable && y > 97.0 && truss < 0.065);
-        bool girder = deck < 5.0 && (deck > 1.5 || abs(truss * 16.0 - 4.0 - (y - 97.0)) < 1.8);
-        if (towerLeg || brace || wires || girder) {
-          vec3 air = veil * mix(vec3(0.90, 0.93, 0.97), vec3(0.36, 0.34, 0.31), golden);
-          c = mix(air, vec3(0.15, 0.12, 0.09), exp(-tb * frame.fogColor.a * 0.66));
-        }
-      }
-    }
-  }
-  return c;
-}
-
+${farFieldSource('glsl')}
 // Haze across the waterfront: the sky just above the horizon, a little darker, so each layer of
 // distance stays separate from the sky behind it. It pools near the ground and roofs emerge from it.
 vec3 distantHaze(vec3 color, vec3 wp, vec3 rd, float dist) {

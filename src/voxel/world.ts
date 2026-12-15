@@ -60,9 +60,12 @@ export const inGrid = (i: number, j: number, k: number): boolean =>
   i >= 0 && j >= 0 && k >= 0 && i < GRID_X && j < GRID_Y && k < GRID_Z;
 
 export class VoxelWorld implements VoxelSink {
-  /** Optional millimetre heights at row boundaries for the continuous road cap.
-   * Occupancy, ray queries, structural support and holes remain voxel based. */
-  road?: { first: number; end: number; heights: Int32Array; slots: number[] };
+  /** Optional continuous street grade drawn over the pristine voxel ground. The grade runs along x:
+   * `heights` holds the surface in millimetres at every x corner and `planes` the voxel row of the
+   * ground's top face in every x column. Corners with x outside [first, end] and columns inside an
+   * exclusion rectangle [i0, k0, i1, k1) keep their voxel heights. A stream without planes carries
+   * no fitted grade. Occupancy, ray queries, structural support and holes remain voxel based. */
+  road?: { first: number; end: number; heights: Int32Array; slots: number[]; planes?: ArrayLike<number>; exclusions?: number[] };
   /** Fine voxel volumes drawn over the 20 cm grid; see `architectural_detail.ts`. */
   architecturalDetails: ArchitecturalDetail[] = [];
   readonly chunks: (VoxelChunk | undefined)[] = new Array(CHUNK_COUNT);

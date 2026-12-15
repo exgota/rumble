@@ -7,7 +7,10 @@ export const ORIGIN_X = -96;
 export const ORIGIN_Z = -105.6;
 export const point = (x: number, y: number, z: number): Vec3 => [x + ORIGIN_X, y, z + ORIGIN_Z];
 export const snap = (metres: number) => Math.round(metres * 5) / 5;
-export const street = (x: number) => 5.2 + Math.max(0, Math.min(50, 60 - x)) * 0.18 - Math.min(24, Math.max(0, x - 132)) * 0.1;
+/** The street level, its 18% climb west of `west` to the crest and its 10% fall east of `east`. */
+export const STREET_PROFILE = { level: 5.2, west: 60, westRun: 50, westGrade: 0.18, east: 132, eastRun: 24, eastGrade: 0.1 } as const;
+const { level, west, westRun, westGrade, east, eastRun, eastGrade } = STREET_PROFILE;
+export const street = (x: number) => level + Math.max(0, Math.min(westRun, west - x)) * westGrade - Math.min(eastRun, Math.max(0, x - east)) * eastGrade;
 export const shoreline = (z: number) => (z < 60 ? WIDTH : z < 74 ? 160 + ((74 - z) * 32) / 14 : Math.max(148, Math.min(160, 316 - z)));
 export const water = (x: number, z: number) => x >= shoreline(z) || z < 0 || z >= DEPTH;
 export const basement = (x: number, z: number) => (x >= 93 && x < 99 && z >= 92 && z < 128) || (x >= 86 && x < 106 && z >= 128 && z < 150);
@@ -108,8 +111,43 @@ export class TransitCircuit {
   }
 }
 
-export const tramCircuit = new TransitCircuit(circuit(12, 64, 154, 112, 96, 6, false));
-export const cabCircuit = new TransitCircuit(circuit(10, 72, 166, 120, 88, 5.2, true));
+/** A transit loop: a rounded rectangle with a station inset at the centre of its two long sides.
+ * With `swap` the plan's x and z are interchanged on the ground. */
+export interface CircuitPlan {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  center: number;
+  inset: number;
+  swap: boolean;
+}
+export const CIRCUIT_RADIUS = 12;
+export const TRAM_PLAN: CircuitPlan = { left: 12, top: 64, right: 154, bottom: 112, center: 96, inset: 6, swap: false };
+export const CAB_PLAN: CircuitPlan = { left: 10, top: 72, right: 166, bottom: 120, center: 88, inset: 5.2, swap: true };
+const plan = ({ left, top, right, bottom, center, inset, swap }: CircuitPlan) => circuit(left, top, right, bottom, center, inset, swap);
+export const tramCircuit = new TransitCircuit(plan(TRAM_PLAN));
+export const cabCircuit = new TransitCircuit(plan(CAB_PLAN));
+/** Paved half widths either side of each loop's centreline, and the granite curb beyond. */
+export const TRAM_ROAD_HALF_WIDTH = 3.6;
+export const CAB_ROAD_HALF_WIDTH = 3;
+export const CURB_WIDTH = 0.2;
+/** Cable car track gauge (3 ft 6 in) between the rail heads' inner faces, centred on the cable slot. */
+export const CABLE_GAUGE = 1.067;
+/** The paved crest at the top of the hill, where the west loop turns. */
+export const CREST_PAVING = { x: 1.2, z: 57.6, east: 15.6, south: 114 };
+/** The crest siding that holds the lobby cable car. It leaves the crest's west edge on the lobby
+ * axis (the heading of LOBBY_YAW in game_client.ts), then a single curve of `radius` joins the
+ * tram loop's north straight where that straight leaves its corner, so both curves meet the
+ * straight on a common tangent. */
+export const CREST_SIDING = { heading: 0.2496, radius: 65 } as const;
+/** Zebra crossings: the loop each one crosses and the centre and half length of its bars. */
+export const CROSSWALKS = [
+  { loop: 'tram', x: 47, half: 3 },
+  { loop: 'tram', x: 135, half: 3 },
+  { loop: 'cab', z: 35, half: 3 },
+  { loop: 'cab', z: 139, half: 3 },
+] as const;
 export const onRail = (offset: number) => Math.abs(Math.abs(offset) - 0.54) <= 0.112;
 export const links = [
   [96, 102, 96, 122, 13.2, 13.2, 4, 'garden'],
