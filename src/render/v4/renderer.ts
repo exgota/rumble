@@ -296,7 +296,7 @@ export class RumbleV4Renderer {
     const t2 = performance.now();
     this.statsState.initialMeshMs = t1 - t0;
     this.statsState.initialOccupancyMs = t2 - t1;
-    for (let r = 0; r < REGION_COUNT; r++) this.backend.uploadRegion(r, this.meshes.regionMeshes[r]);
+    this.backend.uploadWorld(this.meshes);
     this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
     this.resetHistoryNext = true;
   }
@@ -309,15 +309,7 @@ export class RumbleV4Renderer {
     this.sunInvalid = true;
     const meshStats = this.meshes.rebuild(this.world, dirty);
     const occStats = this.occupancy.updateChunks(this.world, dirty);
-    const touchedRegions = new Set<number>();
-    for (const ci of dirty) {
-      const cx = ci % 60;
-      const rest = (ci - cx) / 60;
-      const cy = rest % 32;
-      const cz = (rest - cy) / 32;
-      touchedRegions.add((cx >> 2) + 15 * ((cy >> 2) + 8 * (cz >> 2)));
-    }
-    for (const r of touchedRegions) this.backend.uploadRegion(r, this.meshes.regionMeshes[r]);
+    this.backend.uploadWorld(this.meshes, dirty);
     this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
     this.statsState.lastChunkRebuildMs = meshStats.ms;
     this.statsState.lastChunksRebuilt = meshStats.chunksMeshed;

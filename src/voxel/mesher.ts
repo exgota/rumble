@@ -332,7 +332,7 @@ export class WorldMeshCache {
   /** Mesh every allocated chunk of the world. */
   rebuildAll(world: VoxelWorld): MeshRebuildStats {
     const all: number[] = [];
-    for (let i = 0; i < world.chunks.length; i++) if (world.chunks[i]) all.push(i);
+    for (let i = 0; i < world.chunks.length; i++) if (world.chunks[i] || this.chunkMeshes.has(i)) all.push(i);
     world.dirtyChunks.clear();
     return this.rebuild(world, all);
   }

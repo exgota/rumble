@@ -9,7 +9,8 @@ import { ENTITY_BIN_COUNT } from './entity_bins';
 import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT } from '../../voxel/world';
 import { COLUMN_COUNT, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
-import { WORDS_PER_QUAD } from '../../voxel/mesher';
+import { WorldGeometry } from './visibility';
+import { WORDS_PER_QUAD, type WorldMeshCache } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
 import { FRAME_FLOATS, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
 import { compositeShader, directShader, gbufferShader, indirectShader, postShader, shadowMapShader } from './wgsl';
@@ -66,7 +67,7 @@ export class WebGpuBackend implements RenderBackend {
   private indexBuffer: GPUBuffer;
   private wireBuffer: GPUBuffer | null = null;
   private wireVertexCount = 0;
-  private readonly regionMeshes = new Map<number, MeshBuffer>();
+  private readonly geometry: WorldGeometry;
   private readonly entityMeshes = new Map<number, MeshBuffer>();
   private readonly bgl: Record<string, GPUBindGroupLayout> = {};
   private readonly pipelines: Record<string, GPURenderPipeline> = {};
@@ -161,6 +162,7 @@ export class WebGpuBackend implements RenderBackend {
       this.queryResolve = d.createBuffer({ size: QUERY_COUNT * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     }
     this.createLayoutsAndPipelines();
+    this.geometry = new WorldGeometry(d, this.bgl.g0);
   }
 
   private createLayoutsAndPipelines(): void {
@@ -251,6 +253,12 @@ export class WebGpuBackend implements RenderBackend {
       'none',
     );
     const shadowDepth: GPUDepthStencilState = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 };
+    this.pipelines.occluders = d.createRenderPipeline({
+      label: 'occluder-depth', layout: base,
+      vertex: { module: shadow, entryPoint: 'vsDepthWorld', buffers: [voxelVertex] },
+      primitive: { topology: 'triangle-list', cullMode: 'back' },
+      depthStencil: depthState,
+    });
     this.pipelines.shadowWorld = d.createRenderPipeline({
       label: 'shadow-world',
       layout: base,
@@ -357,6 +365,7 @@ export class WebGpuBackend implements RenderBackend {
       bloom,
     };
     const t = this.targets;
+    this.geometry.resize(t.depth);
     const v = (tex: GPUTexture) => tex.createView();
     const direct = d.createBindGroup({
       layout: this.bgl.direct,
@@ -454,8 +463,8 @@ export class WebGpuBackend implements RenderBackend {
     map.set(id, { buffer, quads: words.length / WORDS_PER_QUAD, capacityBytes });
   }
 
-  uploadRegion(region: number, words: Uint32Array | undefined): void {
-    this.uploadMesh(this.regionMeshes, region, words);
+  uploadWorld(meshes: WorldMeshCache, changed?: number[]): void {
+    this.geometry.upload(meshes, changed);
   }
 
   setEntityMesh(meshId: number, words: Uint32Array): void {
@@ -553,58 +562,29 @@ export class WebGpuBackend implements RenderBackend {
       names.push(name);
       return { querySet, beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1 };
     };
-    // ---- G-buffer ----
-    const gpass = enc.beginRenderPass({
-      label: 'gbuffer',
-      colorAttachments: [
-        { view: t.albedo.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
-        { view: t.normal.createView(), clearValue: { r: 0, g: 1, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
-        { view: t.material.createView(), clearValue: { r: 0, g: 1, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
-        { view: t.motion.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
-      ],
-      depthStencilAttachment: { view: t.depth.createView(), depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' },
-      timestampWrites: timestamps('gbuffer'),
-    });
-    gpass.setBindGroup(0, this.group0);
-    gpass.setBindGroup(1, this.group1);
-    gpass.setIndexBuffer(this.indexBuffer, 'uint32');
-    gpass.setPipeline(this.pipelines.world);
-    for (const r of s.visibleRegions) {
-      const mesh = this.regionMeshes.get(r);
-      if (mesh) this.drawMesh(gpass, mesh, 0);
+    const depthReady = this.geometry.validOccluders;
+    if (depthReady) {
+      const depthPass = enc.beginRenderPass({
+        label: 'occluder-depth', timestampWrites: timestamps('occluder-depth'), colorAttachments: [],
+        depthStencilAttachment: { view: t.depth.createView(), depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+      });
+      depthPass.setPipeline(this.pipelines.occluders);
+      depthPass.setBindGroup(0, this.group0);
+      depthPass.setBindGroup(1, this.group1);
+      this.geometry.draw(depthPass);
+      endPass(depthPass);
+      endPass(this.geometry.dispatch(enc, this.group0, 'reduceDepth', timestamps('hi-z')));
     }
-    gpass.setPipeline(this.pipelines.entity);
-    for (const draw of s.entityDraws) {
-      const mesh = this.entityMeshes.get(draw.meshId);
-      if (mesh) this.drawMesh(gpass, mesh, draw.tableIndex);
-    }
-    if (s.debrisCount > 0) {
-      gpass.setPipeline(this.pipelines.debris);
-      gpass.setBindGroup(2, this.debrisGroup);
-      gpass.draw(36, s.debrisCount);
-    }
-    gpass.setPipeline(this.pipelines.water);
-    gpass.draw(6);
-    if (s.drawWires && this.wireBuffer) {
-      gpass.setPipeline(this.pipelines.wire);
-      gpass.setVertexBuffer(0, this.wireBuffer);
-      gpass.draw(this.wireVertexCount);
-    }
-    endPass(gpass);
-
     if (s.redrawSun) {
+      endPass(this.geometry.dispatch(enc, this.group0, 'sunCull', timestamps('sun-cull')));
       const shadow = enc.beginRenderPass({
         label: 'sun-shadow-map', timestampWrites: timestamps('sun-shadow-map'), colorAttachments: [],
         depthStencilAttachment: { view: this.staticShadow.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
       });
       shadow.setBindGroup(0, this.group0);
       shadow.setBindGroup(1, this.group1);
-      shadow.setIndexBuffer(this.indexBuffer, 'uint32');
       shadow.setPipeline(this.pipelines.shadowWorld);
-      for (const r of s.shadowRegions) {
-        const mesh = this.regionMeshes.get(r);
-        if (mesh) this.drawMesh(shadow, mesh, 0);
-      }
+      this.geometry.draw(shadow);
       endPass(shadow);
     }
     if (s.redrawCasters) {
@@ -625,6 +605,44 @@ export class WebGpuBackend implements RenderBackend {
       }
       endPass(overlay);
     }
+
+    endPass(this.geometry.dispatch(enc, this.group0, depthReady ? 'cameraCull' : 'frustumCull', timestamps('chunk-cull')));
+    this.geometry.validOccluders = true;
+    // ---- G-buffer ----
+    const gpass = enc.beginRenderPass({
+      label: 'gbuffer',
+      colorAttachments: [
+        { view: t.albedo.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+        { view: t.normal.createView(), clearValue: { r: 0, g: 1, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+        { view: t.material.createView(), clearValue: { r: 0, g: 1, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+        { view: t.motion.createView(), clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+      ],
+      depthStencilAttachment: { view: t.depth.createView(), depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' },
+      timestampWrites: timestamps('gbuffer'),
+    });
+    gpass.setBindGroup(0, this.group0);
+    gpass.setBindGroup(1, this.group1);
+    gpass.setPipeline(this.pipelines.world);
+    this.geometry.draw(gpass);
+    gpass.setIndexBuffer(this.indexBuffer, 'uint32');
+    gpass.setPipeline(this.pipelines.entity);
+    for (const draw of s.entityDraws) {
+      const mesh = this.entityMeshes.get(draw.meshId);
+      if (mesh) this.drawMesh(gpass, mesh, draw.tableIndex);
+    }
+    if (s.debrisCount > 0) {
+      gpass.setPipeline(this.pipelines.debris);
+      gpass.setBindGroup(2, this.debrisGroup);
+      gpass.draw(36, s.debrisCount);
+    }
+    gpass.setPipeline(this.pipelines.water);
+    gpass.draw(6);
+    if (s.drawWires && this.wireBuffer) {
+      gpass.setPipeline(this.pipelines.wire);
+      gpass.setVertexBuffer(0, this.wireBuffer);
+      gpass.draw(this.wireVertexCount);
+    }
+    endPass(gpass);
 
     // ---- ray-traced direct sun + indirect ----
     const cpass = enc.beginComputePass({ label: 'direct', timestampWrites: timestamps('direct') });

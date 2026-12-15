@@ -670,6 +670,12 @@ export function shadowMapShader(): string {
   return /* wgsl */ `
 ${FRAME_STRUCT}
 @vertex
+fn vsDepthWorld(@location(0) packed: vec2<u32>) -> @builtin(position) vec4<f32> {
+  let c = vec3<f32>(f32(packed.x & 1023u), f32((packed.x >> 10u) & 511u), f32((packed.x >> 19u) & 1023u));
+  let wp = ORIGIN + c * VOXEL + vec3<f32>(0.0, f32(bitcast<i32>(packed.y) >> 20u) * 0.001, 0.0);
+  return frame.viewProj * vec4<f32>(wp, 1.0);
+}
+@vertex
 fn vsShadowWorld(@location(0) packed: vec2<u32>) -> @builtin(position) vec4<f32> {
   let c = vec3<f32>(f32(packed.x & 1023u), f32((packed.x >> 10u) & 511u), f32((packed.x >> 19u) & 1023u));
   let wp = ORIGIN + c * VOXEL + vec3<f32>(0.0, f32(bitcast<i32>(packed.y) >> 20u) * 0.001, 0.0);

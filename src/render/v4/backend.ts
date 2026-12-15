@@ -1,4 +1,5 @@
 /** Backend contract shared by the WebGPU (WGSL) and WebGL2 (GLSL ES 3.0) implementations. */
+import type { WorldMeshCache } from '../../voxel/mesher';
 import type { GpuTimings } from './gpu_timing';
 import type { OccupancyUploads, VoxelOccupancyGrid } from '../../voxel/occupancy';
 
@@ -35,7 +36,7 @@ export interface RenderBackend {
   readonly description: string;
   resize(width: number, height: number, outputWidth?: number, outputHeight?: number): void;
   uploadPalette(palette: Float32Array): void;
-  uploadRegion(region: number, words: Uint32Array | undefined): void;
+  uploadWorld(meshes: WorldMeshCache, changed?: number[]): void;
   uploadOccupancy(grid: VoxelOccupancyGrid, uploads: OccupancyUploads): void;
   uploadEntityHeap(heap: Uint8Array, byteStart: number, byteEnd: number, reallocated: boolean): void;
   setEntityMesh(meshId: number, words: Uint32Array): void;

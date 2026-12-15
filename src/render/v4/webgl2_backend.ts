@@ -18,7 +18,7 @@ import { BIN_DIMENSIONS, BIN_TEXTURE_HEIGHT } from './entity_bins';
 import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT, CHUNKS_X, CHUNKS_Y, CHUNKS_Z } from '../../voxel/world';
 import { SLOT_MASK_OFFSET, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
-import { WORDS_PER_QUAD } from '../../voxel/mesher';
+import { WORDS_PER_QUAD, regionOfChunk, type WorldMeshCache } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
 import { FRAME_FLOATS, HEAP_TEXTURE_WIDTH, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
 import { POOL_SLOTS_PER_ROW, POOL_SLOTS_SHIFT, SUB_BRICKS_X, SUB_BRICKS_Y, SUB_BRICKS_Z, type GlslOptions } from './glsl_common';
@@ -526,8 +526,11 @@ export class WebGl2Backend implements RenderBackend {
     map.set(id, { buffer, quads: words.length / WORDS_PER_QUAD, capacityBytes });
   }
 
-  uploadRegion(region: number, words: Uint32Array | undefined): void {
-    this.uploadMesh(this.regionMeshes, region, words);
+  uploadWorld(meshes: WorldMeshCache, changed?: number[]): void {
+    // On ANGLE Metal, splitting regions into per-chunk multi-draws raised the
+    // G-buffer time from 4.99 to 21.49 ms. Keep contiguous region batches here.
+    const regions = changed ? new Set(changed.map(regionOfChunk)) : meshes.regionMeshes.keys();
+    for (const region of regions) this.uploadMesh(this.regionMeshes, region, meshes.regionMeshes[region]);
   }
 
   setEntityMesh(meshId: number, words: Uint32Array): void {
