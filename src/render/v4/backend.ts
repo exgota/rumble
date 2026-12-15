@@ -18,6 +18,8 @@ export interface FrameSubmission {
   visibleRegions: number[];
   /** Region indices for the sun shadow map pass. */
   shadowRegions: number[];
+  redrawSun: boolean;
+  redrawCasters: boolean;
   /** Debris instances: DEBRIS_FLOATS per particle. */
   debris: Float32Array;
   debrisCount: number;

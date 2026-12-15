@@ -11,7 +11,7 @@ import { VOXEL_MATERIAL_MASK, assertWarmEmissivePalette, buildGpuPalette, materi
 import { REGION_COUNT, WorldMeshCache, meshVolume } from '../../voxel/mesher';
 import { VoxelOccupancyGrid } from '../../voxel/occupancy';
 import { VoxelVolume } from '../../voxel/sculpt';
-import { WORLD_ORIGIN, VoxelWorld } from '../../voxel/world';
+import { GRID_X, GRID_Y, GRID_Z, WORLD_ORIGIN, VoxelWorld } from '../../voxel/world';
 import { carveBeam, carveSphere, type VoxelCarveResultEx } from '../../voxel/carve';
 import { mulberry32 } from '../../voxel/noise';
 import type { WireSpan } from '../../voxel/city_layout';
@@ -30,6 +30,7 @@ import {
 } from './shader_constants';
 import {
   add,
+  dot,
   fromRotationTranslationScale,
   invert,
   lookAt,
@@ -142,6 +143,8 @@ export interface RendererStats {
   framesSubmitted: number;
   internalSize: [number, number];
   outputSize: [number, number];
+  shadowRedraws: number;
+  casterRedraws: number;
   entities: number;
   /** Visible entities that did not fit the MAX_ENTITIES table this frame (farthest first). */
   entitiesOverBudget: number;
@@ -194,6 +197,12 @@ export class RumbleV4Renderer {
   private historyCap: number;
   private resolutionScale: number;
   private sampleIndex = 0;
+  private sunRevision = 0;
+  private casterRevision = 0;
+  private sunInvalid = true;
+  private shadowDirection: Vec3 | null = null;
+  private readonly casterIds = new Uint32Array(MAX_ENTITIES);
+  private casterCount = 0;
   private internalWidth = 0;
   private internalHeight = 0;
   private outputWidth = 0;
@@ -279,6 +288,7 @@ export class RumbleV4Renderer {
 
   setWorld(world: VoxelWorld): void {
     this.world = world;
+    this.sunInvalid = true;
     const t0 = performance.now();
     this.meshes.rebuildAll(world);
     const t1 = performance.now();
@@ -296,6 +306,7 @@ export class RumbleV4Renderer {
     if (!this.world) return { chunks: 0, meshMs: 0, occupancyMs: 0 };
     const dirty = this.world.takeDirtyChunks();
     if (dirty.length === 0) return { chunks: 0, meshMs: 0, occupancyMs: 0 };
+    this.sunInvalid = true;
     const meshStats = this.meshes.rebuild(this.world, dirty);
     const occStats = this.occupancy.updateChunks(this.world, dirty);
     const touchedRegions = new Set<number>();
@@ -698,18 +709,25 @@ export class RumbleV4Renderer {
     const viewProj = multiply(new Float32Array(16), proj, view);
     const invViewProj = invert(new Float32Array(16), viewProj);
     const w = this.weather;
-    // Sun ortho frustum centred ahead of the camera.
+    // Anchor to the entire slice. A moving camera must not shift cached texels.
+    // Update both the matrix and the contents at the same angular threshold.
     const fwd = normalize(sub(this.camTarget, this.camPos));
-    const center = add(this.camPos, scale([fwd[0], 0, fwd[2]], SHADOW_MAP_HALF_EXTENT_M * 0.55));
-    const sunEye = add(center, scale(w.sunDir, 400));
-    const sunUp: Vec3 = Math.abs(w.sunDir[1]) > 0.95 ? [0, 0, 1] : [0, 1, 0];
-    const sunView = lookAt(sunEye, center, sunUp);
-    const sunProj = orthographic(-SHADOW_MAP_HALF_EXTENT_M, SHADOW_MAP_HALF_EXTENT_M, -SHADOW_MAP_HALF_EXTENT_M, SHADOW_MAP_HALF_EXTENT_M, 1, 900);
-    const sunViewProj = multiply(new Float32Array(16), sunProj, sunView);
+    if (!this.shadowDirection || dot(this.shadowDirection, w.sunDir) < Math.cos(Math.PI / 1800)) {
+      this.shadowDirection = w.sunDir;
+      this.sunInvalid = true;
+    }
+    if (this.sunInvalid) {
+      const center = add(WORLD_ORIGIN, scale([GRID_X, GRID_Y, GRID_Z], VOXEL_SIZE_M * 0.5));
+      const sunEye = add(center, scale(this.shadowDirection, 400));
+      const sunUp: Vec3 = Math.abs(this.shadowDirection[1]) > 0.95 ? [0, 0, 1] : [0, 1, 0];
+      const sunView = lookAt(sunEye, center, sunUp);
+      const extent = SHADOW_MAP_HALF_EXTENT_M;
+      const sunProj = orthographic(-extent, extent, -extent, extent, 1, 900);
+      F.set(multiply(new Float32Array(16), sunProj, sunView), FRAME.sunViewProj);
+    }
     F.set(viewProj, FRAME.viewProj);
     F.set(invViewProj, FRAME.invViewProj);
     F.set(this.prevViewProj ?? viewProj, FRAME.prevViewProj);
-    F.set(sunViewProj, FRAME.sunViewProj);
     F.set([...this.camPos, this.timeSec], FRAME.camPos);
     F.set([...this.prevCamPos, w.phase], FRAME.prevCamPos);
     F.set([...w.sunDir, w.sunIntensity], FRAME.sunDir);
@@ -783,7 +801,8 @@ export class RumbleV4Renderer {
     const f32 = new Float32Array(this.entityTable);
     const u32 = new Uint32Array(this.entityTable);
     const draws: FrameSubmission['entityDraws'] = [];
-    let row = 0;
+    let row = 0, casters = 0;
+    let castersChanged = this.sunInvalid;
     const camView = lookAt(this.camPos, this.camTarget);
     const camWorld = invert(new Float32Array(16), camView);
     // Table rows are a fixed budget: the viewmodel first, then the nearest entities. Anything past
@@ -813,6 +832,11 @@ export class RumbleV4Renderer {
       f32.set(inv, base);
       f32.set(model, base + 16);
       f32.set(e.previousModel && e.previousFrame === this.frameIndex - 1 ? e.previousModel : model, base + 44);
+      if (e.flags & ENTITY_FLAG_CASTS) {
+        if (this.casterIds[casters] !== e.id || !e.previousModel || e.previousFrame !== this.frameIndex - 1) castersChanged = true;
+        if (!castersChanged) for (let i = 0; i < 16; i++) if (model[i] !== e.previousModel![i]) { castersChanged = true; break; }
+        this.casterIds[casters++] = e.id;
+      }
       e.previousModel = model;
       e.previousFrame = this.frameIndex;
       u32[base + 32] = e.volume.sx;
@@ -856,14 +880,11 @@ export class RumbleV4Renderer {
     }
     const visible = this.frustumRegions(viewProj);
     this.statsState.visibleRegions = visible.length;
-    const shadowRegions: number[] = [];
-    const reach = SHADOW_MAP_HALF_EXTENT_M * 1.6;
-    for (let r = 0; r < REGION_COUNT; r++) {
-      if (!this.meshes.regionMeshes[r]) continue;
-      const cx = (this.regionBounds[r * 6] + this.regionBounds[r * 6 + 3]) / 2;
-      const cz = (this.regionBounds[r * 6 + 2] + this.regionBounds[r * 6 + 5]) / 2;
-      if (Math.hypot(cx - this.camPos[0], cz - this.camPos[2]) < reach) shadowRegions.push(r);
-    }
+    const shadowRegions = this.sunInvalid ? this.frustumRegions(this.frame.subarray(FRAME.sunViewProj, FRAME.sunViewProj + 16)) : [];
+    castersChanged ||= this.casterCount !== casters;
+    this.casterCount = casters;
+    if (this.sunInvalid) this.sunRevision++;
+    if (castersChanged) this.casterRevision++;
     this.backend.render({
       frame: this.frame,
       frameIndex: this.frameIndex,
@@ -873,10 +894,13 @@ export class RumbleV4Renderer {
       entityDraws: draws,
       visibleRegions: visible,
       shadowRegions,
+      redrawSun: this.sunInvalid,
+      redrawCasters: castersChanged,
       debris: D,
       debrisCount: count,
       drawWires: this.wiresUploaded,
     });
+    this.sunInvalid = false;
     this.prevViewProj = viewProj;
     this.prevCamPos = [...this.camPos] as Vec3;
     this.frameIndex++;
@@ -920,6 +944,8 @@ export class RumbleV4Renderer {
       framesSubmitted: this.frameIndex,
       internalSize: [this.internalWidth, this.internalHeight],
       outputSize: [this.outputWidth, this.outputHeight],
+      shadowRedraws: this.sunRevision,
+      casterRedraws: this.casterRevision,
       entities: this.entities.size,
       entitiesOverBudget: this.statsState.entitiesOverBudget,
       debris: this.debris.length,

@@ -82,6 +82,7 @@ export class WebGpuBackend implements RenderBackend {
     temporal: [GPUBindGroup, GPUBindGroup];
     post: [GPUBindGroup, GPUBindGroup];
   };
+  private staticShadow: GPUTexture;
   private shadowMap: GPUTexture;
   private readonly linearSampler: GPUSampler;
   private readonly shadowSampler: GPUSampler;
@@ -149,7 +150,9 @@ export class WebGpuBackend implements RenderBackend {
     }
     this.indexBuffer = d.createBuffer({ size: indices.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
     d.queue.writeBuffer(this.indexBuffer, 0, src(indices));
-    this.shadowMap = d.createTexture({ size: [SHADOW_MAP_SIZE, SHADOW_MAP_SIZE], format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    const shadowSize = [SHADOW_MAP_SIZE, SHADOW_MAP_SIZE] as const;
+    this.staticShadow = d.createTexture({ size: shadowSize, format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    this.shadowMap = d.createTexture({ size: shadowSize, format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     this.linearSampler = d.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.shadowSampler = d.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' });
     this.placeholder = d.createTexture({ size: [1, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING });
@@ -252,7 +255,7 @@ export class WebGpuBackend implements RenderBackend {
       label: 'shadow-world',
       layout: base,
       vertex: { module: shadow, entryPoint: 'vsShadowWorld', buffers: [voxelVertex] },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      primitive: { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: shadowDepth,
     });
     this.pipelines.shadowEntity = d.createRenderPipeline({
@@ -589,28 +592,39 @@ export class WebGpuBackend implements RenderBackend {
     }
     endPass(gpass);
 
-    // ---- sun shadow map (volumetric shafts) ----
-    const spass = enc.beginRenderPass({
-      label: 'sun-shadow-map',
-      timestampWrites: timestamps('sun-shadow-map'),
-      colorAttachments: [],
-      depthStencilAttachment: { view: this.shadowMap.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
-    });
-    spass.setBindGroup(0, this.group0);
-    spass.setBindGroup(1, this.group1);
-    spass.setIndexBuffer(this.indexBuffer, 'uint32');
-    spass.setPipeline(this.pipelines.shadowWorld);
-    for (const r of s.shadowRegions) {
-      const mesh = this.regionMeshes.get(r);
-      if (mesh) this.drawMesh(spass, mesh, 0);
+    if (s.redrawSun) {
+      const shadow = enc.beginRenderPass({
+        label: 'sun-shadow-map', timestampWrites: timestamps('sun-shadow-map'), colorAttachments: [],
+        depthStencilAttachment: { view: this.staticShadow.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
+      });
+      shadow.setBindGroup(0, this.group0);
+      shadow.setBindGroup(1, this.group1);
+      shadow.setIndexBuffer(this.indexBuffer, 'uint32');
+      shadow.setPipeline(this.pipelines.shadowWorld);
+      for (const r of s.shadowRegions) {
+        const mesh = this.regionMeshes.get(r);
+        if (mesh) this.drawMesh(shadow, mesh, 0);
+      }
+      endPass(shadow);
     }
-    spass.setPipeline(this.pipelines.shadowEntity);
-    for (const draw of s.entityDraws) {
-      if (!draw.castsShadowMap) continue;
-      const mesh = this.entityMeshes.get(draw.meshId);
-      if (mesh) this.drawMesh(spass, mesh, draw.tableIndex);
+    if (s.redrawCasters) {
+      // Restore the static depth before adding moving casters, so old silhouettes disappear.
+      enc.copyTextureToTexture({ texture: this.staticShadow }, { texture: this.shadowMap }, [SHADOW_MAP_SIZE, SHADOW_MAP_SIZE]);
+      const overlay = enc.beginRenderPass({
+        label: 'sun-shadow-entities', timestampWrites: timestamps('sun-shadow-entities'), colorAttachments: [],
+        depthStencilAttachment: { view: this.shadowMap.createView(), depthLoadOp: 'load', depthStoreOp: 'store' },
+      });
+      overlay.setBindGroup(0, this.group0);
+      overlay.setBindGroup(1, this.group1);
+      overlay.setIndexBuffer(this.indexBuffer, 'uint32');
+      overlay.setPipeline(this.pipelines.shadowEntity);
+      for (const draw of s.entityDraws) {
+        if (!draw.castsShadowMap) continue;
+        const mesh = this.entityMeshes.get(draw.meshId);
+        if (mesh) this.drawMesh(overlay, mesh, draw.tableIndex);
+      }
+      endPass(overlay);
     }
-    endPass(spass);
 
     // ---- ray-traced direct sun + indirect ----
     const cpass = enc.beginComputePass({ label: 'direct', timestampWrites: timestamps('direct') });

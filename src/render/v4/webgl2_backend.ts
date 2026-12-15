@@ -175,6 +175,8 @@ export class WebGl2Backend implements RenderBackend {
   private readonly entityTexture: WebGLTexture;
   private heapTexture: WebGLTexture;
   private heapRows = 1;
+  private readonly staticShadow: WebGLTexture;
+  private readonly staticShadowFbo: WebGLFramebuffer;
   private readonly shadowMap: WebGLTexture;
   private readonly shadowFbo: WebGLFramebuffer;
   private parity = 0;
@@ -279,6 +281,8 @@ export class WebGl2Backend implements RenderBackend {
     this.heapTexture = this.texture2d(gl.R32UI, HEAP_TEXTURE_WIDTH, 1, gl.NEAREST);
 
     // Sun shadow map: depth with hardware comparison (PCF via LINEAR).
+    this.staticShadow = this.texture2d(gl.DEPTH_COMPONENT32F, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, gl.NEAREST);
+    this.staticShadowFbo = this.framebuffer('sun-static', [], this.staticShadow);
     this.shadowMap = this.texture2d(gl.DEPTH_COMPONENT32F, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LESS);
@@ -875,30 +879,41 @@ export class WebGl2Backend implements RenderBackend {
     }
     if (debug) this.checkErrors('gbuffer');
 
-    // ---- sun shadow map (volumetric shafts) ----
-    if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
-    beginPass('sun-shadow-map');
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
-    gl.viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
-    gl.clearBufferfv(gl.DEPTH, 0, [1]);
-    gl.depthFunc(gl.LESS);
-    gl.enable(gl.POLYGON_OFFSET_FILL);
-    gl.polygonOffset(2, 2);
-    gl.bindVertexArray(this.voxelVao);
-    this.use('shadowWorld');
-    for (const r of s.shadowRegions) {
-      const mesh = this.regionMeshes.get(r);
-      if (mesh) this.drawMesh(mesh);
+    if (s.redrawCasters) {
+      gl.viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+      gl.depthFunc(gl.LESS);
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(2, 2);
+      gl.bindVertexArray(this.voxelVao);
+      if (s.redrawSun) {
+        if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+        beginPass('sun-shadow-map');
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.staticShadowFbo);
+        gl.clearBufferfv(gl.DEPTH, 0, [1]);
+        gl.enable(gl.CULL_FACE);
+        this.use('shadowWorld');
+        for (const r of s.shadowRegions) {
+          const mesh = this.regionMeshes.get(r);
+          if (mesh) this.drawMesh(mesh);
+        }
+        gl.disable(gl.CULL_FACE);
+      }
+      if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+      beginPass('sun-shadow-entities');
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.staticShadowFbo);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.shadowFbo);
+      gl.blitFramebuffer(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, 0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+      const shadowEntity = this.use('shadowEntity');
+      for (const draw of s.entityDraws) {
+        if (!draw.castsShadowMap) continue;
+        const mesh = this.entityMeshes.get(draw.meshId);
+        if (!mesh) continue;
+        gl.uniform1i(shadowEntity.entity, draw.tableIndex);
+        this.drawMesh(mesh);
+      }
+      gl.disable(gl.POLYGON_OFFSET_FILL);
     }
-    const shadowEntity = this.use('shadowEntity');
-    for (const draw of s.entityDraws) {
-      if (!draw.castsShadowMap) continue;
-      const mesh = this.entityMeshes.get(draw.meshId);
-      if (!mesh) continue;
-      gl.uniform1i(shadowEntity.entity, draw.tableIndex);
-      this.drawMesh(mesh);
-    }
-    gl.disable(gl.POLYGON_OFFSET_FILL);
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     gl.bindVertexArray(this.emptyVao);
@@ -1021,7 +1036,8 @@ export class WebGl2Backend implements RenderBackend {
     this.regionMeshes.clear();
     this.entityMeshes.clear();
     for (const program of Object.values(this.programs)) gl.deleteProgram(program.program);
-    for (const texture of [this.skylineTexture, this.chunkTableTexture, this.subBrickTexture, this.poolTexture, this.entityBinTexture, this.entityTexture, this.heapTexture, this.shadowMap]) gl.deleteTexture(texture);
+    for (const texture of [this.skylineTexture, this.chunkTableTexture, this.subBrickTexture, this.poolTexture, this.entityBinTexture, this.entityTexture, this.heapTexture, this.staticShadow, this.shadowMap]) gl.deleteTexture(texture);
+    gl.deleteFramebuffer(this.staticShadowFbo);
     gl.deleteFramebuffer(this.shadowFbo);
     for (const buffer of [this.frameUbo, this.paletteUbo, this.indexBuffer, this.debrisBuffer, this.wireBuffer]) if (buffer) gl.deleteBuffer(buffer);
     for (const vao of [this.voxelVao, this.debrisVao, this.wireVao, this.emptyVao]) gl.deleteVertexArray(vao);
