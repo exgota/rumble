@@ -6,13 +6,13 @@
  *   - the weapon's base pose: recoil kick and muzzle rise, look sway, walk bob, slide cant,
  *     airborne dip and landing thump, grapple sway, equip dip and settle;
  *   - every moving sub-part of the rig: breech, blast shutter, bolt, magazine, mortar drum,
- *     barrel, latch and ladder sight, cutter heat-sink fins, sling claws, portal rings and charge
- *     cell, each chasing a pose target that the reload walks through in three or four steps
+ *     barrel, latch and leaf sight, cutter vent louvres, sling jaws, portal aperture ring and
+ *     charge cell, each chasing a pose target that the reload walks through in three or four steps
  *     (unlatch, eject or vent, fresh ammo, lock).
  *
  * Critically damped springs (zeta 1) settle recoil and equip with no wobble. Underdamped springs
  * (zeta 0.55 to 0.75) give sway, landings, cants and latches a little overshoot, which reads as
- * heavy steel and brass. The springs are solved exactly per frame, so the motion does not depend
+ * heavy steel. The springs are solved exactly per frame, so the motion does not depend
  * on frame rate.
  *
  * Coordinates: the base pose is in camera space (x right, y up, z back) and rotates about the
@@ -168,13 +168,19 @@ interface WeaponFeel {
   reloadPitch: number;
 }
 
+/**
+ * Rest framing after visdev_1: every receiver runs straight down the view from the lower right, its
+ * long axis converging on the crosshair, the muzzle low and right of it, and the grip, which sits
+ * at the back of each rig, hanging below the bottom of the screen. Rests are solved from each rig's
+ * muzzle (metres from the grip) and a target muzzle position on screen.
+ */
 const FEEL: Record<PvpWeaponId, WeaponFeel> = {
-  rocket_launcher: { rest: [0.415, -0.555, -0.92], restYaw: -0.07, restPitch: -0.07, weight: 1, kickBack: 0.08, kickRise: 0.12, reloadRoll: 0.32, reloadPitch: 0.16 },
-  kinetic_carbine: { rest: [0.25, -0.3, -0.66], restYaw: 0.24, restPitch: 0.05, weight: 0.35, kickBack: 0.014, kickRise: 0.022, reloadRoll: -0.5, reloadPitch: 0.1 },
-  thermal_cutter: { rest: [0.25, -0.31, -0.66], restYaw: 0.34, restPitch: 0.08, weight: 0.6, kickBack: 0.0025, kickRise: 0.004, reloadRoll: 0.28, reloadPitch: 0.18 },
-  frag_mortar: { rest: [0.27, -0.33, -0.72], restYaw: 0.34, restPitch: 0.06, weight: 0.85, kickBack: 0.06, kickRise: 0.14, reloadRoll: 0.24, reloadPitch: 0.28 },
-  gravity_sling: { rest: [0.26, -0.31, -0.68], restYaw: 0.34, restPitch: 0.08, weight: 0.7, kickBack: 0.04, kickRise: 0.05, reloadRoll: 0.2, reloadPitch: 0.1 },
-  portal_projector: { rest: [0.25, -0.33, -0.64], restYaw: 0.12, restPitch: 0.04, weight: 0.5, kickBack: 0.025, kickRise: 0.04, reloadRoll: 0.2, reloadPitch: 0.1 },
+  rocket_launcher: { rest: [0.33, -0.384, -0.356], restYaw: 0, restPitch: 0, weight: 1, kickBack: 0.07, kickRise: 0.06, reloadRoll: 0.26, reloadPitch: 0.06 },
+  kinetic_carbine: { rest: [0.264, -0.369, -0.376], restYaw: 0, restPitch: 0, weight: 0.35, kickBack: 0.014, kickRise: 0.016, reloadRoll: -0.42, reloadPitch: 0.05 },
+  thermal_cutter: { rest: [0.25, -0.37, -0.33], restYaw: 0, restPitch: 0, weight: 0.6, kickBack: 0.0025, kickRise: 0.003, reloadRoll: 0.26, reloadPitch: 0.08 },
+  frag_mortar: { rest: [0.25, -0.444, -0.346], restYaw: 0, restPitch: 0, weight: 0.85, kickBack: 0.05, kickRise: 0.09, reloadRoll: 0.22, reloadPitch: 0.14 },
+  gravity_sling: { rest: [0.25, -0.38, -0.34], restYaw: 0, restPitch: 0, weight: 0.7, kickBack: 0.035, kickRise: 0.035, reloadRoll: 0.2, reloadPitch: 0.06 },
+  portal_projector: { rest: [0.285, -0.378, -0.556], restYaw: 0, restPitch: 0, weight: 0.5, kickBack: 0.022, kickRise: 0.03, reloadRoll: 0.2, reloadPitch: 0.06 },
 };
 
 /** Peak of a critically damped spring kicked with velocity v is v / (omega e). */
@@ -182,8 +188,8 @@ const kickFor = (peak: number, omega: number) => peak * omega * Math.E;
 
 const RECOIL_OMEGA = 24;
 const EQUIP_DIP_SECONDS = 0.11;
-/** How far each cutter fin row swings out from its rest lean on overheat, radians. */
-const CUTTER_FIN_FLARE = 1.05;
+/** How far each cutter louvre row swings open from flush on overheat, radians. */
+const CUTTER_VENT_OPEN = 1.1;
 /** How long a Grav Sling shot holds its claws flared and its core flaring, seconds. */
 const SLING_SHOT_FLARE_SECONDS = 0.3;
 
@@ -277,8 +283,7 @@ export class ViewmodelAnimator {
   private readonly casings: Casing[] = Array.from({ length: CARBINE_CASING_POOL }, () => ({ age: 9, position: [0, 0, 0], velocity: [0, 0, 0], spin: 0, spinRate: 0 }));
   private nextCasing = 0;
   private spentAge = 9;
-  private ringFront = 0;
-  private ringRear = 0;
+  private ringAngle = 0;
   private readonly ringSpin = new DampedSpring(3.5, 1, 0.6);
   private jitter = 0;
 
@@ -528,16 +533,16 @@ export class ViewmodelAnimator {
         break;
       }
       case 'thermal_cutter':
-        // The fin rows lift a little as heat builds and flare wide open on overheat.
-        this.part('fins', 11, 0.55).target = w.cutterOverheated ? 1 : 0.12 * smoothstep(w.cutterHeat, 0.4, 0.9);
+        // The louvres crack open as heat builds and swing wide open on overheat.
+        this.part('vents', 11, 0.55).target = w.cutterOverheated ? 1 : 0.15 * smoothstep(w.cutterHeat, 0.4, 0.9);
         break;
       case 'frag_mortar': {
         const drum = this.part('drum', 22, 0.62);
         const barrel = this.part('barrel', 13, 0.6);
         const latch = this.part('latch', 24, 0.6);
-        const ladder = this.part('ladder', 14, 0.6);
+        const leaf = this.part('leaf_sight', 14, 0.6);
         latch.target = p >= 0 && p > 0.02 && p < 0.86 ? -0.95 : 0;
-        ladder.target = p >= 0 && p > 0.04 && p < 0.8 ? -1.35 : 0;
+        leaf.target = p >= 0 && p > 0.04 && p < 0.8 ? -1.35 : 0;
         if (p >= 0) {
           barrel.target = p > 0.06 && p < 0.84 ? 0.62 : 0;
           barrel.dampingRatio = p >= 0.84 ? 0.5 : 0.7;
@@ -563,8 +568,7 @@ export class ViewmodelAnimator {
       case 'portal_projector': {
         this.ringSpin.target = w.cooldown > 0 ? 3 : 0.6;
         const spin = this.ringSpin.step(dt);
-        this.ringFront += spin * dt;
-        this.ringRear -= spin * 0.7 * dt;
+        this.ringAngle += spin * dt;
         // The charge cell pops up and back while the rings recharge, then slams home.
         const recharge = w.cooldown > 0 ? 1 - w.cooldown : 1;
         const breech = this.part('breech', 20, 0.55);
@@ -629,15 +633,15 @@ export class ViewmodelAnimator {
         }
         case 'thermal_cutter': {
           const hot = w.cutterOverheated || w.cutterHeat > 0.55;
-          const fins = /^fins_(left|right)(_hot)?$/.exec(name);
-          if (fins) {
-            const side = fins[1] === 'right' ? -1 : 1;
-            return { ...hinge(`fins_${fins[1]}`, side * CUTTER_FIN_FLARE * value('fins')), visible: Boolean(fins[2]) === hot };
+          const vents = /^vents_(left|right)(_hot)?$/.exec(name);
+          if (vents) {
+            const side = vents[1] === 'right' ? 1 : -1;
+            return { ...hinge(`vents_${vents[1]}`, side * CUTTER_VENT_OPEN * value('vents')), visible: Boolean(vents[2]) === hot };
           }
-          if (name === 'plasma_coil') return still(!w.cutterOverheated || Math.sin(this.clock * 23) > -0.2);
+          if (name === 'vent_glow') return still(hot && (!w.cutterOverheated || Math.sin(this.clock * 23) > -0.2));
           const shake = firing ? 0.0022 * this.jitter : 0;
-          if (name === 'prong_upper') return { ...still(), translation: [shake * 0.5, shake, 0] };
-          if (name === 'prong_lower') return { ...still(), translation: [-shake * 0.5, -shake, 0] };
+          if (name === 'emitter_upper') return { ...still(), translation: [shake * 0.5, shake, 0] };
+          if (name === 'emitter_lower') return { ...still(), translation: [-shake * 0.5, -shake, 0] };
           if (name === 'filament') {
             // The filament dies on overheat and flickers back as it cools.
             const glow = w.cutterOverheated ? Math.sin(this.clock * 31) > 0.6 - w.cutterHeat : true;
@@ -649,7 +653,7 @@ export class ViewmodelAnimator {
           if (name === 'drum') return hinge('drum', value('drum'));
           if (name === 'barrel') return hinge('barrel', value('barrel'));
           if (name === 'latch') return hinge('latch', value('latch'));
-          if (name === 'ladder') return hinge('ladder', value('ladder'));
+          if (name === 'leaf_sight') return hinge('leaf_sight', value('leaf_sight'));
           if (name === 'lamp') return still(w.rounds > 0 && (this.clock * 2.2) % 1 < 0.55);
           return still();
         }
@@ -665,9 +669,7 @@ export class ViewmodelAnimator {
           return still();
         }
         case 'portal_projector': {
-          if (name === 'ring_front') return hinge('ring', this.ringFront);
-          if (name === 'ring_rear') return hinge('ring', this.ringRear);
-          if (name === 'arcs') return still(w.cooldown <= 0 || (this.clock * 18) % 1 < 0.5);
+          if (name === 'aperture') return hinge('ring', this.ringAngle);
           if (name === 'breech') {
             const open = value('breech');
             return { ...hinge('breech', 0.5 * open), translation: [0, 0.012 * open, -0.05 * open] };

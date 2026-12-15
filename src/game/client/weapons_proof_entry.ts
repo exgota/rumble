@@ -220,7 +220,7 @@ async function main() {
           const bite: Vec3 = [camera.position[0] - 0.3, ground(camera.position[0], camera.position[2] - 3.2) + 0.02, camera.position[2] - 3.2];
           ordnance.slag(bite, sub(muzzle, bite));
           ordnance.present(snapshot, 0.12, meshes);
-          ordnance.tracer(muzzle, bite, true, false);
+          ordnance.tracer(muzzle, bite, true);
           break;
         }
         case 'frag_mortar': {
@@ -387,11 +387,13 @@ async function main() {
         animator.fire('thermal_cutter');
         run(animator, 0.03, { ...loaded('thermal_cutter'), cutterHeat: 0.75 });
         const muzzle = muzzleWorld(camera, animator, 'thermal_cutter');
+        // A held cut: earlier slag still in flight, then the live beam biting with its fresh spray.
         for (let n2 = 0; n2 < 4; n2++) {
           ordnance.slag(bite, sub(muzzle, bite));
-          ordnance.present(snapshot, 0.05, meshes);
+          ordnance.present(snapshot, 0.045, meshes);
         }
-        ordnance.tracer(muzzle, bite, true, false);
+        ordnance.tracer(muzzle, bite, true);
+        ordnance.present(snapshot, 0.012, meshes);
         return { camera, viewmodel: 'thermal_cutter', animator, snapshot };
       }
     }

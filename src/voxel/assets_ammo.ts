@@ -1,7 +1,7 @@
 /**
  * Ordnance in flight and in the world, sculpted on the same 1.5 cm lattice as the weapons:
  * rocket warheads, mortar shells, sticky C4 bricks, portal discs and frames, carbine tracer
- * slugs, molten slag, embers and the Grav Sling's grasp filaments.
+ * slugs, molten slag, slag streaks, the glowing cut, embers and the Grav Sling's grasp filaments.
  *
  * Sizes come from ORDNANCE_DIMENSIONS, the table the simulation's swept collision reads, so the
  * silhouette a player dodges is the sphere that hits. Every glowing voxel is EmberAmber or
@@ -36,6 +36,8 @@ export const ORDNANCE_ASSET_NAMES = [
   'portal_frame_3',
   'carbine_tracer',
   'molten_slag',
+  'slag_streak',
+  'cut_glow',
   'ember_spark',
   'grasp_filament',
 ] as const;
@@ -257,6 +259,20 @@ function moltenSlag(): ImplicitVoxelModel {
     .add(cells(1, 1, -1, -1, 0, 0), VoxelMat.BrickWarm);
 }
 
+/** A streak of molten metal thrown off the cut, flying along +Z: a warm-white head, an amber tail. */
+function slagStreak(): ImplicitVoxelModel {
+  return new ImplicitVoxelModel()
+    .add(cells(0, 0, 0, 0, 0, 2), VoxelMat.CybercabLightbarWarm)
+    .add(cells(0, 0, 0, 0, -6, -1), VoxelMat.EmberAmber);
+}
+
+/** The molten pool where the Thermal Cutter bites, facing +Z: a warm-white heart in an amber rim. */
+function cutGlow(): ImplicitVoxelModel {
+  return new ImplicitVoxelModel()
+    .add(shapeFromPredicate([-8 * V, -8 * V, -0.5 * V], [8 * V, 8 * V, 0.5 * V], (x, y) => Math.hypot(x, y) <= 7.4 * V), (x, y) =>
+      Math.hypot(x, y) <= 3.8 * V ? VoxelMat.CybercabLightbarWarm : VoxelMat.EmberAmber);
+}
+
 /** A two-voxel ember (mortar bounce sparks, muzzle sparks). */
 function emberSpark(): ImplicitVoxelModel {
   return new ImplicitVoxelModel().add(cells(0, 0, 0, 0, 0, 0), VoxelMat.CybercabLightbarWarm).add(cells(0, 0, 0, 0, -1, -1), VoxelMat.EmberAmber);
@@ -297,9 +313,13 @@ export function buildOrdnanceAsset(name: OrdnanceAssetName): HeroVoxelAsset {
                     ? carbineTracer()
                     : name === 'molten_slag'
                       ? moltenSlag()
-                      : name === 'ember_spark'
-                        ? emberSpark()
-                        : graspFilament();
+                      : name === 'slag_streak'
+                        ? slagStreak()
+                        : name === 'cut_glow'
+                          ? cutGlow()
+                          : name === 'ember_spark'
+                            ? emberSpark()
+                            : graspFilament();
   asset = place(name, model);
   cache.set(name, asset);
   return asset;
