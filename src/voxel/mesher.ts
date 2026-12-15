@@ -4,10 +4,11 @@
  *
  * Packed vertex (2 x u32, 4 vertices per quad, drawn with a shared quad index buffer):
  *   word0 = x | y << 10 | z << 19 | normalId << 29        (voxel-corner coordinates, y < 512)
- *   word1 = voxelByte (material | scorch flag) | ao << 8   (ao 0 = fully occluded .. 3 = open)
+ *   word1 = voxelByte | ao << 8 | road grade (per mille) << 10 | signed vertical millimetres << 20
  * normalId: 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z.
  */
 import {
+  WORLD_ORIGIN,
   CHUNK_DIM,
   CHUNK_MASK,
   CHUNK_SHIFT,
@@ -18,6 +19,7 @@ import {
   chunkIndexOf,
   type VoxelWorld,
 } from './world';
+import { VOXEL_SIZE_M, VoxelMat } from '../shared/v4_protocol';
 import type { VoxelVolume } from './sculpt';
 
 export const WORDS_PER_VERTEX = 2;
@@ -187,6 +189,40 @@ const PADDED_CHUNK = CHUNK_DIM + 2;
 const paddedScratch = new Uint8Array(PADDED_CHUNK * PADDED_CHUNK * PADDED_CHUNK);
 const chunkWriter = new QuadWriter(4096);
 
+const CELL_MM = VOXEL_SIZE_M * 1000;
+const ORIGIN_MM = WORLD_ORIGIN[1] * 1000;
+
+/** Move only existing road faces. At a 20 cm riser both top edges land on the
+ * same seam. Exposed lower layers of a crater retain their original heights.
+ * Store the correction in the unused bits of the packed vertex, including for shadows. */
+function fitRoadSurface(road: NonNullable<VoxelWorld['road']>, words: Uint32Array): void {
+  for (let i = 0; i < words.length; i += WORDS_PER_QUAD) {
+    const first = words[i], opposite = words[i + 4];
+    const center = ((first & 1023) + (opposite & 1023)) * 0.5;
+    if (center < road.first || center > road.end) continue;
+    const direction = first >>> 29;
+    const top = direction === 2;
+    const curb = direction < 2 && (center === road.first || center === road.end);
+    const material = words[i + 1] & 63;
+    if (!curb && (material < VoxelMat.Asphalt || material > VoxelMat.LaneYellow)) continue;
+    const z0 = (first >>> 19) & 1023;
+    const z1 = (opposite >>> 19) & 1023;
+    const rise = road.heights[z1] - road.heights[z0];
+    const slope = top && z1 !== z0 ? Math.round(1000 * rise / (CELL_MM * (z1 - z0))) : 0;
+    const slot = direction >= 2 && road.slots.includes(Math.floor(center));
+    const slotEdge = direction < 2 && (road.slots.includes(center) || road.slots.includes(center - 1));
+    const quantized = Math.round((road.heights[z1] + road.heights[z0]) * 0.5 / CELL_MM) * CELL_MM;
+    for (let j = i; j < i + WORDS_PER_QUAD; j += 2) {
+      const row = (words[j] >>> 19) & 1023;
+      const height = ORIGIN_MM + ((words[j] >>> 10) & 511) * CELL_MM;
+      const recessed = slot || (slotEdge && height < quantized);
+      const delta = road.heights[row] - height - (recessed ? CELL_MM : 0);
+      if (curb && height !== quantized) continue;
+      if (Math.abs(delta) <= CELL_MM * 0.6) words[j + 1] |= (delta << 20) | (slope << 10);
+    }
+  }
+}
+
 /** Mesh one world chunk (with neighbour-aware culling and AO). Returns packed vertex words. */
 export function meshWorldChunk(world: VoxelWorld, chunkIndex: number): Uint32Array {
   const chunk = world.chunkAt(chunkIndex);
@@ -215,7 +251,9 @@ export function meshWorldChunk(world: VoxelWorld, chunkIndex: number): Uint32Arr
       }
   chunkWriter.reset();
   greedyMeshPadded(P, CHUNK_DIM, CHUNK_DIM, CHUNK_DIM, bx, by, bz, chunkWriter);
-  return chunkWriter.snapshot();
+  const words = chunkWriter.snapshot();
+  if (world.road && bx <= world.road.end && bx + CHUNK_DIM >= world.road.first) fitRoadSurface(world.road, words);
+  return words;
 }
 
 /** Mesh a dense local volume (entity / island / viewmodel) in local voxel coordinates. */

@@ -64,6 +64,8 @@ layout(std140) uniform FrameBlock {
   vec4 explosions[${C.maxExplosions * 2}];
   vec4 entityMin;
   vec4 entityMax;
+  vec4 jitter;
+  vec4 outputSize;
   vec4 smokeCarves[${C.maxSmokeCarves * 2}];
 } frame;
 

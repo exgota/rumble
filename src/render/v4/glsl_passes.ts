@@ -34,6 +34,7 @@ flat out uint vMat;
 out float vAo;
 flat out vec3 vWorldNormal;
 flat out uint vKind;
+out vec4 vPreviousClip;
 `;
 
 const VARYINGS_IN = /* glsl */ `
@@ -44,12 +45,14 @@ flat in uint vMat;
 in float vAo;
 flat in vec3 vWorldNormal;
 flat in uint vKind;
+in vec4 vPreviousClip;
 `;
 
 const GBUFFER_OUTPUTS = /* glsl */ `
 layout(location = 0) out vec4 oAlbedo;
 layout(location = 1) out vec4 oNormal;
 layout(location = 2) out vec4 oMaterial;
+layout(location = 3) out vec4 oMotion;
 `;
 
 const DECODE_CORNER = /* glsl */ `
@@ -66,14 +69,15 @@ export function gbufferVertexShader(o: GlslOptions, variant: GbufferVertexVarian
 layout(location = 0) in uvec2 aPacked;
 void main() {
   vec3 c = decodeCorner(aPacked.x);
-  vec3 wp = ORIGIN + c * VOXEL;
+  vec3 wp = ORIGIN + c * VOXEL + vec3(0.0, float(int(aPacked.y) >> 20) * 0.001, 0.0);
   gl_Position = frame.viewProj * vec4(wp, 1.0);
   vWorldPos = wp;
   vVoxelPos = c;
   vNormalId = aPacked.x >> 29u;
   vMat = aPacked.y & 255u;
   vAo = float((aPacked.y >> 8u) & 3u) / 3.0;
-  vWorldNormal = normalFromId(vNormalId);
+  vWorldNormal = normalFromId(vNormalId) - vec3(0.0, 0.0, float((aPacked.y >> 10u) & 1023u) * 0.001);
+  vPreviousClip = vec4(0.0);
   vKind = 0u;
 }
 `;
@@ -93,6 +97,7 @@ void main() {
   vMat = aPacked.y & 255u;
   vAo = float((aPacked.y >> 8u) & 3u) / 3.0;
   vWorldNormal = normalize((localToWorld * vec4(normalFromId(vNormalId), 0.0)).xyz);
+  vPreviousClip = frame.prevViewProj * (entityMat(uEntity, 11) * vec4(c, 1.0));
   vKind = (flags & 2u) != 0u ? 2u : 1u;
 }
 `;
@@ -101,6 +106,8 @@ void main() {
 layout(location = 0) in vec4 aPosSize;
 layout(location = 1) in vec4 aRot;
 layout(location = 2) in vec4 aInfo;
+layout(location = 3) in vec4 aPreviousPosSize;
+layout(location = 4) in vec4 aPreviousRot;
 const vec2 CORNERS[6] = vec2[6](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
 vec3 quatRotate(vec4 q, vec3 v) {
   vec3 t = 2.0 * cross(q.xyz, v);
@@ -133,6 +140,7 @@ void main() {
   vMat = uint(aInfo.x);
   vAo = 1.0;
   vWorldNormal = quatRotate(aRot, n);
+  vPreviousClip = frame.prevViewProj * vec4(aPreviousPosSize.xyz + quatRotate(aPreviousRot, local), 1.0);
   vKind = 3u;
 }
 `;
@@ -198,6 +206,7 @@ void main() {
     dz += dirs[k].y * cos(ph) * a;
   }
   vec3 n = normalize(vec3(-dx * fade, 1.0, -dz * fade));
+  oMotion = vec4(0.0);
   oAlbedo = vec4(sqrt(palette.entries[34 * 3].rgb), 1.0);
   oNormal = vec4(n, 16.0);
   oMaterial = vec4(34.0 / 255.0, 0.03, 0.0, 1.0);
@@ -207,6 +216,7 @@ void main() {
   if (variant === 'wire') {
     return /* glsl */ `${head}
 void main() {
+  oMotion = vec4(0.0);
   oAlbedo = vec4(sqrt(vec3(0.03, 0.03, 0.032)), 1.0);
   oNormal = vec4(vWorldNormal, 16.0);
   oMaterial = vec4(30.0 / 255.0, 0.5, 0.4, 0.0);
@@ -324,6 +334,12 @@ void main() {
   oAlbedo = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), vAo);
   oNormal = vec4(normalize(vWorldNormal), emisOut + kindFlag);
   oMaterial = vec4(float(cinder ? 33 : mi) / 255.0, rough, metal, wet);
+  oMotion = vec4(0.0);
+  if (!worldVoxel) {
+    vec2 previousUv = vPreviousClip.xy / max(1e-5, vPreviousClip.w) * 0.5 + 0.5 - frame.jitter.zw * vec2(1.0, -1.0);
+    vec2 currentUv = gl_FragCoord.xy * frame.resolution.zw - frame.jitter.xy * vec2(1.0, -1.0);
+    oMotion = vec4(previousUv - currentUv, vPreviousClip.w, 1.0);
+  }
 }
 `;
 }
@@ -334,7 +350,7 @@ layout(location = 0) in uvec2 aPacked;
 ${entity ? 'uniform int uEntity;' : ''}
 void main() {
   vec3 c = decodeCorner(aPacked.x);
-  vec3 wp = ${entity ? '(entityMat(uEntity, 4) * vec4(c, 1.0)).xyz' : 'ORIGIN + c * VOXEL'};
+  vec3 wp = ${entity ? '(entityMat(uEntity, 4) * vec4(c, 1.0)).xyz' : 'ORIGIN + c * VOXEL + vec3(0.0, float(int(aPacked.y) >> 20) * 0.001, 0.0)'};
   gl_Position = frame.sunViewProj * vec4(wp, 1.0);
 }
 `;
@@ -370,7 +386,7 @@ void main() {
   vec4 nw = texelFetch(uNormal, p, 0);
   vec3 wp = reconstructNdc(gl_FragCoord.xy, depthToNdc(d));
   bool entity = nw.w >= 16.0;
-  oVisibility = vec4(sunVisibility(wp, nw.xyz, entity ? 0.035 : 0.105));
+  oVisibility = vec4(sunVisibility(wp, nw.xyz, entity ? 0.035 : 0.14));
 }
 `;
 }
@@ -423,7 +439,7 @@ void main() {
   vec3 n = normalize(nw.xyz);
   bool entity = nw.w >= 16.0;
   vec3 wp = reconstructNdc(vec2(p) + 0.5, depthToNdc(d));
-  vec3 ro = wp + n * (entity ? 0.035 : 0.105);
+  vec3 ro = wp + n * (entity ? 0.035 : 0.14);
   uint frameIndex = uint(frame.frameInfo.x);
   uint rng = pcg(uint(q.x) * 1973u + uint(q.y) * 9277u + frameIndex * 26699u);
 
@@ -477,7 +493,7 @@ void main() {
   }
   float cap = frame.ambient.w;
   float nGi = min(histGi.a + 1.0, cap);
-  float nRefl = min(histRefl.a + 1.0, cap * 0.5);
+  float nRefl = min(histRefl.a + 1.0, max(1.0, cap * 0.5));
   oGi = vec4(mix(histGi.rgb, gi, 1.0 / nGi), nGi);
   oRefl = vec4(mix(histRefl.rgb, refl, 1.0 / nRefl), nRefl);
   oDist = vec4(dist);
@@ -816,7 +832,7 @@ void main() {
   // ---- blackbody fireballs, soot and dust ----
   vec4 ex = explosions(cam, rd, sky ? 4000.0 : dist, ign);
   color = color * ex.a + ex.rgb;
-  oColor = vec4(color, 1.0);
+  oColor = vec4(color, max(1.0 - ex.a, smoothstep(1.7, 6.0, dot(color, vec3(0.2126, 0.7152, 0.0722))) * 0.75));
 }
 `;
 }
@@ -884,7 +900,7 @@ vec3 displayMap(vec3 hdr) {
 void main() {
   vec2 fc = gl_FragCoord.xy;
   ivec2 p = ivec2(fc);
-  vec2 res = frame.resolution.xy;
+  vec2 res = frame.outputSize.xy;
   vec2 uv = fc / res;
   vec3 c = texelFetch(uSource, p, 0).rgb * frame.sunColor.w;
   vec3 bloom = textureLod(uBloom, uv, 0.0).rgb;

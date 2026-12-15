@@ -11,7 +11,7 @@
  */
 import { SHADER_CONSTANTS as C, f } from './shader_constants';
 
-const FRAME_STRUCT = /* wgsl */ `
+export const FRAME_STRUCT = /* wgsl */ `
 struct Frame {
   viewProj: mat4x4<f32>,
   invViewProj: mat4x4<f32>,
@@ -33,6 +33,8 @@ struct Frame {
   explosions: array<vec4<f32>, ${C.maxExplosions * 2}>,
   entityMin: vec4<f32>,
   entityMax: vec4<f32>,
+  jitter: vec4<f32>,
+  outputSize: vec4<f32>,
   smokeCarves: array<vec4<f32>, ${C.maxSmokeCarves * 2}>,
 };
 
@@ -42,6 +44,7 @@ struct Entity {
   dims: vec4<u32>,
   aabbMin: vec4<f32>,
   aabbMax: vec4<f32>,
+  previousModel: mat4x4<f32>,
 };
 
 const GRID = vec3<f32>(${f(C.gridX)}, ${f(C.gridY)}, ${f(C.gridZ)});
@@ -392,12 +395,14 @@ struct VsOut {
   @location(4) ao: f32,
   @location(5) @interpolate(flat) worldNormal: vec3<f32>,
   @location(6) @interpolate(flat) kind: u32,
+  @location(7) previousClip: vec4<f32>,
 };
 
 struct GOut {
   @location(0) albedo: vec4<f32>,
   @location(1) normal: vec4<f32>,
   @location(2) material: vec4<f32>,
+  @location(3) motion: vec4<f32>,
 };
 
 fn decodeCorner(w0: u32) -> vec3<f32> {
@@ -408,14 +413,14 @@ fn decodeCorner(w0: u32) -> vec3<f32> {
 fn vsWorld(@location(0) packed: vec2<u32>) -> VsOut {
   var o: VsOut;
   let c = decodeCorner(packed.x);
-  let wp = ORIGIN + c * VOXEL;
+  let wp = ORIGIN + c * VOXEL + vec3<f32>(0.0, f32(bitcast<i32>(packed.y) >> 20u) * 0.001, 0.0);
   o.pos = frame.viewProj * vec4<f32>(wp, 1.0);
   o.worldPos = wp;
   o.voxelPos = c;
   o.normalId = packed.x >> 29u;
   o.mat = packed.y & 255u;
   o.ao = f32((packed.y >> 8u) & 3u) / 3.0;
-  o.worldNormal = normalFromId(o.normalId);
+  o.worldNormal = normalFromId(o.normalId) - vec3<f32>(0.0, 0.0, f32((packed.y >> 10u) & 1023u) * 0.001);
   o.kind = 0u;
   return o;
 }
@@ -433,6 +438,7 @@ fn vsEntity(@location(0) packed: vec2<u32>, @builtin(instance_index) inst: u32) 
   o.mat = packed.y & 255u;
   o.ao = f32((packed.y >> 8u) & 3u) / 3.0;
   o.worldNormal = normalize((e.localToWorld * vec4<f32>(normalFromId(o.normalId), 0.0)).xyz);
+  o.previousClip = frame.prevViewProj * (e.previousModel * vec4<f32>(c, 1.0));
   o.kind = select(1u, 2u, (u32(e.aabbMin.w) & 2u) != 0u);
   return o;
 }
@@ -441,6 +447,8 @@ struct Debris {
   posSize: vec4<f32>,
   rot: vec4<f32>,
   info: vec4<f32>,
+  previousPosSize: vec4<f32>,
+  previousRot: vec4<f32>,
 };
 @group(2) @binding(0) var<storage, read> debris: array<Debris>;
 
@@ -473,6 +481,7 @@ fn vsDebris(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) 
   o.mat = u32(d.info.x);
   o.ao = 1.0;
   o.worldNormal = quatRotate(d.rot, n);
+  o.previousClip = frame.prevViewProj * vec4<f32>(d.previousPosSize.xyz + quatRotate(d.previousRot, local), 1.0);
   o.kind = 3u;
   return o;
 }
@@ -574,6 +583,12 @@ fn fsVoxel(i: VsOut) -> GOut {
   o.albedo = vec4<f32>(sqrt(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0))), i.ao);
   o.normal = vec4<f32>(normalize(i.worldNormal), emisOut + kindFlag);
   o.material = vec4<f32>(f32(select(m, 33u, cinder)) / 255.0, rough, metal, wet);
+  // Static geometry is reconstructed from depth in the temporal pass. A row is
+  // tied to the entity, not the table index, so visibility changes cannot swap velocities.
+  if (!worldVoxel) {
+    let previousUv = i.previousClip.xy / max(1e-5, i.previousClip.w) * vec2<f32>(0.5, -0.5) + 0.5 - frame.jitter.zw;
+    o.motion = vec4<f32>(previousUv - (i.pos.xy * frame.resolution.zw - frame.jitter.xy), i.previousClip.w, 1.0);
+  }
   return o;
 }
 
@@ -657,7 +672,8 @@ ${FRAME_STRUCT}
 @vertex
 fn vsShadowWorld(@location(0) packed: vec2<u32>) -> @builtin(position) vec4<f32> {
   let c = vec3<f32>(f32(packed.x & 1023u), f32((packed.x >> 10u) & 511u), f32((packed.x >> 19u) & 1023u));
-  return frame.sunViewProj * vec4<f32>(ORIGIN + c * VOXEL, 1.0);
+  let wp = ORIGIN + c * VOXEL + vec3<f32>(0.0, f32(bitcast<i32>(packed.y) >> 20u) * 0.001, 0.0);
+  return frame.sunViewProj * vec4<f32>(wp, 1.0);
 }
 @vertex
 fn vsShadowEntity(@location(0) packed: vec2<u32>, @builtin(instance_index) inst: u32) -> @builtin(position) vec4<f32> {
@@ -686,7 +702,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let nw = textureLoad(normalTex, p, 0);
   let wp = reconstructWorld(vec2<f32>(gid.xy) + 0.5, d);
   let entity = nw.w >= 16.0;
-  let vis = sunVisibility(wp, nw.xyz, select(0.105, 0.035, entity));
+  let vis = sunVisibility(wp, nw.xyz, select(0.14, 0.035, entity));
   textureStore(sunVisOut, p, vec4<f32>(vis));
 }
 `;
@@ -778,7 +794,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let n = normalize(nw.xyz);
   let entity = nw.w >= 16.0;
   let wp = reconstructWorld(vec2<f32>(p) + 0.5, d);
-  let ro = wp + n * select(0.105, 0.035, entity);
+  let ro = wp + n * select(0.14, 0.035, entity);
   let frameIndex = u32(frame.frameInfo.x);
   var rng = pcg(u32(q.x) * 1973u + u32(q.y) * 9277u + frameIndex * 26699u);
 
@@ -832,7 +848,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   let cap = frame.ambient.w;
   let nGi = min(histGi.a + 1.0, cap);
-  let nRefl = min(histRefl.a + 1.0, cap * 0.5);
+  let nRefl = min(histRefl.a + 1.0, max(1.0, cap * 0.5));
   let giAcc = mix(histGi.rgb, gi, 1.0 / nGi);
   let reflAcc = mix(histRefl.rgb, refl, 1.0 / nRefl);
   textureStore(giOut, q, vec4<f32>(giAcc, nGi));
@@ -842,7 +858,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 }
 
-const FULLSCREEN_VS = /* wgsl */ `
+export const FULLSCREEN_VS = /* wgsl */ `
 @vertex
 fn vsFull(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
   var tri = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
@@ -1187,7 +1203,7 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
   // ---- blackbody fireballs, soot and dust ----
   let ex = explosions(cam, rd, select(dist, 4000.0, depth <= 0.0), ign);
   color = color * ex.a + ex.rgb;
-  return vec4<f32>(color, 1.0);
+  return vec4<f32>(color, max(1.0 - ex.a, smoothstep(1.7, 6.0, luminance(color)) * 0.75));
 }
 `;
 }
@@ -1252,7 +1268,7 @@ fn fsUpsampleAdd(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
 @fragment
 fn fsPost(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
   let p = vec2<i32>(fc.xy);
-  let res = frame.resolution.xy;
+  let res = frame.outputSize.xy;
   let uv = fc.xy / res;
   var c = textureLoad(hdrTex, p, 0).rgb * frame.sunColor.w;
   let bloom = textureSampleLevel(bloomTex, linearSampler, uv, 0.0).rgb;

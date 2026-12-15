@@ -57,6 +57,8 @@ export interface RumbleV4RendererOptions {
   forceBackend?: RenderBackendKind;
   /** Temporal accumulation cap for GI history (frames). */
   historyCap?: number;
+  /** Per-axis internal resolution as a fraction of the output canvas. */
+  scale?: number;
   /** Optional, called once for each completed (non-disjoint) query set. */
   onGpuTiming?: (sample: GpuTiming) => void;
 }
@@ -89,6 +91,8 @@ interface EntityRecord {
   angularVelocity: Vec3;
   ballistic: boolean;
   /** Viewmodel: camera-space offset. */
+  previousModel?: Mat4;
+  previousFrame?: number;
   viewOffset?: Vec3;
   viewRotation?: Quat;
 }
@@ -102,6 +106,7 @@ interface DebrisParticle {
   mat: number;
   life: number;
   resting: boolean;
+  previousPose?: Float32Array;
 }
 
 interface ExplosionInstance {
@@ -135,6 +140,8 @@ export interface RendererStats {
   gpuFrameMs: number | null;
   passMs: Record<string, number> | null;
   framesSubmitted: number;
+  internalSize: [number, number];
+  outputSize: [number, number];
   entities: number;
   /** Visible entities that did not fit the MAX_ENTITIES table this frame (farthest first). */
   entitiesOverBudget: number;
@@ -143,6 +150,15 @@ export interface RendererStats {
 }
 
 const GRAVITY = -9.81;
+function halton(index: number, base: number): number {
+  let value = 0;
+  for (let fraction = 1 / base; index > 0; fraction /= base) {
+    value += (index % base) * fraction;
+    index = Math.floor(index / base);
+  }
+  return value;
+}
+const JITTER = Array.from({ length: 16 }, (_, i) => [halton(i + 1, 2) - 0.5, halton(i + 1, 3) - 0.5]);
 /** Detached fragments with fewer solid voxels than this become debris instances, not entities. */
 const SMALL_ISLAND_VOXELS = 32;
 
@@ -176,6 +192,12 @@ export class RumbleV4Renderer {
   private frameIndex = 0;
   private timeSec = 0;
   private historyCap: number;
+  private resolutionScale: number;
+  private sampleIndex = 0;
+  private internalWidth = 0;
+  private internalHeight = 0;
+  private outputWidth = 0;
+  private outputHeight = 0;
   private resetHistoryNext = true;
   private wiresUploaded = false;
   private regionBounds: Float32Array;
@@ -196,6 +218,7 @@ export class RumbleV4Renderer {
     this.backend = backend;
     backend.timings.onSample = options.onGpuTiming;
     this.historyCap = options.historyCap ?? 48;
+    this.resolutionScale = Math.min(1, Math.max(0.4, options.scale ?? 1));
     assertWarmEmissivePalette(VFX_GLOW_COLORS as Array<{ name: string; rgb: [number, number, number] }>);
     backend.uploadPalette(buildGpuPalette());
     this.regionBounds = new Float32Array(REGION_COUNT * 6);
@@ -231,7 +254,24 @@ export class RumbleV4Renderer {
   }
 
   resize(width: number, height: number): void {
-    this.backend.resize(width, height);
+    const w = Math.max(1, Math.floor(width));
+    const h = Math.max(1, Math.floor(height));
+    if (this.canvas.width !== w) this.canvas.width = w;
+    if (this.canvas.height !== h) this.canvas.height = h;
+    this.resizeTargets();
+  }
+
+  private resizeTargets(): void {
+    const w = Math.max(1, this.canvas.width);
+    const h = Math.max(1, this.canvas.height);
+    const width = Math.max(2, Math.round(w * this.resolutionScale * 0.5) * 2);
+    const height = Math.max(2, Math.round(h * this.resolutionScale * 0.5) * 2);
+    if (w === this.outputWidth && h === this.outputHeight && width === this.internalWidth && height === this.internalHeight) return;
+    this.outputWidth = w;
+    this.outputHeight = h;
+    this.internalWidth = width;
+    this.internalHeight = height;
+    this.backend.resize(width, height, w, h);
     this.resetHistoryNext = true;
   }
 
@@ -644,10 +684,17 @@ export class RumbleV4Renderer {
 
   private buildFrame(width: number, height: number): { viewProj: Mat4 } {
     const F = this.frame;
-    const aspect = width / height;
+    const aspect = this.outputWidth / this.outputHeight;
     const fovY = (this.fovDeg * Math.PI) / 180;
     const view = lookAt(this.camPos, this.camTarget);
     const proj = perspectiveReversedInfinite(fovY, aspect, 0.05);
+    if (this.resetHistoryNext) this.sampleIndex = 0;
+    const [dx, dy] = JITTER[this.sampleIndex++ % JITTER.length];
+    const jitterX = dx / width, jitterY = dy / height;
+    F.set([jitterX, jitterY, F[FRAME.jitter], F[FRAME.jitter + 1]], FRAME.jitter);
+    F.set([this.outputWidth, this.outputHeight, 1 / this.outputWidth, 1 / this.outputHeight], FRAME.outputSize);
+    proj[8] -= 2 * jitterX;
+    proj[9] += 2 * jitterY;
     const viewProj = multiply(new Float32Array(16), proj, view);
     const invViewProj = invert(new Float32Array(16), viewProj);
     const w = this.weather;
@@ -729,10 +776,8 @@ export class RumbleV4Renderer {
   }
 
   render(): void {
-    const width = this.canvas.width;
-    const height = this.canvas.height;
-    this.backend.resize(width, height);
-    const { viewProj } = this.buildFrame(width, height);
+    this.resizeTargets();
+    const { viewProj } = this.buildFrame(this.internalWidth, this.internalHeight);
     // Entities -> table
     this.bins.clear();
     const f32 = new Float32Array(this.entityTable);
@@ -767,6 +812,9 @@ export class RumbleV4Renderer {
       const base = row * ENTITY_FLOATS;
       f32.set(inv, base);
       f32.set(model, base + 16);
+      f32.set(e.previousModel && e.previousFrame === this.frameIndex - 1 ? e.previousModel : model, base + 44);
+      e.previousModel = model;
+      e.previousFrame = this.frameIndex;
       u32[base + 32] = e.volume.sx;
       u32[base + 33] = e.volume.sy;
       u32[base + 34] = e.volume.sz;
@@ -802,6 +850,9 @@ export class RumbleV4Renderer {
       D[o] = d.p[0]; D[o + 1] = d.p[1]; D[o + 2] = d.p[2]; D[o + 3] = d.size;
       D[o + 4] = d.q[0]; D[o + 5] = d.q[1]; D[o + 6] = d.q[2]; D[o + 7] = d.q[3];
       D[o + 8] = d.mat; D[o + 9] = 0; D[o + 10] = 0; D[o + 11] = 0;
+      if (d.previousPose) D.set(d.previousPose, o + 12);
+      else { D.copyWithin(o + 12, o, o + 8); d.previousPose = new Float32Array(8); }
+      d.previousPose.set(D.subarray(o, o + 8));
     }
     const visible = this.frustumRegions(viewProj);
     this.statsState.visibleRegions = visible.length;
@@ -867,6 +918,8 @@ export class RumbleV4Renderer {
       gpuFrameMs: this.backend.timings.latest?.elapsedMs ?? null,
       passMs: this.backend.timings.profile?.passMs ?? this.backend.timings.latest?.passMs ?? null,
       framesSubmitted: this.frameIndex,
+      internalSize: [this.internalWidth, this.internalHeight],
+      outputSize: [this.outputWidth, this.outputHeight],
       entities: this.entities.size,
       entitiesOverBudget: this.statsState.entitiesOverBudget,
       debris: this.debris.length,

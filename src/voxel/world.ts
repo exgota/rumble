@@ -59,6 +59,9 @@ export const inGrid = (i: number, j: number, k: number): boolean =>
   i >= 0 && j >= 0 && k >= 0 && i < GRID_X && j < GRID_Y && k < GRID_Z;
 
 export class VoxelWorld implements VoxelSink {
+  /** Optional millimetre heights at row boundaries for the continuous road cap.
+   * Occupancy, ray queries, structural support and holes remain voxel based. */
+  road?: { first: number; end: number; heights: Int32Array; slots: number[] };
   readonly chunks: (VoxelChunk | undefined)[] = new Array(CHUNK_COUNT);
   /** Chunks whose mesh / occupancy must be rebuilt. */
   readonly dirtyChunks = new Set<number>();

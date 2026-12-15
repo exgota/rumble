@@ -76,7 +76,7 @@ function summarizeTimings(samples: GpuTiming[], allProfiles: GpuTiming[] = []) {
 
 async function boot() {
   const timings: GpuTiming[] = [];
-  const renderer = await RumbleV4Renderer.create(canvas, { forceBackend, historyCap: 64, onGpuTiming: (sample) => timings.push(sample) });
+  const renderer = await RumbleV4Renderer.create(canvas, { forceBackend, historyCap: 64, scale: Number(params.get('scale') ?? 1), onGpuTiming: (sample) => timings.push(sample) });
   const measurements = (start: number) => summarizeTimings(
     timings.filter((sample) => !sample.isolated && sample.frame >= start),
     timings.filter((sample) => sample.isolated && sample.frame >= start),

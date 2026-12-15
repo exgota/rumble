@@ -6,8 +6,8 @@
  * Every surface follows `californiaStreetSurfaceY(z)` quantised to 0.2 m cells.
  */
 import { VoxelMat } from '../shared/v4_protocol';
-import { CALIFORNIA, SEGMENTS } from './city_layout';
-import { CityContext, centreX, centreZ, edgeI, edgeK } from './city_grid';
+import { CALIFORNIA, SEGMENTS, californiaStreetSurfaceY } from './city_layout';
+import { CityContext, centreX, centreZ, edgeI, edgeK, lowerZ } from './city_grid';
 import { fbm3 } from './noise';
 import { GRID_X, GRID_Z, WORLD_ORIGIN } from './world';
 
@@ -93,6 +93,11 @@ export interface GroundStatistics {
 
 export function buildGround(ctx: CityContext): GroundStatistics {
   const { world, terrain, seed } = ctx;
+  world.road = {
+    first: edgeI(-CALIFORNIA.roadHalfWidthM), end: edgeI(CALIFORNIA.roadHalfWidthM),
+    heights: Int32Array.from({ length: GRID_Z + 1 }, (_, k) => Math.round(1000 * californiaStreetSurfaceY(lowerZ(k)))),
+    slots: TRACK_CELLS,
+  };
   const stats: GroundStatistics = { roadTopCells: 0, wetTopCells: 0, californiaRoadTopCells: 0, californiaWetTopCells: 0 };
   const puddleSeed = (seed * 31 + 11) | 0;
   const seawallFrontK = edgeK(SEGMENTS.seawallZ);

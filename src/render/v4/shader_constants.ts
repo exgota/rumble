@@ -70,7 +70,9 @@ export const FRAME = {
   explosions: 116, // MAX_EXPLOSIONS * 2 vec4: (center xyz, radius), (age01, seed, intensity, smoke)
   entityMin: 116 + MAX_EXPLOSIONS * 8, // xyz in region space
   entityMax: 120 + MAX_EXPLOSIONS * 8,
-  smokeCarves: 124 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
+  jitter: 124 + MAX_EXPLOSIONS * 8, // normalized current and previous raster offsets
+  outputSize: 128 + MAX_EXPLOSIONS * 8, // output width, height and reciprocals
+  smokeCarves: 132 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
 } as const;
 export const MAX_SMOKE_CARVES = 4;
 export const FRAME_FLOATS = FRAME.smokeCarves + MAX_SMOKE_CARVES * 8;

@@ -17,6 +17,7 @@
 //   --board <file>          contact sheet path (default artifacts/v4_voxel_proof_board.jpg)
 //   --settle <n>            override settle frame count
 //   --perf-frames <n>       frames for perf measurement (default 240; 0 skips)
+//   --scale <fraction>      internal pixels per output pixel along each axis
 //   --profile-frames <n>    independent pass timing replays (default 24, 0 for live timestamps only)
 //   --width/--height <n>    output resolution, defaults to 1280 by 720
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
@@ -29,7 +30,7 @@ const { chromium } = await import(path.join(repoRoot, 'node_modules/playwright/i
 const { createServer } = await import(path.join(repoRoot, 'node_modules/vite/dist/node/index.js'));
 
 function parseArgs(argv) {
-  const o = { scene: 'sf', backend: '', shots: null, out: path.join(repoRoot, 'artifacts/v4_proof'), board: path.join(repoRoot, 'artifacts/v4_voxel_proof_board.jpg'), settle: 0, perfFrames: 240, width: 1280, height: 720, profile: 24 };
+  const o = { scene: 'sf', backend: '', shots: null, out: path.join(repoRoot, 'artifacts/v4_proof'), board: path.join(repoRoot, 'artifacts/v4_voxel_proof_board.jpg'), settle: 0, perfFrames: 240, width: 1280, height: 720, profile: 24, scale: 1 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
@@ -41,6 +42,7 @@ function parseArgs(argv) {
     else if (a === '--settle') o.settle = Number(next());
     else if (a === '--perf-frames') o.perfFrames = Number(next());
     else if (a === '--profile-frames') o.profile = Number(next());
+    else if (a === '--scale') o.scale = Number(next());
     else if (a === '--width') o.width = Number(next());
     else if (a === '--height') o.height = Number(next());
     else throw new Error(`unknown argument ${a}`);
@@ -99,6 +101,7 @@ page.on('pageerror', (e) => {
 
 const query = new URLSearchParams({ scene: opts.scene, w: String(opts.width), h: String(opts.height) });
 query.set('profile', String(opts.profile));
+query.set('scale', String(opts.scale));
 if (opts.backend) query.set('backend', opts.backend);
 const url = `${origin}/src/render/v4/proof.html?${query}`;
 log('open', url);

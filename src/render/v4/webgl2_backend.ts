@@ -13,6 +13,7 @@
  * available so stored depth equals WebGPU NDC z, otherwise stored depth = 0.5 + 0.5 * ndc z and
  * the shaders convert (see glsl_common.ts).
  */
+import { temporalGlShader } from './temporal';
 import { BIN_DIMENSIONS, BIN_TEXTURE_HEIGHT } from './entity_bins';
 import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT, CHUNKS_X, CHUNKS_Y, CHUNKS_Z } from '../../voxel/world';
@@ -69,6 +70,8 @@ const SAMPLER_UNITS: Record<string, number> = {
   uShadowMap: 13,
   uSkyline: 14,
   uEntityBins: 15,
+  uMotion: 8,
+  uHistory: 9,
   uSource: 14,
   uBloom: 15,
 };
@@ -101,6 +104,11 @@ interface Program {
 interface Targets {
   width: number;
   height: number;
+  outputWidth: number;
+  outputHeight: number;
+  motion: WebGLTexture;
+  history: [WebGLTexture, WebGLTexture];
+  historyFbo: WebGLFramebuffer[];
   albedo: WebGLTexture;
   normal: WebGLTexture;
   material: WebGLTexture;
@@ -133,6 +141,7 @@ type ProgramName =
   | 'threshold'
   | 'downsample'
   | 'upsample'
+  | 'temporal'
   | 'post';
 
 export class WebGl2Backend implements RenderBackend {
@@ -244,7 +253,7 @@ export class WebGl2Backend implements RenderBackend {
     this.debrisVao = gl.createVertexArray()!;
     gl.bindVertexArray(this.debrisVao);
     this.debrisBuffer = this.createBuffer(gl.ARRAY_BUFFER, MAX_DEBRIS * DEBRIS_FLOATS * 4, gl.DYNAMIC_DRAW);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 5; i++) {
       gl.enableVertexAttribArray(i);
       gl.vertexAttribPointer(i, 4, gl.FLOAT, false, DEBRIS_FLOATS * 4, i * 16);
       gl.vertexAttribDivisor(i, 1);
@@ -275,7 +284,6 @@ export class WebGl2Backend implements RenderBackend {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LESS);
     this.shadowFbo = this.framebuffer('shadow', [], this.shadowMap);
 
-    this.resize(Math.max(1, canvas.width), Math.max(1, canvas.height));
     this.checkErrors('init');
   }
 
@@ -352,6 +360,7 @@ export class WebGl2Backend implements RenderBackend {
       threshold: [fullscreen, postShader(o, 'threshold')],
       downsample: [fullscreen, postShader(o, 'downsample')],
       upsample: [fullscreen, postShader(o, 'upsample')],
+      temporal: [fullscreen, temporalGlShader(o)],
       post: [fullscreen, postShader(o, 'post')],
     };
     // Compile + link everything first so the driver can work in parallel, then check status.
@@ -419,14 +428,14 @@ export class WebGl2Backend implements RenderBackend {
 
   private deleteTargets(t: Targets): void {
     const gl = this.gl;
-    for (const texture of [t.albedo, t.normal, t.material, t.depth, t.sunVis, ...t.gi, ...t.refl, ...t.dist, t.hdr, ...t.bloom]) gl.deleteTexture(texture);
-    for (const fbo of [t.gbufferFbo, t.sunVisFbo, ...t.indirectFbo, t.hdrFbo, ...t.bloomFbo]) gl.deleteFramebuffer(fbo);
+    for (const texture of [t.albedo, t.normal, t.material, t.motion, ...t.history, t.depth, t.sunVis, ...t.gi, ...t.refl, ...t.dist, t.hdr, ...t.bloom]) gl.deleteTexture(texture);
+    for (const fbo of [t.gbufferFbo, ...t.historyFbo, t.sunVisFbo, ...t.indirectFbo, t.hdrFbo, ...t.bloomFbo]) gl.deleteFramebuffer(fbo);
   }
 
-  resize(width: number, height: number): void {
+  resize(width: number, height: number, outputWidth = width, outputHeight = height): void {
     const w = Math.max(2, width & ~1);
     const h = Math.max(2, height & ~1);
-    if (this.targets && this.targets.width === w && this.targets.height === h) return;
+    if (this.targets && this.targets.width === w && this.targets.height === h && this.targets.outputWidth === outputWidth && this.targets.outputHeight === outputHeight) return;
     const gl = this.gl;
     if (this.targets) this.deleteTargets(this.targets);
     const hw = w >> 1;
@@ -436,6 +445,11 @@ export class WebGl2Backend implements RenderBackend {
     const albedo = this.texture2d(gl.RGBA8, w, h, gl.NEAREST);
     const normal = this.texture2d(half, w, h, gl.NEAREST);
     const material = this.texture2d(gl.RGBA8, w, h, gl.NEAREST);
+    const motion = this.texture2d(half, w, h, gl.NEAREST);
+    const history: [WebGLTexture, WebGLTexture] = [
+      this.texture2d(half, outputWidth, outputHeight, gl.LINEAR),
+      this.texture2d(half, outputWidth, outputHeight, gl.LINEAR),
+    ];
     const depth = this.texture2d(gl.DEPTH_COMPONENT32F, w, h, gl.NEAREST);
     const sunVis = this.texture2d(gl.R8, w, h, gl.NEAREST);
     const gi: [WebGLTexture, WebGLTexture] = [this.texture2d(half, hw, hh, gl.NEAREST), this.texture2d(half, hw, hh, gl.NEAREST)];
@@ -452,6 +466,8 @@ export class WebGl2Backend implements RenderBackend {
     this.targets = {
       width: w,
       height: h,
+      outputWidth, outputHeight, motion, history,
+      historyFbo: history.map((texture, i) => this.framebuffer(`temporal-${i}`, [texture], null)),
       albedo,
       normal,
       material,
@@ -463,16 +479,12 @@ export class WebGl2Backend implements RenderBackend {
       hdr,
       bloom,
       bloomSizes,
-      gbufferFbo: this.framebuffer('gbuffer', [albedo, normal, material], depth),
+      gbufferFbo: this.framebuffer('gbuffer', [albedo, normal, material, motion], depth),
       sunVisFbo: this.framebuffer('sun-visibility', [sunVis], null),
       indirectFbo: [this.framebuffer('indirect-0', [gi[0], refl[0], dist[0]], null), this.framebuffer('indirect-1', [gi[1], refl[1], dist[1]], null)],
       hdrFbo: this.framebuffer('hdr', [hdr], null),
       bloomFbo: bloom.map((texture, i) => this.framebuffer(`bloom-${i}`, [texture], null)),
     };
-    if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w;
-      this.canvas.height = h;
-    }
   }
 
   // ------------------------------------------------------------------ uploads
@@ -825,6 +837,7 @@ export class WebGl2Backend implements RenderBackend {
     gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]);
     gl.clearBufferfv(gl.COLOR, 1, [0, 1, 0, 0]);
     gl.clearBufferfv(gl.COLOR, 2, [0, 1, 0, 0]);
+    gl.clearBufferfv(gl.COLOR, 3, [0, 0, 0, 0]);
     gl.clearBufferfv(gl.DEPTH, 0, [0]);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.GREATER);
@@ -919,6 +932,13 @@ export class WebGl2Backend implements RenderBackend {
     this.bindTexture(SAMPLER_UNITS.uShadowMap, gl.TEXTURE_2D, this.shadowMap);
     this.fullscreen(t.hdrFbo, t.width, t.height, 'composite');
 
+    if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+    beginPass('temporal-resolve');
+    this.bindTexture(SAMPLER_UNITS.uSource, gl.TEXTURE_2D, t.hdr);
+    this.bindTexture(SAMPLER_UNITS.uMotion, gl.TEXTURE_2D, t.motion);
+    this.bindTexture(SAMPLER_UNITS.uHistory, gl.TEXTURE_2D, t.history[p ^ 1]);
+    this.fullscreen(t.historyFbo[p], t.outputWidth, t.outputHeight, 'temporal');
+
     // ---- bloom chain ----
     if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
     beginPass('bloom-threshold');
@@ -944,9 +964,9 @@ export class WebGl2Backend implements RenderBackend {
     // ---- post to the default framebuffer ----
     if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
     beginPass('post');
-    this.bindTexture(SAMPLER_UNITS.uSource, gl.TEXTURE_2D, t.hdr);
+    this.bindTexture(SAMPLER_UNITS.uSource, gl.TEXTURE_2D, t.history[p]);
     this.bindTexture(SAMPLER_UNITS.uBloom, gl.TEXTURE_2D, t.bloom[0]);
-    this.fullscreen(null, t.width, t.height, 'post');
+    this.fullscreen(null, t.outputWidth, t.outputHeight, 'post');
     gl.bindVertexArray(null);
     if (debug) this.checkErrors('post');
 

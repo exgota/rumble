@@ -25,13 +25,13 @@ export interface FrameSubmission {
   drawWires: boolean;
 }
 
-export const ENTITY_FLOATS = 44;
-export const DEBRIS_FLOATS = 12;
+export const ENTITY_FLOATS = 60; // two transforms, bounds and previous local-to-world
+export const DEBRIS_FLOATS = 20; // position, rotation, material, previous position and rotation
 
 export interface RenderBackend {
   readonly kind: RenderBackendKind;
   readonly description: string;
-  resize(width: number, height: number): void;
+  resize(width: number, height: number, outputWidth?: number, outputHeight?: number): void;
   uploadPalette(palette: Float32Array): void;
   uploadRegion(region: number, words: Uint32Array | undefined): void;
   uploadOccupancy(grid: VoxelOccupancyGrid, uploads: OccupancyUploads): void;
