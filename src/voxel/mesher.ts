@@ -195,7 +195,7 @@ const ORIGIN_MM = WORLD_ORIGIN[1] * 1000;
 /** Move only existing road faces. At a 20 cm riser both top edges land on the
  * same seam. Exposed lower layers of a crater retain their original heights.
  * Store the correction in the unused bits of the packed vertex, including for shadows. */
-function fitRoadSurface(road: NonNullable<VoxelWorld['road']>, words: Uint32Array): void {
+export function fitRoadSurface(road: NonNullable<VoxelWorld['road']>, words: Uint32Array): void {
   for (let i = 0; i < words.length; i += WORDS_PER_QUAD) {
     const first = words[i], opposite = words[i + 4];
     const center = ((first & 1023) + (opposite & 1023)) * 0.5;
@@ -225,10 +225,14 @@ function fitRoadSurface(road: NonNullable<VoxelWorld['road']>, words: Uint32Arra
 
 /** Mesh one world chunk (with neighbour-aware culling and AO). Returns packed vertex words. */
 export function meshWorldChunk(world: VoxelWorld, chunkIndex: number): Uint32Array {
+  return meshChunkSnapshot(chunkIndex, snapshotChunk(world, chunkIndex, paddedScratch), world.road);
+}
+
+/** A complete one-cell halo keeps AO correct without sharing mutable world data with a worker. */
+export function snapshotChunk(world: VoxelWorld, chunkIndex: number, P = new Uint8Array(PADDED_CHUNK ** 3)): Uint8Array<ArrayBuffer> {
   const chunk = world.chunkAt(chunkIndex);
-  if (!chunk || chunk.solidCount === 0) return new Uint32Array(0);
+  if (!chunk || chunk.solidCount === 0) return new Uint8Array(0);
   const [cx, cy, cz] = chunkCoordsOf(chunkIndex);
-  const P = paddedScratch;
   P.fill(0);
   const bx = cx << CHUNK_SHIFT;
   const by = cy << CHUNK_SHIFT;
@@ -249,10 +253,17 @@ export function meshWorldChunk(world: VoxelWorld, chunkIndex: number): Uint32Arr
         const value = world.get(bx + x, by + y, bz + z);
         if (value !== 0) P[x + 1 + PADDED_CHUNK * (y + 1 + PADDED_CHUNK * (z + 1))] = value;
       }
+  return P;
+}
+
+export function meshChunkSnapshot(chunkIndex: number, P: Uint8Array, road: VoxelWorld['road']): Uint32Array {
+  if (!P.length) return new Uint32Array(0);
+  const [cx, cy, cz] = chunkCoordsOf(chunkIndex);
+  const bx = cx << CHUNK_SHIFT, by = cy << CHUNK_SHIFT, bz = cz << CHUNK_SHIFT;
   chunkWriter.reset();
   greedyMeshPadded(P, CHUNK_DIM, CHUNK_DIM, CHUNK_DIM, bx, by, bz, chunkWriter);
   const words = chunkWriter.snapshot();
-  if (world.road && bx <= world.road.end && bx + CHUNK_DIM >= world.road.first) fitRoadSurface(world.road, words);
+  if (road && bx <= road.end && bx + CHUNK_DIM >= road.first) fitRoadSurface(road, words);
   return words;
 }
 
@@ -284,17 +295,20 @@ export interface MeshRebuildStats {
 export class WorldMeshCache {
   readonly chunkMeshes = new Map<number, Uint32Array>();
   readonly regionMeshes: (Uint32Array | undefined)[] = new Array(REGION_COUNT);
+  readonly regionQuads = new Uint32Array(REGION_COUNT);
   readonly regionVersion = new Uint32Array(REGION_COUNT);
   private readonly regionChunks: Set<number>[] = Array.from({ length: REGION_COUNT }, () => new Set<number>());
   totalQuads = 0;
 
+  constructor(private readonly assembleRegions = true) {}
+
   /** Re-mesh the given chunks and rebuild their regions. */
-  rebuild(world: VoxelWorld, chunkIndices: Iterable<number>): MeshRebuildStats {
+  rebuild(world: VoxelWorld, chunkIndices: Iterable<number>, prepared?: ReadonlyMap<number, Uint32Array>): MeshRebuildStats {
     const t0 = performance.now();
     const touchedRegions = new Set<number>();
     let meshed = 0;
     for (const ci of chunkIndices) {
-      const words = meshWorldChunk(world, ci);
+      const words = prepared?.get(ci) ?? meshWorldChunk(world, ci);
       const previous = this.chunkMeshes.get(ci);
       if (previous) this.totalQuads -= previous.length / WORDS_PER_QUAD;
       const region = regionOfChunk(ci);
@@ -312,7 +326,8 @@ export class WorldMeshCache {
     for (const region of touchedRegions) {
       let total = 0;
       for (const ci of this.regionChunks[region]) total += this.chunkMeshes.get(ci)!.length;
-      if (total === 0) {
+      this.regionQuads[region] = total / WORDS_PER_QUAD;
+      if (total === 0 || !this.assembleRegions) {
         this.regionMeshes[region] = undefined;
       } else {
         const merged = new Uint32Array(total);

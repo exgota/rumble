@@ -455,8 +455,7 @@ fn quatRotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
   return v + q.w * t + cross(q.xyz, t);
 }
 
-@vertex
-fn vsDebris(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsOut {
+fn debrisVertex(vi: u32, inst: u32) -> VsOut {
   var o: VsOut;
   let d = debris[inst];
   let face = vi / 6u;
@@ -482,6 +481,17 @@ fn vsDebris(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) 
   o.previousClip = frame.prevViewProj * vec4<f32>(d.previousPosSize.xyz + quatRotate(d.previousRot, local), 1.0);
   o.kind = 3u;
   return o;
+}
+
+@vertex
+fn vsDebris(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsOut {
+  return debrisVertex(vi, inst);
+}
+
+@vertex
+fn vsShadowDebris(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4<f32> {
+  if (distance(debris[inst].posSize.xyz, frame.camPos.xyz) > 30.0) { return vec4<f32>(2.0, 2.0, 2.0, 1.0); }
+  return frame.sunViewProj * vec4<f32>(debrisVertex(vi, inst).worldPos, 1.0);
 }
 
 @fragment

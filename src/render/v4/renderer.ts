@@ -8,6 +8,7 @@
  */
 import { VOXEL_SIZE_M, type DynamicVoxelIslandDesc, type Quat, type Vec3, type VoxelCarveBeamOp, type VoxelCarveSphereOp } from '../../shared/v4_protocol';
 import { VOXEL_MATERIAL_MASK, assertWarmEmissivePalette, buildGpuPalette, materialSpec } from '../../voxel/materials';
+import { MeshScheduler, type MeshQueueStats } from '../../voxel/mesh_scheduler';
 import { REGION_COUNT, WorldMeshCache, meshVolume } from '../../voxel/mesher';
 import { VoxelOccupancyGrid } from '../../voxel/occupancy';
 import { VoxelVolume } from '../../voxel/sculpt';
@@ -114,6 +115,7 @@ interface DebrisParticle {
   life: number;
   resting: boolean;
   previousPose?: Float32Array;
+  detailThreshold?: number;
 }
 
 interface ExplosionInstance {
@@ -142,6 +144,7 @@ export interface RendererStats {
   lastChunksRebuilt: number;
   lastOccupancyUpdateMs: number;
   lastOccupancyChunks: number;
+  meshQueue: MeshQueueStats | null;
   initialMeshMs: number;
   initialOccupancyMs: number;
   gpuFrameMs: number | null;
@@ -181,7 +184,8 @@ export class RumbleV4Renderer {
   readonly canvas: HTMLCanvasElement;
   private readonly backend: RenderBackend;
   private world: VoxelWorld | null = null;
-  private readonly meshes = new WorldMeshCache();
+  private readonly meshes: WorldMeshCache;
+  private scheduler?: MeshScheduler;
   private readonly occupancy = new VoxelOccupancyGrid(16384);
   private readonly entities = new Map<number, EntityRecord>();
   private nextEntityId = 1;
@@ -218,6 +222,8 @@ export class RumbleV4Renderer {
   private shadowDirection: Vec3 | null = null;
   private readonly casterIds = new Uint32Array(MAX_ENTITIES);
   private casterCount = 0;
+  private previousDebrisCount = 0;
+  private lastDebrisTime = 0;
   private internalWidth = 0;
   private internalHeight = 0;
   private outputWidth = 0;
@@ -240,6 +246,7 @@ export class RumbleV4Renderer {
   private constructor(canvas: HTMLCanvasElement, backend: RenderBackend, options: RumbleV4RendererOptions) {
     this.canvas = canvas;
     this.backend = backend;
+    this.meshes = new WorldMeshCache(backend.kind === 'webgl2');
     this.quality = backend.kind === 'webgl2' ? 'mobile-webgl2' : options.quality ?? 'desktop-ultra';
     this.settings = QUALITY_PRESETS[this.quality];
     this.resolution = new ResolutionController(this.settings, options.dynamicResolution ?? options.scale === undefined,
@@ -310,7 +317,14 @@ export class RumbleV4Renderer {
   // ---------------------------------------------------------------- world
 
   setWorld(world: VoxelWorld): void {
+    this.scheduler?.dispose();
     this.world = world;
+    this.scheduler = new MeshScheduler(world, (updates) => {
+      const changed = [...updates.keys()];
+      this.meshes.rebuild(world, changed, updates);
+      this.backend.uploadWorld(this.meshes, changed);
+      this.invalidateSun(changed);
+    });
     this.sunInvalid = true;
     this.shadowRect = null;
     const t0 = performance.now();
@@ -355,21 +369,26 @@ export class RumbleV4Renderer {
     this.sunInvalid = true;
   }
 
-  /** Re-mesh and re-upload every dirty chunk (call after any world mutation). */
+  /** Wait for geometry after the final edit, e.g. before capturing a still.
+   * Normal gameplay consumes completed work within the render budget instead. */
+  async finishMeshing(): Promise<void> { await this.scheduler?.flush(); }
+
+  /** Publish occupancy now and schedule mesh replacement. meshMs covers the
+   * main-thread snapshot and queue cost. Worker and upload costs are separate. */
   syncWorld(): { chunks: number; meshMs: number; occupancyMs: number } {
     if (!this.world) return { chunks: 0, meshMs: 0, occupancyMs: 0 };
     const dirty = this.world.takeDirtyChunks();
     if (dirty.length === 0) return { chunks: 0, meshMs: 0, occupancyMs: 0 };
-    this.invalidateSun(dirty);
-    const meshStats = this.meshes.rebuild(this.world, dirty);
+    const start = performance.now();
+    this.scheduler!.enqueue(dirty, this.camPos);
+    const meshMs = performance.now() - start;
     const occStats = this.occupancy.updateChunks(this.world, dirty);
-    this.backend.uploadWorld(this.meshes, dirty);
     this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
-    this.statsState.lastChunkRebuildMs = meshStats.ms;
-    this.statsState.lastChunksRebuilt = meshStats.chunksMeshed;
+    this.statsState.lastChunkRebuildMs = meshMs;
+    this.statsState.lastChunksRebuilt = dirty.length;
     this.statsState.lastOccupancyUpdateMs = occStats.ms;
     this.statsState.lastOccupancyChunks = occStats.chunks;
-    return { chunks: dirty.length, meshMs: meshStats.ms, occupancyMs: occStats.ms };
+    return { chunks: dirty.length, meshMs, occupancyMs: occStats.ms };
   }
 
   /**
@@ -386,9 +405,12 @@ export class RumbleV4Renderer {
     const center: Vec3 = op.kind === 'sphere' ? op.center : scale(add(op.start, op.end), 0.5);
     const radius = op.radiusM;
     const energy = effects.debrisEnergy ?? 9;
+    const distance = Math.hypot(...sub(center, this.camPos));
+    const fraction = Math.min(1, 20 / Math.max(1, distance));
+    const spawnLimit = Math.min(this.settings.debris, this.debris.length + Math.max(24, Math.round(this.settings.debris * 0.25 * fraction * fraction)));
     const random = mulberry32(((op as VoxelCarveSphereOp).seed ?? 7) * 7919 + this.frameIndex);
     for (const sample of result.removedSamples) {
-      if (this.debris.length >= this.settings.debris) break;
+      if (this.debris.length >= spawnLimit) break;
       const dir = normalize(add(sub(sample.position, center), [0, radius * 0.6, 0]));
       const speed = energy * (0.4 + random() * 0.9);
       this.debris.push({
@@ -407,7 +429,7 @@ export class RumbleV4Renderer {
     const islandEntityVoxels: number[] = [];
     for (const island of result.detachedIslands) {
       const away = normalize(add(sub(island.position, center), [0, 0.8, 0]));
-      if (this.spillSmallIsland(island, away, impulse, random)) continue;
+      if (this.spillSmallIsland(island, away, impulse, random, spawnLimit)) continue;
       let solid = 0;
       for (let n = 0; n < island.voxels.length; n++) if (island.voxels[n] !== 0) solid++;
       islandEntityVoxels.push(solid);
@@ -426,7 +448,7 @@ export class RumbleV4Renderer {
    * debris instances instead of oriented entities: the entity table (MAX_ENTITIES rows, each
    * traced by every secondary ray) stays reserved for slabs that read as structure.
    */
-  private spillSmallIsland(island: DynamicVoxelIslandDesc, away: Vec3, impulse: number, random: () => number): boolean {
+  private spillSmallIsland(island: DynamicVoxelIslandDesc, away: Vec3, impulse: number, random: () => number, spawnLimit: number): boolean {
     const [dx, dy, dz] = island.dims;
     let solid = 0;
     for (let n = 0; n < island.voxels.length && solid < SMALL_ISLAND_VOXELS; n++) if (island.voxels[n] !== 0) solid++;
@@ -436,7 +458,7 @@ export class RumbleV4Renderer {
       for (let y = 0; y < dy; y++)
         for (let x = 0; x < dx; x++) {
           const m = island.voxels[x + dx * (y + dy * z)];
-          if (m === 0 || this.debris.length >= this.settings.debris) continue;
+          if (m === 0 || this.debris.length >= spawnLimit) continue;
           const p: Vec3 = [
             island.position[0] + (x + 0.5 - dx / 2) * vs,
             island.position[1] + (y + 0.5 - dy / 2) * vs,
@@ -830,7 +852,7 @@ export class RumbleV4Renderer {
     const out: number[] = [];
     const B = this.regionBounds;
     for (let r = 0; r < REGION_COUNT; r++) {
-      if (!this.meshes.regionMeshes[r]) continue;
+      if (!this.meshes.regionQuads[r]) continue;
       let inside = true;
       for (const p of planes) {
         const x = p[0] >= 0 ? B[r * 6 + 3] : B[r * 6];
@@ -847,6 +869,7 @@ export class RumbleV4Renderer {
   }
 
   render(): void {
+    this.scheduler?.commitFrame();
     this.resizeTargets();
     const { viewProj } = this.buildFrame(this.internalWidth, this.internalHeight);
     // Entities -> table
@@ -926,7 +949,8 @@ export class RumbleV4Renderer {
       const o = i * DEBRIS_FLOATS;
       D[o] = d.p[0]; D[o + 1] = d.p[1]; D[o + 2] = d.p[2]; D[o + 3] = d.size;
       D[o + 4] = d.q[0]; D[o + 5] = d.q[1]; D[o + 6] = d.q[2]; D[o + 7] = d.q[3];
-      D[o + 8] = d.mat; D[o + 9] = 0; D[o + 10] = 0; D[o + 11] = 0;
+      d.detailThreshold ??= (d.life * 13.7) % 1;
+      D[o + 8] = d.mat; D[o + 9] = d.detailThreshold; D[o + 10] = 0; D[o + 11] = 0;
       if (d.previousPose) D.set(d.previousPose, o + 12);
       else { D.copyWithin(o + 12, o, o + 8); d.previousPose = new Float32Array(8); }
       d.previousPose.set(D.subarray(o, o + 8));
@@ -935,6 +959,11 @@ export class RumbleV4Renderer {
     this.statsState.visibleRegions = visible.length;
     const shadowRegions = this.sunInvalid ? this.frustumRegions(this.frame.subarray(FRAME.sunViewProj, FRAME.sunViewProj + 16)) : [];
     castersChanged ||= this.casterCount !== casters;
+    if (this.backend.kind === 'webgpu') {
+      castersChanged ||= count !== this.previousDebrisCount || (count > 0 && this.lastDebrisTime !== this.timeSec);
+      this.previousDebrisCount = count;
+      this.lastDebrisTime = this.timeSec;
+    }
     this.casterCount = casters;
     if (this.sunInvalid) this.sunRevision++;
     if (castersChanged) this.casterRevision++;
@@ -992,6 +1021,7 @@ export class RumbleV4Renderer {
       lastChunksRebuilt: this.statsState.lastChunksRebuilt,
       lastOccupancyUpdateMs: this.statsState.lastOccupancyUpdateMs,
       lastOccupancyChunks: this.statsState.lastOccupancyChunks,
+      meshQueue: this.scheduler?.statistics() ?? null,
       initialMeshMs: this.statsState.initialMeshMs,
       initialOccupancyMs: this.statsState.initialOccupancyMs,
       gpuFrameMs: this.backend.timings.latest?.elapsedMs ?? null,
@@ -1017,6 +1047,7 @@ export class RumbleV4Renderer {
   }
 
   dispose(): void {
+    this.scheduler?.dispose();
     this.backend.dispose();
   }
 

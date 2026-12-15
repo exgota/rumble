@@ -291,6 +291,7 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
     let cuts = 0;
     let cutVoxels = 0;
     const meshMs: number[] = [];
+    const mainMeshMs: number[] = [];
     const occupancyMs: number[] = [];
     const carveMs: number[] = [];
     const record = async (start: number, res: { meshMs: number; occupancyMs: number; ms: number }) => {
@@ -301,7 +302,9 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
       submitMs.push(performance.now() - start);
       await r.finish();
       frameMs.push(performance.now() - start);
-      scales.push(r.stats().resolutionScale);
+      const stats = r.stats();
+      scales.push(stats.resolutionScale);
+      mainMeshMs.push(res.meshMs + (stats.meshQueue?.lastApplyMs ?? 0));
     };
     const cut = async (a: Vec3, b: Vec3, impulse = 2) => {
       const start = performance.now();
@@ -347,6 +350,9 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
     const craterStart = performance.now();
     const crater = r.blast({ kind: 'sphere', center: [-1.7, sy - 0.25, streetZ], radiusM: 2.2, strength: 1.8, seed: 77 }, { fireball: false, debrisEnergy: 8 });
     await record(craterStart, crater);
+    const flushStart = performance.now();
+    await r.finishMeshing();
+    const meshFlushMs = performance.now() - flushStart;
     r.simulate(0.62);
     r.clearExplosions();
     r.spawnExplosion([facade[0] + 1.0, f0 + 1.9, zc - 0.4], 3.3, { seed: 5, frozenAge01: 0.1, intensity: 2.2, smoke: 0.8 });
@@ -370,6 +376,12 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
       blastTimings: {
         blasts: meshMs.length,
         scales,
+        mainMeshMsP50: pct(mainMeshMs, 0.5),
+        mainMeshMsP95: pct(mainMeshMs, 0.95),
+        mainMeshMsP99: pct(mainMeshMs, 0.99),
+        mainMeshMsMax: pct(mainMeshMs, 1),
+        meshFlushMs,
+        meshQueue: r.stats().meshQueue,
         frameMsP50: pct(frameMs, 0.5),
         frameMsP95: pct(frameMs, 0.95),
         frameMsP99: pct(frameMs, 0.99),

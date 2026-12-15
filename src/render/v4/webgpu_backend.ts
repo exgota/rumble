@@ -14,6 +14,7 @@ import { COLUMN_COUNT, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGri
 import { NOISE_SIDE, volumeNoise } from './volume_noise';
 import { Atmosphere } from './atmosphere';
 import { IrradianceCache } from './irradiance_cache';
+import { debrisCulling } from './debris_culling';
 import { WorldGeometry } from './visibility';
 import { WORDS_PER_QUAD, type WorldMeshCache } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
@@ -71,6 +72,10 @@ export class WebGpuBackend implements RenderBackend {
   private heapBuffer: GPUBuffer;
   private heapCapacityBytes = 0;
   private debrisBuffer: GPUBuffer;
+  private debrisInput: GPUBuffer;
+  private debrisArguments: GPUBuffer;
+  private debrisCullingGroup!: GPUBindGroup;
+  private readonly debrisDraw = new Uint32Array([36, 0, 0, 0, 0]);
   private indexBuffer: GPUBuffer;
   private wireBuffer: GPUBuffer | null = null;
   private wireVertexCount = 0;
@@ -157,6 +162,8 @@ export class WebGpuBackend implements RenderBackend {
     this.entityBinBuffer = d.createBuffer({ size: ENTITY_BIN_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.entityTableBuffer = d.createBuffer({ size: MAX_ENTITIES * ENTITY_FLOATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.heapBuffer = d.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.debrisArguments = d.createBuffer({ size: 20, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.debrisInput = d.createBuffer({ size: MAX_DEBRIS * DEBRIS_FLOATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.debrisBuffer = d.createBuffer({ size: MAX_DEBRIS * DEBRIS_FLOATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     // Shared quad index buffer (0,1,2, 0,2,3 per quad).
     const indices = new Uint32Array(QUADS_PER_BATCH * 6);
@@ -303,6 +310,22 @@ export class WebGpuBackend implements RenderBackend {
       vertex: { module: shadow, entryPoint: 'vsShadowWorld', buffers: [voxelVertex] },
       primitive: { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: shadowDepth,
+    });
+    this.computes.debrisCull = d.createComputePipeline({
+      label: 'debris-cull', layout: 'auto', compute: { module: d.createShaderModule({ code: debrisCulling }), entryPoint: 'cull' },
+    });
+    this.debrisCullingGroup = d.createBindGroup({
+      layout: this.computes.debrisCull.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.frameBuffer } },
+        { binding: 2, resource: { buffer: this.debrisInput } },
+        { binding: 3, resource: { buffer: this.debrisBuffer } },
+        { binding: 4, resource: { buffer: this.debrisArguments } },
+      ],
+    });
+    this.pipelines.shadowDebris = d.createRenderPipeline({
+      label: 'shadow-debris', layout: debrisLayout, vertex: { module: gbuf, entryPoint: 'vsShadowDebris' },
+      primitive: { topology: 'triangle-list', cullMode: 'back' }, depthStencil: shadowDepth,
     });
     this.pipelines.shadowEntity = d.createRenderPipeline({
       label: 'shadow-entity',
@@ -608,7 +631,11 @@ export class WebGpuBackend implements RenderBackend {
     d.queue.writeBuffer(this.frameBuffer, 0, src(s.frame));
     d.queue.writeBuffer(this.entityBinBuffer, 0, src(s.entityBins));
     d.queue.writeBuffer(this.entityTableBuffer, 0, src(s.entityTable), 0, Math.max(1, s.entityCount) * ENTITY_FLOATS * 4);
-    if (s.debrisCount > 0) d.queue.writeBuffer(this.debrisBuffer, 0, src(s.debris), 0, s.debrisCount * DEBRIS_FLOATS);
+    if (s.debrisCount > 0) {
+      this.debrisDraw[4] = s.debrisCount;
+      d.queue.writeBuffer(this.debrisArguments, 0, this.debrisDraw);
+      d.queue.writeBuffer(this.debrisInput, 0, src(s.debris), 0, s.debrisCount * DEBRIS_FLOATS);
+    }
     let enc = d.createCommandEncoder({ label: 'rumble-v4-frame' });
     const passes: GPUCommandBuffer[] = [];
     const endPass = (pass: GPURenderPassEncoder | GPUComputePassEncoder) => {
@@ -629,6 +656,13 @@ export class WebGpuBackend implements RenderBackend {
       names.push(name);
       return { querySet, beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1 };
     };
+    if (s.debrisCount > 0) {
+      const debris = enc.beginComputePass({ label: 'debris-cull', timestampWrites: timestamps('debris-cull') });
+      debris.setPipeline(this.computes.debrisCull);
+      debris.setBindGroup(0, this.debrisCullingGroup);
+      debris.dispatchWorkgroups(Math.ceil(s.debrisCount / 64));
+      endPass(debris);
+    }
     const refresh = this.irradiance.update(enc, timestamps, this.settings.cacheChunks);
     if (refresh) endPass(refresh);
     const depthReady = this.geometry.validOccluders;
@@ -678,6 +712,11 @@ export class WebGpuBackend implements RenderBackend {
         const mesh = this.entityMeshes.get(draw.meshId);
         if (mesh) this.drawMesh(overlay, mesh, draw.tableIndex);
       }
+      if (s.debrisCount > 0) {
+        overlay.setPipeline(this.pipelines.shadowDebris);
+        overlay.setBindGroup(2, this.debrisGroup);
+        overlay.drawIndirect(this.debrisArguments, 0);
+      }
       endPass(overlay);
     }
 
@@ -708,7 +747,7 @@ export class WebGpuBackend implements RenderBackend {
     if (s.debrisCount > 0) {
       gpass.setPipeline(this.pipelines.debris);
       gpass.setBindGroup(2, this.debrisGroup);
-      gpass.draw(36, s.debrisCount);
+      gpass.drawIndirect(this.debrisArguments, 0);
     }
     gpass.setPipeline(this.pipelines.water);
     gpass.draw(6);

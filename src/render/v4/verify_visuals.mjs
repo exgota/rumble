@@ -195,9 +195,9 @@ const footer = [
   `${meta.backend} on ${gpuInfo.adapter?.vendor ?? ''} ${gpuInfo.adapter?.architecture ?? ''} | ${meta.stats.solidVoxels.toLocaleString('en-US')} voxels @ 0.20 m, ${meta.stats.allocatedChunks.toLocaleString('en-US')} chunks, ${meta.stats.quads.toLocaleString('en-US')} quads`,
   `GPU-bound frame p50 ${fmt(gpuBound?.p50)} ms / p95 ${fmt(gpuBound?.p95)} ms | GPU timestamp p50 ${fmt(gpuBound?.gpuTimestampP50)} ms`,
   destruction
-    ? `${destruction.blasts} blasts: chunk rebuild p50 ${fmt(destruction.meshMsP50, 2)} / p95 ${fmt(destruction.meshMsP95, 2)} ms, occupancy update p50 ${fmt(destruction.occupancyMsP50, 3)} / p95 ${fmt(destruction.occupancyMsP95, 3)} ms`
+    ? `${destruction.blasts} blasts: main-thread mesh p50 ${fmt(destruction.mainMeshMsP50, 2)} / p95 ${fmt(destruction.mainMeshMsP95, 2)} ms, occupancy update p50 ${fmt(destruction.occupancyMsP50, 3)} / p95 ${fmt(destruction.occupancyMsP95, 3)} ms`
     : crater
-      ? `crater: ${crater.voxelsRemoved} voxels carved, chunk rebuild ${fmt(crater.chunkRebuildMs, 2)} ms, occupancy update ${fmt(crater.occupancyUpdateMs, 3)} ms`
+      ? `crater: ${crater.voxelsRemoved} voxels carved, mesh submission ${fmt(crater.chunkRebuildMs, 2)} ms, occupancy update ${fmt(crater.occupancyUpdateMs, 3)} ms`
       : '',
 ].filter(Boolean).join('    ');
 const sheetPage = await context.newPage();

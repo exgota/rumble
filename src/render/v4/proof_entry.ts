@@ -115,6 +115,7 @@ async function boot() {
       if (!shot) throw new Error(`unknown shot ${name}`);
       timings.length = 0;
       const info = (await shot.prepare(renderer)) ?? {};
+      await renderer.finishMeshing();
       if ('blastTimings' in info) Object.assign(info, { blastGpu: measurements(renderer.stats().framesSubmitted - (info.blastTimings as { blasts: number }).blasts) });
       renderer.resetTemporal();
       return { info, settleFrames: shot.settleFrames ?? 96 };
