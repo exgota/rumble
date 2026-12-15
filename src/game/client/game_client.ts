@@ -24,7 +24,10 @@ import { combatHud } from '../../ui/v4_hud/combatHud';
 import { loadoutPicker } from '../../ui/v4_hud/loadoutPicker';
 import { deathCam, matchEnd } from '../../ui/v4_hud/matchOverlays';
 import { loadSettings, settingsOverlay, type GameSettings } from '../../ui/v4_hud/settingsOverlay';
-import { weapon as catalogWeapon, WEAPONS, type WeaponPair } from '../../ui/v4_hud/weaponCatalog';
+import { weapon as catalogWeapon, DEFAULT_PAIR, WEAPONS, type WeaponPair } from '../../ui/v4_hud/weaponCatalog';
+import { discoverMatchServer, type MatchServer } from '../../net/v4/match_connection';
+import { NetworkMatch } from '../../net/v4/network_match';
+import type { NetMode } from '../../net/v4/wire_protocol';
 
 /** The lobby's road frame sits on the flat crossing, looking down California Street. */
 const LOBBY_ANCHOR: Vec3 = [0, SAN_FRANCISCO_TERRAIN.elevationAt(0, 34.2), 34.2];
@@ -73,17 +76,26 @@ export async function startGameClient(host: HTMLElement) {
 
   let simulation: V4Simulation | null = null;
   let seed = Number(query.get('seed') ?? 1946);
+  /** The online match this client is seated in, if any; null offline, in Solo and against the bot. */
+  let net: NetworkMatch | null = null;
+  let matchServer: MatchServer | null = null;
+  /** This client's simulation index: its room seat online, 0 offline. */
+  const self = () => net?.seat ?? 0;
   const presenter = new CityPresenter(renderer, city.assets, (x, z) => simulation?.groundHeightAt(x, z) ?? streetHeight(z));
   const effects = new WorldEffects(renderer, simulationCity.store, presenter);
   const ordnance = new Ordnance();
   const meshes = new SceneMeshes(renderer);
   const sound = new GameSound();
 
-  async function createSimulation(mode: V4MatchMode) {
+  async function createSimulation(mode: V4MatchMode, network: NetworkMatch | null = null) {
     simulation?.dispose();
     simulation = null;
     effects.clear();
-    simulation = await V4Simulation.create({ seed: seed++, mode, city: simulationCity });
+    simulation = network
+      ? await V4Simulation.create({ seed: network.seed, mode, city: simulationCity, roster: network.simulationRoster(), botsEnabled: false })
+      : await V4Simulation.create({ seed: seed++, mode, city: simulationCity });
+    // Online, the room's blast log carves this fresh city before anything is drawn.
+    if (network) network.attach(simulation);
     if (mode === 'solo') {
       // Run the sandbox past its two-second loadout window, so it is live the moment you land.
       simulation.begin();
@@ -120,6 +132,8 @@ export async function startGameClient(host: HTMLElement) {
   let rematchIn = -1;
   let rivalLockIn = -1;
   let countdownStarted = false;
+  let finalPicksSent = false;
+  let votesShown = 0;
   let death: { spot: THREE.Vector3; yaw: number; age: number } | null = null;
   let lastRounds = new Map<string, number>();
   const lastWeapon = new Map<number, V4WeaponId>();
@@ -127,11 +141,14 @@ export async function startGameClient(host: HTMLElement) {
   let frameMs = 16;
 
   const picker = loadoutPicker(host, {
-    onLock: () => controls.capture(),
-    onStart: (picks) => beginCountdown(picks),
+    onLock: (picks) => {
+      if (net) equipOnline(picks, true);
+      controls.capture();
+    },
+    onStart: (picks) => (net ? equipOnline(picks, false) : beginCountdown(picks)),
   });
   const deathScreen = deathCam(host, {
-    onSwap: (picks) => simulation?.setLoadout(0, { primary: picks[0], secondary: picks[1] }),
+    onSwap: (picks) => (net ? equipOnline(picks, false) : simulation?.setLoadout(0, { primary: picks[0], secondary: picks[1] })),
     onToggle: (open) => (open ? controls.release() : controls.capture()),
   });
   const endScreen = matchEnd(host, {
@@ -139,25 +156,61 @@ export async function startGameClient(host: HTMLElement) {
     onLobby: () => void leave(),
   });
 
-  const shell = lobbyShell(host, {
+  const shellEvents: Parameters<typeof lobbyShell>[1] = {
+    // Offline the bot is offered at once; with a match server the queue gets ten seconds.
     fallbackAfterSeconds: 2,
     onPlay(mode) {
       sound.unlock();
       if (mode === 'SOLO') controls.capture();
     },
-    onQueue(_mode, signal, found) {
+    onQueue(mode, signal, found, duel) {
       lobby.queue(true);
-      // There is no match server for this protocol yet. `?bot=1` goes straight to the bot.
-      if (query.get('bot') === '1') setTimeout(() => !signal.aborted && found(), 900);
+      // `?bot=1` goes straight to the bot.
+      if (query.get('bot') === '1') return void setTimeout(() => !signal.aborted && found(), 900);
+      void queueOnline(mode === '2V2' ? '2v2' : '1v1', duel, signal, found);
     },
-    onCancel: () => lobby.queue(false),
+    onCancel: () => {
+      lobby.queue(false);
+      dropNetwork();
+    },
     onMatch: (match) => {
       controls.capture();
       void startMatch(match);
     },
     onControls: () => drawer.open('controls'),
     onSettings: () => drawer.open('settings'),
+  };
+  const shell = lobbyShell(host, shellEvents);
+  void discoverMatchServer().then((server) => {
+    matchServer = server;
+    if (server) shellEvents.fallbackAfterSeconds = 10;
   });
+
+  /** Take a seat on the match server; `found` fires once every seat is filled. */
+  async function queueOnline(mode: NetMode, duel: string | undefined, signal: AbortSignal, found: () => void) {
+    if (!matchServer) return;
+    dropNetwork();
+    try {
+      const joined = await NetworkMatch.join(matchServer, mode, duel, query.get('name') ?? '', signal);
+      if (signal.aborted) return joined.dispose();
+      net = joined;
+      joined.onFound(() => !signal.aborted && net === joined && found());
+    } catch (error) {
+      // The queue stays open and the lobby's fallback still offers the bot.
+      if (!signal.aborted) console.warn('Rumble match server unavailable:', error);
+    }
+  }
+
+  function dropNetwork() {
+    net?.dispose();
+    net = null;
+  }
+
+  /** Online picks go to the room and equip locally at once. */
+  function equipOnline(picks: WeaponPair, lock: boolean) {
+    simulation?.setLoadout(self(), { primary: picks[0], secondary: picks[1] });
+    net?.sendLoadout(picks, lock);
+  }
 
   const drawer = settingsOverlay(host, {
     onChange: applySettings,
@@ -218,24 +271,27 @@ export async function startGameClient(host: HTMLElement) {
 
   // ---------------------------------------------------------------- flow
   async function startMatch(match: Match) {
-    const mode: V4MatchMode = match === 'SOLO' ? 'solo' : match === '2V2' ? '2v2' : '1v1';
-    if (simulation?.mode !== mode) await createSimulation(mode);
+    // The bot fallback and Solo leave any half-made online seat behind.
+    const network = match === '1V1' || match === '2V2' ? net : null;
+    if (!network) dropNetwork();
+    const mode: V4MatchMode = network ? network.mode : match === 'SOLO' ? 'solo' : match === '2V2' ? '2v2' : '1v1';
+    if (network || simulation?.mode !== mode) await createSimulation(mode, network);
     stage = 'drop';
     const eye = lobby.spawnEye().add(new THREE.Vector3(...LOBBY_ANCHOR));
-    simulation!.placePlayer(0, [eye.x, LOBBY_ANCHOR[1] + 0.02, eye.z], 0);
-    if (mode === '1v1') {
-      const [x, z] = RIVAL_OPENING_SPOT;
-      simulation!.placePlayer(1, [x, simulation!.groundHeightAt(x, z) + 0.02, z], Math.PI);
-    }
+    const [x, z] = RIVAL_OPENING_SPOT;
+    // Seat 0 (or the offline player) drops in from the lobby; the first rival faces them downhill.
+    if (self() === 0) simulation!.placePlayer(0, [eye.x, LOBBY_ANCHOR[1] + 0.02, eye.z], 0);
+    if (self() === 1) simulation!.placePlayer(1, [x, simulation!.groundHeightAt(x, z) + 0.02, z], Math.PI);
+    if (!network && mode === '1v1') simulation!.placePlayer(1, [x, simulation!.groundHeightAt(x, z) + 0.02, z], Math.PI);
     lobby.matchFound();
     if (mode !== 'solo') sound.play('matchFound');
   }
 
   function arrive() {
     departing = 0;
-    controls.look(0, 0);
+    controls.look(simulation!.players[self()].mover.yaw, 0);
     firstPerson.show(true);
-    firstPerson.equip(simulation!.players[0].loadout.primary, true);
+    firstPerson.equip(simulation!.players[self()].loadout.primary, true);
     renderer.resetTemporal();
     shell.firstPerson();
     if (simulation!.mode === 'solo') {
@@ -245,9 +301,10 @@ export async function startGameClient(host: HTMLElement) {
     }
     stage = 'picking';
     countdownStarted = false;
-    rivalLockIn = RIVAL_LOCK_SECONDS;
+    finalPicksSent = false;
+    rivalLockIn = net ? -1 : RIVAL_LOCK_SECONDS;
     controls.release();
-    picker.open({ seconds: PICK_SECONDS, rivalName: 'RIVAL' });
+    picker.open(net ? { seconds: net.phaseSecondsLeft(), rivalName: net.rivalName() } : { seconds: PICK_SECONDS, rivalName: 'RIVAL' });
   }
 
   /** The last three seconds of the picker are the simulation's shared countdown. */
@@ -260,6 +317,7 @@ export async function startGameClient(host: HTMLElement) {
   }
 
   async function leave() {
+    dropNetwork();
     stage = 'menu';
     endShown = false;
     death = null;
@@ -305,59 +363,60 @@ export async function startGameClient(host: HTMLElement) {
   // ---------------------------------------------------------------- events
   function onEvent(event: V4SimEvent) {
     const sim = simulation!;
+    const me = self();
     effects.handle(event);
-    sound.handle(event, 0);
+    sound.handle(event, me);
     switch (event.kind) {
       case 'weapon_fired':
         lastWeapon.set(event.player, event.weapon);
-        if (event.player !== 0) return;
+        if (event.player !== me) return;
         shell.performed('BLAST');
         firstPerson.viewmodel.fire(event.weapon === 'kinetic_carbine' ? 0.35 : event.weapon === 'thermal_cutter' ? 0.05 : 1);
         return;
       case 'hitscan': {
         // The local muzzle sits low right of the eye; the simulation reports the eye itself.
-        const from: Vec3 = event.player === 0 ? inView(0.2, -0.16, -0.75) : event.from;
+        const from: Vec3 = event.player === me ? inView(0.2, -0.16, -0.75) : event.from;
         ordnance.tracer(from, event.to, event.weapon === 'thermal_cutter');
         renderer.carveSmoke(from, event.to, 0.14, 0.8);
         return;
       }
       case 'portal_traversal':
-        if (event.entity === 'player' && event.id === 0) {
-          controls.look(sim.players[0].mover.yaw, controls.pitch);
+        if (event.entity === 'player' && event.id === me) {
+          controls.look(sim.players[me].mover.yaw, controls.pitch);
           renderer.resetTemporal();
         }
         return;
       case 'movement':
-        if (event.player !== 0) return;
+        if (event.player !== me) return;
         if (event.action === 'slide' || event.action === 'slide_hop') shell.performed('SLIDE');
         if (event.action === 'grapple_latch') shell.performed('GRAPPLE');
         return;
       case 'c4':
-        if (event.player === 0 && event.event === 'thrown') shell.performed('C4');
+        if (event.player === me && event.event === 'thrown') shell.performed('C4');
         return;
       case 'damage': {
         const victim = sim.players[event.victim];
-        if (event.attacker === 0 && event.victim !== 0) {
+        if (event.attacker === me && event.victim !== me) {
           const at = onScreen(victim.mover.position, 1.45);
           const kind = victim.hp <= 0 ? 'ko' : event.shieldBroken ? 'break' : victim.shield > 0 ? 'shield' : 'health';
           if (at) hud.damageNumber(at.x, at.y, event.amount, kind, victim.name);
           hud.hitMarker(victim.hp <= 0);
         }
-        if (event.victim === 0 && event.attacker > 0) {
-          const self = sim.players[0].mover.position;
+        if (event.victim === me && event.attacker >= 0 && event.attacker !== me) {
+          const own = sim.players[me].mover.position;
           const source = sim.players[event.attacker].mover.position;
-          const bearing = Math.atan2(-(source[0] - self[0]), -(source[2] - self[2])) - controls.yaw;
+          const bearing = Math.atan2(-(source[0] - own[0]), -(source[2] - own[2])) - controls.yaw;
           hud.damageFrom(-Math.atan2(Math.sin(bearing), Math.cos(bearing)));
         }
         return;
       }
       case 'ko':
-        if (event.killer === 0 || event.victim === 0) {
+        if (event.killer === me || event.victim === me) {
           hud.knockout({
             cause: KNOCKOUT_CAUSES[event.cause],
             speed: event.impactSpeedMps || undefined,
-            attacker: event.victim === 0 ? 'rival' : 'you',
-            weapon: lastWeapon.get(event.victim === 0 ? event.killer : 0),
+            attacker: event.victim === me ? 'rival' : 'you',
+            weapon: lastWeapon.get(event.victim === me ? event.killer : me),
           });
         }
         return;
@@ -372,7 +431,7 @@ export async function startGameClient(host: HTMLElement) {
     endScreen.close();
     hud.clear();
     hud.show(true);
-    controls.look(simulation!.players[0].mover.yaw, 0);
+    controls.look(simulation!.players[self()].mover.yaw, 0);
     controls.capture();
   }
 
@@ -415,9 +474,10 @@ export async function startGameClient(host: HTMLElement) {
   // ---------------------------------------------------------------- frame
   function updatePlay(seconds: number) {
     const sim = simulation!;
-    const player = sim.players[0];
+    const player = sim.players[self()];
     const solo = sim.mode === 'solo';
-    const paused = drawer.isOpen && (stage === 'play' || stage === 'picking');
+    // An online match never pauses: the drawer only holds this player still.
+    const paused = drawer.isOpen && (stage === 'play' || stage === 'picking') && !net;
     let input = controls.sample(solo);
     if (!playing()) input = { ...NEUTRAL_INPUT, yaw: controls.yaw, pitch: controls.pitch };
     if (solo && input.wheelSteps && !player.sling) {
@@ -427,11 +487,15 @@ export async function startGameClient(host: HTMLElement) {
       input.wheelSteps = 0;
     }
     if (input.resetCity) sound.reset();
-    if (!paused) {
+    if (net) {
+      for (const event of net.advance(seconds, input)) onEvent(event);
+      if (net.consumeReplay()) simulationCity.store.removedSamples = [];
+      if (net.closed) void leave();
+    } else if (!paused) {
       sim.advance(seconds, [input]);
       for (const event of sim.drainEvents()) onEvent(event);
     }
-    const state = sim.hud(0, { fps: 1000 / frameMs, frameMs, backend: renderer.backendKind });
+    const state = sim.hud(self(), { fps: 1000 / frameMs, frameMs, backend: renderer.backendKind });
     if (stage === 'play') {
       trackLife(state, seconds);
       presentHud(state, input.breachCharge, seconds);
@@ -440,7 +504,7 @@ export async function startGameClient(host: HTMLElement) {
   }
 
   function trackLife(state: V4HudState, seconds: number) {
-    const player = simulation!.players[0];
+    const player = simulation!.players[self()];
     if (!player.alive && !death && state.phase === 'ko_cam') {
       death = { spot: new THREE.Vector3(...player.mover.position), yaw: controls.yaw, age: 0 };
       // The death camera carries its own cause and picks; the combat HUD would sit under them.
@@ -488,7 +552,8 @@ export async function startGameClient(host: HTMLElement) {
       deathScreen.close();
       hud.show(false);
       controls.release();
-      const rival = simulation!.players[1].stats;
+      const rival = simulation!.players[net ? net.enemySeats()[0] : 1].stats;
+      votesShown = 0;
       endScreen.open({
         victory: state.winnerLabel === 'VICTORY',
         score: state.scoreSelf,
@@ -500,12 +565,18 @@ export async function startGameClient(host: HTMLElement) {
       });
     }
     if (rematchIn >= 0 && (rematchIn -= seconds) < 0) {
-      endScreen.addReady();
-      simulation!.requestRematch(0);
+      if (net) net.requestRematch();
+      else {
+        endScreen.addReady();
+        simulation!.requestRematch(0);
+      }
     }
+    // Online, the room counts the other players' votes.
+    for (; net && endShown && votesShown < net.otherVotes(); votesShown++) endScreen.addReady();
   }
 
   function updatePicking(seconds: number) {
+    if (net) return updateOnlinePicking();
     if (drawer.isOpen) return;
     picker.tick(seconds);
     if (rivalLockIn >= 0 && (rivalLockIn -= seconds) < 0) picker.setRivalLocked();
@@ -513,6 +584,36 @@ export async function startGameClient(host: HTMLElement) {
     if (locked && rivalLocked && remaining <= COUNTDOWN_SECONDS) beginCountdown(picks as WeaponPair);
     if (!countdownStarted) return;
     const state = simulation!.hud(0);
+    hud.countdown(state.phase === 'countdown' ? Math.max(1, Math.ceil(state.phaseTimeLeftSec)) : null);
+    if (state.phase === 'live') {
+      stage = 'play';
+      picker.close();
+      hud.countdown(null);
+      hud.show(true);
+      firstPerson.equip(state.activeWeapon, true);
+      controls.capture();
+    } else if (state.phase === 'countdown') hud.show(true);
+  }
+
+  /** Online the room's clock drives the picker and decides when everyone drops in. */
+  function updateOnlinePicking() {
+    const network = net!;
+    const left = network.phaseSecondsLeft();
+    const { open, locked, remaining, picks } = picker.state();
+    if (network.othersLocked()) picker.setRivalLocked();
+    // Unlocked picks (padded with the defaults) reach the room before the countdown ends.
+    if (open && !locked && !finalPicksSent && left < 0.6) {
+      finalPicksSent = true;
+      const padded = [...picks];
+      for (const id of DEFAULT_PAIR) {
+        const empty = padded.indexOf(null);
+        if (empty >= 0 && !padded.includes(id)) padded[empty] = id;
+      }
+      network.sendLoadout(padded as WeaponPair, false);
+    }
+    const state = simulation!.hud(self());
+    if (state.phase === 'live') picker.tick(remaining);
+    else picker.tick(Math.max(0, remaining - Math.max(left, 1e-3)));
     hud.countdown(state.phase === 'countdown' ? Math.max(1, Math.ceil(state.phaseTimeLeftSec)) : null);
     if (state.phase === 'live') {
       stage = 'play';
@@ -538,7 +639,7 @@ export async function startGameClient(host: HTMLElement) {
       camera.lookAt(death.spot.x, death.spot.y + 0.4, death.spot.z);
       camera.fov = gameFieldOfView;
     } else {
-      const eye = simulation!.snapshot().players[0].eye;
+      const eye = simulation!.snapshot().players[self()].eye;
       camera.position.set(...eye);
       camera.rotation.set(controls.pitch, controls.yaw, 0, 'YXZ');
       camera.fov = gameFieldOfView + (settings.reducedMotion ? 0 : (state?.visor.fovBoostDeg ?? 0));
@@ -567,7 +668,7 @@ export async function startGameClient(host: HTMLElement) {
     shell.hints(stage === 'play' && !drawer.isOpen && !death && !endShown);
     placeCamera(state);
 
-    const snapshot = sim.snapshot();
+    const snapshot = net ? net.decorate(sim.snapshot()) : sim.snapshot();
     const inMenu = stage === 'menu' || stage === 'drop';
     const highResolution = settings.graphics === 'high' || settings.graphics === 'ultra';
     renderer.setResolutionFloor(highResolution ? (stage === 'menu' && renderer.backendKind === 'webgpu' ? 1 : 0.75) : 0);
@@ -578,7 +679,7 @@ export async function startGameClient(host: HTMLElement) {
       snapshot.cableCars = snapshot.cableCars.filter(clear);
     }
     // In first person you never see your own body; the death camera shows it fallen.
-    const hidden = new Set<number>(inMenu || !death ? [0] : []);
+    const hidden = new Set<number>(inMenu || !death ? [self()] : []);
     if (sim.mode === 'solo') hidden.add(0);
     presenter.present(snapshot, hidden, seconds, meshes);
     if (!drawer.isOpen) effects.carveTrails(snapshot.projectiles);
@@ -602,7 +703,7 @@ export async function startGameClient(host: HTMLElement) {
     firstPerson.update(
       seconds,
       {
-        grappleAnchor: !inMenu && !death ? snapshot.players[0].grappleAnchor : null,
+        grappleAnchor: !inMenu && !death ? snapshot.players[self()].grappleAnchor : null,
         aimingThrow: playing() && !death && holdingCharge && state?.phase === 'live' && state.c4DetonateHoldProgress === 0,
         eye: camera.position.toArray(),
         aim: forward.toArray() as Vec3,
@@ -664,7 +765,10 @@ export async function startGameClient(host: HTMLElement) {
           frameMs,
           backend: renderer.backendKind,
           mode: simulation?.mode,
-          phase: simulation?.hud(0).phase,
+          phase: simulation?.hud(self()).phase,
+          seat: self(),
+          online: net?.inspect() ?? null,
+          matchServer: matchServer?.http ?? null,
           spawned: lobby.arrived,
           explosions: effects.explosions,
           voxelsRemoved: simulation?.field.voxelsRemoved ?? 0,

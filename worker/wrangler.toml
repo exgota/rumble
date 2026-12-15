@@ -1,4 +1,8 @@
-# Rumble authoritative PvP room server.
+# Rumble v4 match server: zero-login queue and ?duel invites (MatchmakerDO) and one
+# RumbleRoomDO per match that referees the 60 Hz v4 protocol in src/net/v4/wire_protocol.ts:
+# seats, Pick-2 lock-in, validated hits, KO credit and scores, rematch votes, and the ordered
+# blast log that every client (and every late joiner) carves from. Routes: /health, /queue,
+# /invite, /room/<id>, each also under /api/match for a same-origin proxy.
 # Target plan: Cloudflare Workers Paid ($5/mo). Durable Objects on the SQLite backend
 # with Hibernatable WebSockets: a room only accrues duration while players are actively
 # sending input; empty or idle rooms stop ticking and hibernate.
@@ -9,6 +13,8 @@
 # MATCHMAKER_SHARDS.
 #
 # Local:   npx wrangler dev --config worker/wrangler.toml
+#          or node worker/local_server.mjs --port=8787 (same classes, no wrangler needed)
+#          then open the game with ?server=ws://127.0.0.1:8787
 # Deploy:  requires explicit owner approval (see GOAL.md hard rules).
 
 name = "rumble-pvp"
