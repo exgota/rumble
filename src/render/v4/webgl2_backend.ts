@@ -998,6 +998,15 @@ export class WebGl2Backend implements RenderBackend {
           if (mesh) this.drawMesh(mesh);
         }
         gl.disable(gl.CULL_FACE);
+        // Fine architecture never moves, so its depth is kept with the static world.
+        const staticEntity = this.use('shadowEntity');
+        for (const draw of s.entityDraws) {
+          if (!draw.staticShadowMap) continue;
+          const mesh = this.entityMeshes.get(draw.meshId);
+          if (!mesh) continue;
+          gl.uniform1i(staticEntity.entity, draw.tableIndex);
+          this.drawMesh(mesh);
+        }
         if (s.shadowRect) gl.disable(gl.SCISSOR_TEST);
       }
       if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);

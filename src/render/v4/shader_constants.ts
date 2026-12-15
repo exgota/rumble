@@ -13,6 +13,8 @@ export const SHADOW_MAP_HALF_EXTENT_M = 150;
 export const ENTITY_FLAG_CASTS = 1;
 export const ENTITY_FLAG_VIEWMODEL = 2;
 export const ENTITY_FLAG_HIDDEN = 4;
+/** A fine architectural volume (static, world aligned), for shaders that give it its own materials. */
+export const ENTITY_FLAG_ARCHITECTURAL = 8;
 
 /** Linear heap texture width for the WebGL2 path (u32 texels). */
 export const HEAP_TEXTURE_WIDTH = 4096;

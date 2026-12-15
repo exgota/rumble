@@ -1,31 +1,31 @@
 /**
- * First-person weapon viewmodels (visdev_3 #01-#04) at 2.5 cm voxels.
+ * First-person weapon viewmodels (visdev_3 #01-#04). The held tools use 2.5 cm voxels; the
+ * foreground prop (#01) is painted at 1.5 cm after the visdev_1 establishing art.
  *
  * Unified grounded industrial look: matte gunmetal frames, weathered brass bands and fittings,
  * terracotta painted panels, warm amber indicators. No cool or blue emissives anywhere: every
- * glowing element is EmberAmber or CybercabLightbarWarm, the launcher scope lens is warm amber.
+ * glowing element is EmberAmber or CybercabLightbarWarm, and the foreground prop glows nowhere.
  *
- * Local axes: +X right, +Y up, +Z forward (muzzle). Pivot = centre of the main grip where the
- * right hand holds the weapon. The launcher's hazard-stripe plate sits on its left (-X) flank, the
- * side that faces the screen centre when the weapon is carried on the right.
+ * Local axes are +X right, +Y up and +Z forward. The prop is framed from the lower right.
+ * Its chevron panel faces the centre of the screen.
  *
- * Detail is authored on the 2.5 cm lattice (helpers take voxel units, U = 2.5 cm, with the weapon
- * axis on a voxel-corner line) so every one-voxel feature lands on voxel centres and stays
- * 6-connected; the asset rasterises to a single solid island.
+ * Tool detail is authored on the 2.5 cm lattice (helpers take voxel units, U = 2.5 cm, with the
+ * weapon axis on a voxel-corner line) so every one-voxel feature lands on voxel centres and stays
+ * 6-connected; each asset rasterises to a single solid island.
  */
 import { VoxelMat } from '../shared/v4_protocol';
 import type { Vec3 } from '../shared/v4_protocol';
 import type { ViewmodelWeaponId } from './assets';
+import { hash3 } from './noise';
 import type { VoxelVolume } from './sculpt';
 import {
   type BoundedShape,
+  type MaterialField,
   ImplicitVoxelModel,
   boxShape,
   capsuleShape,
   chamferedBoxShape,
   ellipsoidShape,
-  frustumShape,
-  hazardStripeField,
   metresToLocalVoxel,
   mirrorSymmetricShape,
   prismShape,
@@ -72,78 +72,166 @@ function pistolGrip(model: ImplicitVoxelModel, top: Vec3, lengthU: number, rakeR
 }
 
 // -----------------------------------------------------------------------------------------------
-// #01 M7 Demolition Launcher
+// #01 M7 Demolition Launcher: an inert, purely pictorial prop after the visdev_1 foreground.
 // -----------------------------------------------------------------------------------------------
 
+/** The foreground prop is painted on a finer lattice than the other held tools. */
+export const LAUNCHER_VOXEL_SIZE_M = 0.015;
+const V = LAUNCHER_VOXEL_SIZE_M;
+
+/**
+ * A surface finish: a base colour broken by sparse patches drawn out along the long axis, with rare
+ * single-voxel nicks. Shares are surface fractions. On the held prop each material id selects a
+ * finish in the foreground shading branch, which supplies the continuous grain, patina and paint
+ * chips; the ids keep near tones so the same prop still reads calmly on the showcase table.
+ */
+function wornFinish(salt: number, base: number, ...patches: ReadonlyArray<readonly [number, number]>): MaterialField {
+  return (x, y, z) => {
+    const i = Math.round(x / V), j = Math.floor(y / V), k = Math.floor(z / V);
+    let draw = hash3(i >> 1, j >> 1, Math.floor((k + 3 * (i >> 1)) / 7), salt);
+    if (hash3(i, j, k, salt + 1) < 0.03) draw = hash3(k, i, j, salt + 2);
+    for (const [material, share] of patches) {
+      draw -= share;
+      if (draw < 0) return material;
+    }
+    return base;
+  };
+}
+
+// Aged gunmetal: Asphalt and MetalGunmetal. Brushed steel: RoofSlate. Weathered brass: MetalBrass.
+// Brown bronze: WoodPlank. Chevron paint: LaneYellow and DummyBlack.
+const DARK_IRON = wornFinish(301, VoxelMat.Asphalt, [VoxelMat.MetalGunmetal, 0.16], [VoxelMat.DummyBlack, 0.08]);
+const FRAME_IRON = wornFinish(305, VoxelMat.Asphalt, [VoxelMat.DummyBlack, 0.22]);
+const RAW_IRON = wornFinish(311, VoxelMat.MetalGunmetal, [VoxelMat.Asphalt, 0.28], [VoxelMat.RoofSlate, 0.06]);
+const WORN_STEEL = wornFinish(321, VoxelMat.MetalGunmetal, [VoxelMat.RoofSlate, 0.3], [VoxelMat.Asphalt, 0.1]);
+const RUSTED_BRONZE = wornFinish(331, VoxelMat.Asphalt, [VoxelMat.WoodPlank, 0.14], [VoxelMat.MetalGunmetal, 0.18]);
+const AGED_TAN = wornFinish(341, VoxelMat.MetalBrass, [VoxelMat.WoodPlank, 0.05], [VoxelMat.MetalGunmetal, 0.03]);
+/** Brushed steel where the edge of a brass plate has been rubbed bright, broken along its length. */
+const PLATE_EDGE = wornFinish(347, VoxelMat.RoofSlate, [VoxelMat.MetalBrass, 0.22], [VoxelMat.MetalGunmetal, 0.14]);
+const HAZARD_YELLOW = wornFinish(351, VoxelMat.LaneYellow, [VoxelMat.MetalGunmetal, 0.025]);
+const HAZARD_BLACK = wornFinish(361, VoxelMat.DummyBlack, [VoxelMat.MetalGunmetal, 0.025]);
+
+/** Chevrons two voxels wide whose points face the rear of the prop. */
+const chevrons: MaterialField = (x, y, z) => {
+  const j = Math.floor(y / V), k = Math.floor(z / V);
+  const rise = Math.floor(Math.abs(j + 4.5));
+  const stripe = Math.floor((k - rise) / 2) & 1;
+  const field = stripe === 0 ? HAZARD_YELLOW : HAZARD_BLACK;
+  return typeof field === 'number' ? field : field(x, y, z);
+};
+
 function buildRocketLauncher(): ViewmodelBuild {
-  // Dimensions sit on the 2.5 cm lattice (tube axis on a voxel corner line) so every one-voxel
-  // detail lands on voxel centres. Overall 1.15 m: venturi -0.55 .. muzzle +0.60.
   const m = new ImplicitVoxelModel();
-  const oct = (z0: number, z1: number, apothem: number, material: number, inner = 0): void => {
-    m.add(prismShape('z', [0, 0, 0], apothem, z0, z1, { ...OCTAGON, innerRadius: inner }), material);
+  // Inclusive voxel ranges: i is centred on the long axis (+i is the flank the camera sees), j and
+  // k count from voxel corners. The prop spans k = -44 to k = 39.
+  const block = (i0: number, i1: number, j0: number, j1: number, k0: number, k1: number, material: MaterialField): void => {
+    m.add(boxShape([(i0 - 0.5) * V, j0 * V, k0 * V], [(i1 + 0.5) * V, (j1 + 1) * V, (k1 + 1) * V]), material);
+  };
+  const clear = (i0: number, i1: number, j0: number, j1: number, k0: number, k1: number): void => {
+    m.subtract(boxShape([(i0 - 0.5) * V, j0 * V, k0 * V], [(i1 + 0.5) * V, (j1 + 1) * V, (k1 + 1) * V]));
   };
 
-  // Rear venturi, narrow rear tube, main forward tube.
-  m.add(frustumShape('z', [0, 0, 0], 0.08, 0.108, -0.475, -0.55, { ...OCTAGON, innerRadius: 0.05 }), VoxelMat.MetalGunmetal);
-  oct(-0.475, -0.25, 0.08, VoxelMat.MetalGunmetal);
-  oct(-0.25, 0.475, 0.09, VoxelMat.MetalGunmetal);
-  m.subtract(prismShape('z', [0, 0, 0], 0.052, -0.56, -0.425));
-  m.add(prismShape('z', [0, 0, 0], 0.06, -0.45, -0.425), VoxelMat.DummyBlack); // soot-black throat
-  m.add(prismShape('z', [0, 0, 0], 0.02, -0.5, -0.425), VoxelMat.MetalBrass); // nozzle spike
+  // -- Near section: long casing with a flat aged plate, two stepped ledges and the chevron flank.
+  block(-5, 4, -6, 3, -44, -10, DARK_IRON);
+  block(-4, 4, 4, 4, -44, -11, RAW_IRON); // dark rim under the plate
+  block(-4, 4, 5, 5, -44, -11, AGED_TAN);
+  for (const i of [-4, 4]) block(i, i, 5, 5, -40, -11, PLATE_EDGE);
+  block(-5, -5, 3, 4, -44, -11, RAW_IRON); // far-side lip of the plate
+  block(5, 5, 2, 3, -38, -10, RUSTED_BRONZE); // upper ledge
+  block(5, 6, 0, 1, -38, -10, RUSTED_BRONZE); // lower ledge
+  block(5, 7, -8, -1, -37, -10, chevrons);
+  block(5, 7, -9, -9, -38, -10, RAW_IRON); // lower rim of the flank
+  // Stepped end frame behind the chevrons and the raised cap on the plate.
+  block(5, 7, -9, 1, -40, -38, RAW_IRON);
+  block(5, 6, 2, 3, -40, -39, RAW_IRON);
+  block(-5, 5, 4, 6, -44, -41, RAW_IRON);
+  block(5, 6, -7, -2, -44, -41, DARK_IRON);
+  // Far-side flank and belly.
+  block(-6, -6, -5, 1, -38, -12, RUSTED_BRONZE);
+  block(-3, 3, -8, -7, -34, -12, DARK_IRON);
 
-  // Flared octagonal muzzle brake with side vents and a dark bore showing the warhead tip.
-  m.add(frustumShape('z', [0, 0, 0], 0.115, 0.14, 0.475, 0.6, OCTAGON), VoxelMat.MetalGunmetal);
-  for (const sx of [-1, 1]) m.subtract(boxShape([sx * 0.07, -0.025, 0.5], [sx * 0.16, 0.025, 0.55]));
-  m.subtract(boxShape([-0.025, 0.07, 0.5], [0.025, 0.16, 0.55]));
-  m.subtract(prismShape('z', [0, 0, 0], 0.066, 0.3, 0.61));
-  m.add(prismShape('z', [0, 0, 0], 0.07, 0.275, 0.3), VoxelMat.DummyBlack);
-  m.add(frustumShape('z', [0, 0, 0], 0.05, 0.012, 0.3, 0.4), VoxelMat.MetalBrass);
+  // -- Transition: a stair of dark blocks climbing from the chevrons to the middle housing.
+  block(-5, 7, -8, 2, -9, -7, DARK_IRON);
+  block(-4, 6, 3, 4, -9, -7, RAW_IRON);
+  block(-4, 5, 5, 5, -11, -7, DARK_IRON);
+  block(-4, 4, 6, 6, -10, -7, RAW_IRON);
+  block(8, 8, -6, -5, -9, -8, AGED_TAN); // small plate clip
 
-  // Weathered brass bands.
-  oct(-0.45, -0.425, 0.09, VoxelMat.MetalBrass);
-  oct(0.125, 0.175, 0.115, VoxelMat.MetalBrass);
-  oct(0.425, 0.475, 0.115, VoxelMat.MetalBrass, 0.066);
+  // -- Middle section: chamfered worn-steel cover, the square sight frame and its plinth.
+  block(-5, 4, -6, 3, -6, 14, DARK_IRON);
+  for (let step = 0; step < 5; step++) {
+    block(2, 7 - step, step, step, -6, 13, step === 0 ? RAW_IRON : WORN_STEEL);
+  }
+  block(-4, 1, 4, 5, -6, 13, RAW_IRON);
+  block(-4, -2, 6, 6, 1, 13, AGED_TAN);
+  block(5, 6, -2, -1, -6, 13, RAW_IRON);
+  block(5, 6, -6, -3, -6, 13, RUSTED_BRONZE);
+  // Plinth and post.
+  block(-3, 3, 6, 6, -7, -2, DARK_IRON);
+  block(-3, 3, 7, 7, -6, -3, RAW_IRON);
+  block(-2, 2, 8, 9, -6, -3, DARK_IRON);
+  block(-1, 1, 10, 11, -5, -4, DARK_IRON);
+  block(-4, -3, 8, 9, -6, -5, RAW_IRON);
+  block(3, 4, 8, 8, -6, -5, AGED_TAN);
+  // Hollow square frame.
+  block(-3, 3, 12, 19, -5, -4, FRAME_IRON);
+  clear(-2, 2, 14, 18, -5, -4);
+  block(0, 0, 14, 14, -5, -5, RAW_IRON); // centre pin
+  block(-4, -4, 13, 14, -5, -4, FRAME_IRON);
+  block(4, 4, 12, 13, -5, -4, FRAME_IRON);
+  // Low box ahead of the frame.
+  block(-4, -1, 7, 8, 2, 8, DARK_IRON);
+  block(-4, -1, 9, 9, 3, 7, RAW_IRON);
 
-  // Terracotta mid-body housing: inset two-tone flank panels, brass corner bolts, top rail.
-  m.add(chamferedBoxShape([0, 0, -0.0625], [0.125, 0.125, 0.1875], 0.05), VoxelMat.PlasterTerracotta);
-  m.paint(boxShape([-0.13, -0.075, -0.2], [0.13, 0.075, 0.075]), (x) => (Math.abs(x) > 0.1 ? VoxelMat.BrickWarm : VoxelMat.PlasterTerracotta));
-  m.paint(boxShape([-0.13, -0.13, -0.0875], [0.13, 0.13, -0.0625]), (x, y) => (Math.abs(x) > 0.1 || y > 0.1 ? VoxelMat.MetalBrass : VoxelMat.PlasterTerracotta));
-  for (const [by, bz] of [
-    [0.05, -0.2],
-    [0.05, 0.05],
-    [-0.075, -0.2],
-    [-0.075, 0.05],
-  ])
-    m.add(mirrorSymmetricShape(boxShape([0.125, by, bz], [0.15, by + 0.025, bz + 0.025]), true, false), VoxelMat.MetalBrass);
+  // Row of worn tan studs along the visible flank, on a dark backing rail.
+  block(7, 7, -4, -2, -6, 12, DARK_IRON);
+  for (const k of [-3, 1, 5, 9]) {
+    block(8, 9, -4, -3, k, k + 1, AGED_TAN);
+    block(8, 8, -2, -2, k, k + 1, RUSTED_BRONZE);
+  }
+  block(6, 7, 0, 1, 12, 14, DARK_IRON); // boxed lug with a pale face
+  block(8, 8, 0, 1, 12, 13, RAW_IRON);
 
-  // Hazard-stripe plate on the left flank of the forward tube (visdev_1), gunmetal border.
-  m.add(boxShape([-0.125, -0.1, 0.175], [-0.1, 0.1, 0.425]), VoxelMat.MetalGunmetal);
-  m.paint(boxShape([-0.125, -0.075, 0.2], [-0.1, 0.075, 0.4]), hazardStripeField('z', 'y', 0.075, VoxelMat.DummyYellow, VoxelMat.DummyBlack));
-  // Brass conduit along the right flank.
-  m.add(boxShape([0.1, 0.025, 0.175], [0.125, 0.05, 0.425]), VoxelMat.MetalBrass);
-  m.add(boxShape([0.1, 0.025, 0.15], [0.15, 0.05, 0.175]), VoxelMat.MetalBrass);
+  // -- Far section: heavy eight-sided shroud with ridged crown, then the end plate and second frame.
+  for (let j = -7; j <= 6; j++) {
+    const corner = Math.max(0, j - 2, -3 - j);
+    const half = 6 - corner;
+    block(-half, half, j, j, 15, 36, j >= 3 ? RAW_IRON : j >= -4 ? RUSTED_BRONZE : DARK_IRON);
+  }
+  block(7, 7, 1, 2, 15, 34, DARK_IRON);
+  block(7, 7, -3, -2, 17, 34, RAW_IRON);
+  for (const k of [16, 20, 24, 28]) {
+    block(-4, 4, 7, 7, k, k + 1, DARK_IRON);
+    block(3, 5, 6, 6, k, k + 1, DARK_IRON);
+    block(4, 6, 4, 5, k, k + 1, DARK_IRON);
+  }
+  block(-3, 3, 7, 7, 30, 36, DARK_IRON);
+  block(3, 4, 6, 6, 30, 36, DARK_IRON);
+  for (const k of [31, 33, 35, 37]) block(5, 6, 6, 7, k, k, DARK_IRON); // toothed lip
+  // End plate, stepped proud of the shroud.
+  block(-6, 7, -9, 5, 36, 39, DARK_IRON);
+  block(-5, 6, -8, 4, 39, 39, RAW_IRON);
+  block(7, 8, -8, 4, 36, 38, RAW_IRON);
+  clear(-2, 2, -2, 2, 39, 39); // shallow shadowed recess
+  // Second square frame.
+  block(-2, 2, 7, 8, 30, 35, RAW_IRON);
+  block(-1, 1, 9, 10, 31, 34, FRAME_IRON);
+  block(-2, 2, 11, 16, 32, 33, FRAME_IRON);
+  clear(-1, 1, 12, 15, 32, 33);
+  block(0, 0, 12, 12, 32, 32, RAW_IRON);
 
-  // Amber indicator row on the left of the housing, warm status strip on the rear tube.
-  for (const z of [-0.2, -0.15, -0.1]) m.add(boxShape([-0.15, 0.05, z], [-0.125, 0.075, z + 0.025]), VoxelMat.EmberAmber);
-  for (const z of [-0.4, -0.35]) m.add(boxShape([-0.025, 0.075, z], [0.0, 0.1, z + 0.025]), VoxelMat.EmberAmber);
-
-  // Top-mounted scope with a warm amber objective lens (never blue).
-  m.add(boxShape([-0.025, 0.125, -0.175], [0.025, 0.15, 0.0]), VoxelMat.MetalGunmetal);
-  m.add(prismShape('z', [0, 0.2, 0], 0.045, -0.2, 0.05, OCTAGON), VoxelMat.MetalGunmetal);
-  m.add(frustumShape('z', [0, 0.2, 0], 0.05, 0.068, 0.025, 0.1, OCTAGON), VoxelMat.MetalGunmetal);
-  m.add(prismShape('z', [0, 0.2, 0], 0.048, 0.075, 0.1), VoxelMat.EmberAmber);
-  m.add(prismShape('z', [0, 0.2, 0], 0.03, -0.225, -0.2), VoxelMat.GlassDark);
-  for (const z of [-0.175, -0.025]) m.add(prismShape('z', [0, 0.2, 0], 0.056, z, z + 0.025, OCTAGON), VoxelMat.MetalBrass);
-  m.add(boxShape([0.05, 0.175, -0.1], [0.075, 0.225, -0.05]), VoxelMat.MetalBrass); // windage turret
-
-  // Pistol grip, trigger guard, foregrip, rubber shoulder brace.
+  // Preserve the original attachment pivot.
   const grip = pistolGrip(m, [0, -5, -5], 5, 0.26);
-  m.add(boxShape([-0.025, -0.125, 0.25], [0.025, -0.075, 0.35]), VoxelMat.MetalGunmetal);
-  m.add(roundedBoxShape([0, -0.19, 0.3], [0.025, 0.065, 0.03], 0.012), VoxelMat.MetalGunmetal);
+  m.add(boxShape([-0.025, -0.125, 0.25], [0.025, -0.075, 0.35]), DARK_IRON);
+  m.add(roundedBoxShape([0, -0.19, 0.3], [0.025, 0.065, 0.03], 0.012), RAW_IRON);
   m.add(boxShape([-0.025, -0.275, 0.275], [0.025, -0.25, 0.325]), VoxelMat.MetalBrass);
-  m.add(boxShape([-0.025, -0.125, -0.45], [0.025, -0.075, -0.3]), VoxelMat.DummyBlack);
+  m.add(boxShape([-0.025, -0.125, -0.45], [0.025, -0.075, -0.3]), DARK_IRON);
+  // Grip frame tying the foregrip mount and trigger housing to the casing.
+  block(-2, 2, -8, -7, -10, -5, DARK_IRON);
+  block(-1, 1, -8, -7, -5, -1, DARK_IRON);
+  block(-1, 1, -8, -7, 14, 23, DARK_IRON);
 
-  return finish(m, grip);
+  return finish(m, grip, V);
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -361,8 +449,10 @@ function buildPortalProjector(): ViewmodelBuild {
   return finish(m, grip);
 }
 
-function finish(model: ImplicitVoxelModel, gripM: Vec3): ViewmodelBuild {
-  const placed = model.rasterize({ voxelSizeM: VIEWMODEL_VOXEL_SIZE_M, latticeAnchorM: [0, 0, 0] });
+function finish(model: ImplicitVoxelModel, gripM: Vec3, voxelSizeM = VIEWMODEL_VOXEL_SIZE_M): ViewmodelBuild {
+  // The finer prop centres a voxel column on the long axis; the 2.5 cm tools put a corner line there.
+  const latticeAnchorM: Vec3 = voxelSizeM === VIEWMODEL_VOXEL_SIZE_M ? [0, 0, 0] : [-voxelSizeM / 2, 0, 0];
+  const placed = model.rasterize({ voxelSizeM, latticeAnchorM });
   return { volume: placed.volume, pivot: metresToLocalVoxel(placed, gripM) };
 }
 

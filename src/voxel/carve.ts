@@ -5,8 +5,8 @@
  * material's structural strength, so plaster and siding blow out wide while timber studs, floor
  * joists and steel rails survive deeper in (exposing the stud framing behind the plaster, as in
  * VisDev 2). Voxels in the rim are flagged scorched. After every carve, the solid voxels bordering
- * the crater are flood-filled (down-first DFS, capped) to find disconnected floating islands,
- * which are lifted out of the static world as `DynamicVoxelIslandDesc`.
+ * the crater are checked for a connection to support (`carve_support.ts`), and disconnected
+ * floating islands are lifted out of the static world as `DynamicVoxelIslandDesc`.
  */
 import {
   VOXEL_SIZE_M,
@@ -17,10 +17,13 @@ import {
   type VoxelCarveSphereOp,
   type Vec3,
 } from '../shared/v4_protocol';
-import { VOXEL_FLAG_SCORCHED, VOXEL_MATERIAL_MASK, materialSpec } from './materials';
-import { fbm3, hash3 } from './noise';
-import { VoxelVolume } from './sculpt';
+import { MATERIAL_TABLE_SIZE, VOXEL_FLAG_SCORCHED, VOXEL_MATERIAL_MASK, materialSpec } from './materials';
+import { hash3 } from './noise';
+import { forEachUnsupportedComponent, scanExposedVoxels, type CarveRegion } from './carve_support';
 import {
+  CHUNKS_X,
+  CHUNKS_Y,
+  CHUNK_COUNT,
   CHUNK_SHIFT,
   GRID_X,
   GRID_Y,
@@ -28,7 +31,6 @@ import {
   WORLD_ORIGIN,
   chunkIndexOf,
   chunkKeyOf,
-  inGrid,
   type VoxelWorld,
 } from './world';
 
@@ -55,18 +57,20 @@ export interface CarveOptions {
   islandIdCounter?: { next: number };
 }
 
-const GROUND_MATERIALS = new Set<number>([
-  VoxelMat.Asphalt,
-  VoxelMat.WetAsphalt,
-  VoxelMat.Sidewalk,
-  VoxelMat.SteelRail,
-  VoxelMat.LaneYellow,
-]);
-
-/** Voxels at or below this j (world y < -2.4 m) are bedrock anchors. */
-const ANCHOR_J = 8;
-
 const defaultIslandCounter = { next: 1 };
+
+/** Mass of one island voxel by material. */
+const cellMassKg = new Float64Array(MATERIAL_TABLE_SIZE);
+for (let mat = 0; mat < MATERIAL_TABLE_SIZE; mat++) cellMassKg[mat] = materialSpec(mat).density * VOXEL_SIZE_M ** 3;
+
+const islandMassKg = (voxels: Uint8Array): number => {
+  let mass = 0;
+  for (let n = 0; n < voxels.length; n++) {
+    const mat = voxels[n];
+    if (mat !== 0) mass += cellMassKg[mat];
+  }
+  return mass;
+};
 
 const materialResistance = (mat: number, opStrength: number, exposeStuds: boolean): number => {
   const spec = materialSpec(mat);
@@ -79,14 +83,112 @@ const materialResistance = (mat: number, opStrength: number, exposeStuds: boolea
   return resist;
 };
 
-interface CarveRegion {
-  minI: number;
-  minJ: number;
-  minK: number;
-  maxI: number;
-  maxJ: number;
-  maxK: number;
+/** `materialResistance` for the current carve, computed once per material met. */
+const resistances = new Float64Array(MATERIAL_TABLE_SIZE);
+
+/* Sphere jag is `(fbm3 - 0.5) * 0.9 + (hash3 - 0.5) * 0.28`. Both terms are bounded, and each noise
+ * octave narrows the bound, so most voxels are decided before the full noise is known. */
+const NOISE_NORM = 0.5 + 0.25 + 0.125;
+const JAG_MIN = (0 - 0.5) * 0.9 + (0 - 0.5) * 0.28;
+const JAG_MAX = (1 - 0.5) * 0.9 + (1 - 0.5) * 0.28;
+const BEAM_JAG_MIN = (0 - 0.5) * 0.5;
+const BEAM_JAG_MAX = (1 - 0.5) * 0.5;
+
+const smooth = (t: number): number => t * t * (3 - 2 * t);
+
+/**
+ * One octave of `fbm3`, read along voxel rows. Neighbouring voxels share lattice cells, so corner
+ * hashes are kept per lattice column. The arithmetic order matches `valueNoise3` bit for bit.
+ */
+class NoiseOctave {
+  private corners = new Float64Array(0);
+  private tags = new Int32Array(0);
+  private scale = 0;
+  private seed = 0;
+  private origin = 0;
+  private tag = 0;
+  private yi = 0;
+  private zi = 0;
+  private yf = 0;
+  private zf = 0;
+
+  constructor(private readonly frequency: number) {}
+
+  begin(scale: number, seed: number, minI: number, maxI: number): void {
+    this.scale = scale;
+    this.seed = seed;
+    this.origin = Math.floor(minI * scale * this.frequency);
+    const columns = Math.floor(maxI * scale * this.frequency) - this.origin + 2;
+    if (this.tags.length < columns) {
+      this.tags = new Int32Array(columns);
+      this.corners = new Float64Array(columns * 4);
+    }
+    this.tags.fill(-1);
+  }
+
+  row(j: number, k: number): void {
+    const y = j * this.scale * this.frequency;
+    const z = k * this.scale * this.frequency;
+    this.yi = Math.floor(y);
+    this.zi = Math.floor(z);
+    this.yf = smooth(y - this.yi);
+    this.zf = smooth(z - this.zi);
+    this.tag = this.yi * 65536 + this.zi;
+  }
+
+  private column(xi: number): number {
+    const slot = xi - this.origin;
+    const offset = slot * 4;
+    if (this.tags[slot] !== this.tag) {
+      this.tags[slot] = this.tag;
+      this.corners[offset] = hash3(xi, this.yi, this.zi, this.seed);
+      this.corners[offset + 1] = hash3(xi, this.yi + 1, this.zi, this.seed);
+      this.corners[offset + 2] = hash3(xi, this.yi, this.zi + 1, this.seed);
+      this.corners[offset + 3] = hash3(xi, this.yi + 1, this.zi + 1, this.seed);
+    }
+    return offset;
+  }
+
+  at(i: number): number {
+    const x = i * this.scale * this.frequency;
+    const xi = Math.floor(x);
+    const xf = smooth(x - xi);
+    const a = this.column(xi);
+    const b = this.column(xi + 1);
+    const c = this.corners;
+    const x00 = c[a] + (c[b] - c[a]) * xf;
+    const x10 = c[a + 1] + (c[b + 1] - c[a + 1]) * xf;
+    const x01 = c[a + 2] + (c[b + 2] - c[a + 2]) * xf;
+    const x11 = c[a + 3] + (c[b + 3] - c[a + 3]) * xf;
+    const y0 = x00 + (x10 - x00) * this.yf;
+    const y1 = x01 + (x11 - x01) * this.yf;
+    return y0 + (y1 - y0) * this.zf;
+  }
 }
+
+const octaves = [new NoiseOctave(1), new NoiseOctave(2.03), new NoiseOctave(2.03 * 2.03)];
+
+const KEEP = 0;
+const REMOVE = 1;
+const SCORCH = 2;
+const UNDECIDED = 3;
+
+/** What happens to a sphere voxel whose jag lies in [low, high]. */
+const sphereOutcome = (
+  d: number,
+  r: number,
+  resist: number,
+  scorch: number,
+  scorched: boolean,
+  low: number,
+  high: number,
+): number => {
+  if (d < r * (1 + low) * resist) return REMOVE;
+  if (d < r * (1 + high) * resist) return UNDECIDED;
+  if (scorched) return KEEP;
+  if (d < scorch * (1 + low * 0.5)) return SCORCH;
+  return d < scorch * (1 + high * 0.5) ? UNDECIDED : KEEP;
+};
 
 function finishCarve(
   world: VoxelWorld,
@@ -98,23 +200,10 @@ function finishCarve(
   t0: number,
   options: CarveOptions,
 ): VoxelCarveResultEx {
-  // Exposed studs: surviving WoodStud voxels in the crater region now adjacent to air.
-  let exposedStudCount = 0;
-  for (let k = region.minK; k <= region.maxK; k++)
-    for (let j = region.minJ; j <= region.maxJ; j++)
-      for (let i = region.minI; i <= region.maxI; i++) {
-        if ((world.get(i, j, k) & VOXEL_MATERIAL_MASK) !== VoxelMat.WoodStud) continue;
-        if (
-          world.get(i + 1, j, k) === 0 ||
-          world.get(i - 1, j, k) === 0 ||
-          world.get(i, j + 1, k) === 0 ||
-          world.get(i, j - 1, k) === 0 ||
-          world.get(i, j, k + 1) === 0 ||
-          world.get(i, j, k - 1) === 0
-        )
-          exposedStudCount++;
-      }
-  const detachedIslands = removed > 0 ? extractFloatingIslands(world, region, touched, options) : [];
+  // Exposed studs: surviving WoodStud voxels in the crater region now adjacent to air. The same
+  // pass collects the surface voxels that the support search starts from.
+  const exposedStudCount = scanExposedVoxels(world, region, removed > 0);
+  const detachedIslands = removed > 0 ? liftUnsupportedComponents(world, touched, options) : [];
   const dirtyChunkIndices = [...touched];
   return {
     voxelsRemoved: removed,
@@ -128,17 +217,27 @@ function finishCarve(
   };
 }
 
+/** Chunk indices already added to the current `touched` set. */
+const touchedStamps = new Uint32Array(CHUNK_COUNT + CHUNKS_X * CHUNKS_Y);
+let touchedSerial = 0;
+
+const addChunk = (touched: Set<number>, index: number): void => {
+  if (touchedStamps[index] === touchedSerial) return;
+  touchedStamps[index] = touchedSerial;
+  touched.add(index);
+};
+
 const touchChunk = (touched: Set<number>, i: number, j: number, k: number): void => {
   const cx = i >> CHUNK_SHIFT, cy = j >> CHUNK_SHIFT, cz = k >> CHUNK_SHIFT;
-  touched.add(chunkIndexOf(cx, cy, cz));
+  addChunk(touched, chunkIndexOf(cx, cy, cz));
   // Border voxels also dirty neighbours (faces + AO).
   const lx = i & 15, ly = j & 15, lz = k & 15;
-  if (lx === 0 && cx > 0) touched.add(chunkIndexOf(cx - 1, cy, cz));
-  if (lx === 15) touched.add(chunkIndexOf(cx + 1, cy, cz));
-  if (ly === 0 && cy > 0) touched.add(chunkIndexOf(cx, cy - 1, cz));
-  if (ly === 15) touched.add(chunkIndexOf(cx, cy + 1, cz));
-  if (lz === 0 && cz > 0) touched.add(chunkIndexOf(cx, cy, cz - 1));
-  if (lz === 15) touched.add(chunkIndexOf(cx, cy, cz + 1));
+  if (lx === 0 && cx > 0) addChunk(touched, chunkIndexOf(cx - 1, cy, cz));
+  if (lx === 15) addChunk(touched, chunkIndexOf(cx + 1, cy, cz));
+  if (ly === 0 && cy > 0) addChunk(touched, chunkIndexOf(cx, cy - 1, cz));
+  if (ly === 15) addChunk(touched, chunkIndexOf(cx, cy + 1, cz));
+  if (lz === 0 && cz > 0) addChunk(touched, chunkIndexOf(cx, cy, cz - 1));
+  if (lz === 15) addChunk(touched, chunkIndexOf(cx, cy, cz + 1));
 };
 
 /** Carve a jagged sphere crater. */
@@ -165,34 +264,69 @@ export function carveSphere(world: VoxelWorld, op: VoxelCarveSphereOp, options: 
   let railBroken = false;
   const exposeStuds = op.exposeStuds ?? true;
   const noiseScale = 0.42 / Math.max(1, r / 6);
-  for (let k = region.minK; k <= region.maxK; k++)
-    for (let j = region.minJ; j <= region.maxJ; j++)
-      for (let i = region.minI; i <= region.maxI; i++) {
-        const v = world.get(i, j, k);
-        if (v === 0) continue;
-        const dx = i + 0.5 - cx, dy = j + 0.5 - cy, dz = k + 0.5 - cz;
-        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (d > reach) continue;
-        const mat = v & VOXEL_MATERIAL_MASK;
-        const jag = (fbm3(i * noiseScale, j * noiseScale, k * noiseScale, 3, op.seed) - 0.5) * 0.9 + (hash3(i, j, k, op.seed) - 0.5) * 0.28;
-        const effective = r * (1 + jag) * materialResistance(mat, op.strength, exposeStuds);
-        if (d < effective) {
-          world.set(i, j, k, 0);
-          touchChunk(touched, i, j, k);
-          removed++;
-          if (mat === VoxelMat.SteelRail) railBroken = true;
-          if (removed % stride === 0) samples.push({ position: worldCenter(i, j, k), material: mat as VoxelMat });
-        } else if (d < scorch * (1 + jag * 0.5) && !(v & VOXEL_FLAG_SCORCHED)) {
-          // Exposed framing that survived inside the crater stays readable as timber: it chars
-          // mostly at the outer rim and only speckles inside; skins and masonry scorch densely.
-          const timber = exposeStuds && (mat === VoxelMat.WoodStud || mat === VoxelMat.WoodPlank);
-          const chance = timber ? (d > r * 0.9 ? 0.55 : 0.16) : 0.85;
-          if (hash3(i, k, j, op.seed + 7) < chance) {
-            world.set(i, j, k, v | VOXEL_FLAG_SCORCHED);
+  for (let o = 0; o < 3; o++) octaves[o].begin(noiseScale, (op.seed ?? 0) + o * 101, region.minI, region.maxI);
+  resistances.fill(0);
+  touchedSerial++;
+  for (let k = region.minK; k <= region.maxK; k++) {
+    const dz = k + 0.5 - cz;
+    for (let j = region.minJ; j <= region.maxJ; j++) {
+      const dy = j + 0.5 - cy;
+      // Visit only the part of the row that can lie within reach.
+      const span = reach * reach - dy * dy - dz * dz;
+      if (span < -1) continue;
+      const half = Math.sqrt(Math.max(0, span)) + 1;
+      const first = Math.max(region.minI, Math.floor(cx - 0.5 - half));
+      const last = Math.min(region.maxI, Math.ceil(cx - 0.5 + half));
+      for (let o = 0; o < 3; o++) octaves[o].row(j, k);
+      const row = ((j & 15) << 4) | ((k & 15) << 8);
+      for (let chunkX = first >> CHUNK_SHIFT; chunkX <= last >> CHUNK_SHIFT; chunkX++) {
+        const chunk = world.chunks[chunkIndexOf(chunkX, j >> CHUNK_SHIFT, k >> CHUNK_SHIFT)];
+        if (!chunk || chunk.solidCount === 0) continue;
+        const base = chunkX << CHUNK_SHIFT;
+        const end = Math.min(last, base + 15);
+        for (let i = Math.max(first, base); i <= end; i++) {
+          const v = chunk.voxels[row + i - base];
+          if (v === 0) continue;
+          const dx = i + 0.5 - cx;
+          const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (d > reach) continue;
+          const mat = v & VOXEL_MATERIAL_MASK;
+          const resist = resistances[mat] || (resistances[mat] = materialResistance(mat, op.strength, exposeStuds));
+          const scorched = (v & VOXEL_FLAG_SCORCHED) !== 0;
+          let outcome = sphereOutcome(d, r, resist, scorch, scorched, JAG_MIN, JAG_MAX);
+          if (outcome === UNDECIDED) {
+            const grain = (hash3(i, j, k, op.seed) - 0.5) * 0.28;
+            let sum = 0;
+            for (let o = 0; outcome === UNDECIDED; o++) {
+              sum += octaves[o].at(i) * (o === 0 ? 0.5 : o === 1 ? 0.25 : 0.125);
+              const ceiling = o === 0 ? sum + 0.25 + 0.125 : o === 1 ? sum + 0.125 : sum;
+              outcome = sphereOutcome(
+                d, r, resist, scorch, scorched,
+                (sum / NOISE_NORM - 0.5) * 0.9 + grain,
+                (ceiling / NOISE_NORM - 0.5) * 0.9 + grain,
+              );
+            }
+          }
+          if (outcome === REMOVE) {
+            world.set(i, j, k, 0);
             touchChunk(touched, i, j, k);
+            removed++;
+            if (mat === VoxelMat.SteelRail) railBroken = true;
+            if (removed % stride === 0) samples.push({ position: worldCenter(i, j, k), material: mat as VoxelMat });
+          } else if (outcome === SCORCH) {
+            // Exposed framing that survived inside the crater stays readable as timber: it chars
+            // mostly at the outer rim and only speckles inside; skins and masonry scorch densely.
+            const timber = exposeStuds && (mat === VoxelMat.WoodStud || mat === VoxelMat.WoodPlank);
+            const chance = timber ? (d > r * 0.9 ? 0.55 : 0.16) : 0.85;
+            if (hash3(i, k, j, op.seed + 7) < chance) {
+              world.set(i, j, k, v | VOXEL_FLAG_SCORCHED);
+              touchChunk(touched, i, j, k);
+            }
           }
         }
       }
+    }
+  }
   return finishCarve(world, region, touched, removed, railBroken, samples, t0, options);
 }
 
@@ -222,29 +356,45 @@ export function carveBeam(world: VoxelWorld, op: VoxelCarveBeamOp, options: Carv
   const stride = Math.max(1, options.debrisSampleStride ?? 3);
   let removed = 0;
   let railBroken = false;
+  resistances.fill(0);
+  touchedSerial++;
   for (let k = region.minK; k <= region.maxK; k++)
-    for (let j = region.minJ; j <= region.maxJ; j++)
-      for (let i = region.minI; i <= region.maxI; i++) {
-        const v = world.get(i, j, k);
-        if (v === 0) continue;
-        const px = i + 0.5 - ax, py = j + 0.5 - ay, pz = k + 0.5 - az;
-        const t = Math.max(0, Math.min(1, (px * ex + py * ey + pz * ez) / len2));
-        const qx = px - ex * t, qy = py - ey * t, qz = pz - ez * t;
-        const d = Math.sqrt(qx * qx + qy * qy + qz * qz);
-        const mat = v & VOXEL_MATERIAL_MASK;
-        const jag = (hash3(i, j, k, 991) - 0.5) * 0.5;
-        const effective = r * (1 + jag) * materialResistance(mat, op.strength, false);
-        if (d < effective) {
-          world.set(i, j, k, 0);
-          touchChunk(touched, i, j, k);
-          removed++;
-          if (mat === VoxelMat.SteelRail) railBroken = true;
-          if (removed % stride === 0) samples.push({ position: worldCenter(i, j, k), material: mat as VoxelMat });
-        } else if (d < effective + 1.2 && !(v & VOXEL_FLAG_SCORCHED)) {
-          world.set(i, j, k, v | VOXEL_FLAG_SCORCHED);
-          touchChunk(touched, i, j, k);
+    for (let j = region.minJ; j <= region.maxJ; j++) {
+      const row = ((j & 15) << 4) | ((k & 15) << 8);
+      for (let chunkX = region.minI >> CHUNK_SHIFT; chunkX <= region.maxI >> CHUNK_SHIFT; chunkX++) {
+        const chunk = world.chunks[chunkIndexOf(chunkX, j >> CHUNK_SHIFT, k >> CHUNK_SHIFT)];
+        if (!chunk || chunk.solidCount === 0) continue;
+        const base = chunkX << CHUNK_SHIFT;
+        const end = Math.min(region.maxI, base + 15);
+        for (let i = Math.max(region.minI, base); i <= end; i++) {
+          const v = chunk.voxels[row + i - base];
+          if (v === 0) continue;
+          const px = i + 0.5 - ax, py = j + 0.5 - ay, pz = k + 0.5 - az;
+          const t = Math.max(0, Math.min(1, (px * ex + py * ey + pz * ez) / len2));
+          const qx = px - ex * t, qy = py - ey * t, qz = pz - ez * t;
+          const d = Math.sqrt(qx * qx + qy * qy + qz * qz);
+          const mat = v & VOXEL_MATERIAL_MASK;
+          const resist = resistances[mat] || (resistances[mat] = materialResistance(mat, op.strength, false));
+          const widest = r * (1 + BEAM_JAG_MAX) * resist;
+          if (d >= widest + 1.2) continue;
+          const scorched = (v & VOXEL_FLAG_SCORCHED) !== 0;
+          if (scorched && d >= widest) continue;
+          // Inside the narrowest possible radius the jag cannot change the outcome.
+          let effective = r * (1 + BEAM_JAG_MIN) * resist;
+          if (!(d < effective)) effective = r * (1 + (hash3(i, j, k, 991) - 0.5) * 0.5) * resist;
+          if (d < effective) {
+            world.set(i, j, k, 0);
+            touchChunk(touched, i, j, k);
+            removed++;
+            if (mat === VoxelMat.SteelRail) railBroken = true;
+            if (removed % stride === 0) samples.push({ position: worldCenter(i, j, k), material: mat as VoxelMat });
+          } else if (d < effective + 1.2 && !scorched) {
+            world.set(i, j, k, v | VOXEL_FLAG_SCORCHED);
+            touchChunk(touched, i, j, k);
+          }
         }
       }
+    }
   return finishCarve(world, region, touched, removed, railBroken, samples, t0, options);
 }
 
@@ -252,18 +402,6 @@ const worldCenter = (i: number, j: number, k: number): Vec3 => [
   WORLD_ORIGIN[0] + (i + 0.5) * VOXEL_SIZE_M,
   WORLD_ORIGIN[1] + (j + 0.5) * VOXEL_SIZE_M,
   WORLD_ORIGIN[2] + (k + 0.5) * VOXEL_SIZE_M,
-];
-
-const packKey = (i: number, j: number, k: number): number => i + GRID_X * (j + GRID_Y * k);
-
-// Neighbour order pops -Y first from the DFS stack (pushed last), diving toward anchors.
-const NEIGHBOURS: ReadonlyArray<[number, number, number]> = [
-  [0, 1, 0],
-  [1, 0, 0],
-  [-1, 0, 0],
-  [0, 0, 1],
-  [0, 0, -1],
-  [0, -1, 0],
 ];
 
 /**
@@ -276,90 +414,63 @@ export function extractFloatingIslands(
   touched: Set<number>,
   options: CarveOptions = {},
 ): DynamicVoxelIslandDesc[] {
-  const cap = options.islandSearchCap ?? 60000;
+  scanExposedVoxels(world, region, true);
+  return liftUnsupportedComponents(world, touched, options);
+}
+
+/** Lift every unsupported component reachable from the last scanned surface. */
+function liftUnsupportedComponents(world: VoxelWorld, touched: Set<number>, options: CarveOptions): DynamicVoxelIslandDesc[] {
   const counter = options.islandIdCounter ?? defaultIslandCounter;
-  const anchored = new Set<number>();
-  const islandVoxels = new Set<number>();
   const islands: DynamicVoxelIslandDesc[] = [];
-  const pad = 1;
-  for (let k = region.minK - pad; k <= region.maxK + pad; k++)
-    for (let j = region.minJ - pad; j <= region.maxJ + pad; j++)
-      for (let i = region.minI - pad; i <= region.maxI + pad; i++) {
-        if (!inGrid(i, j, k)) continue;
-        const v = world.get(i, j, k);
-        if (v === 0) continue;
-        const key = packKey(i, j, k);
-        if (anchored.has(key) || islandVoxels.has(key)) continue;
-        // Only seed from voxels exposed to air (crater boundary).
-        if (
-          world.get(i + 1, j, k) !== 0 &&
-          world.get(i - 1, j, k) !== 0 &&
-          world.get(i, j + 1, k) !== 0 &&
-          world.get(i, j - 1, k) !== 0 &&
-          world.get(i, j, k + 1) !== 0 &&
-          world.get(i, j, k - 1) !== 0
-        )
-          continue;
-        const visited = new Set<number>([key]);
-        const stack: number[] = [i, j, k];
-        const component: number[] = [];
-        let isAnchored = false;
-        while (stack.length > 0) {
-          const ck = stack.pop()!;
-          const cj = stack.pop()!;
-          const ci = stack.pop()!;
-          component.push(ci, cj, ck);
-          const cv = world.get(ci, cj, ck);
-          if (cj <= ANCHOR_J || GROUND_MATERIALS.has(cv & VOXEL_MATERIAL_MASK) || visited.size > cap) {
-            isAnchored = true;
-            break;
-          }
-          for (const [di, dj, dk] of NEIGHBOURS) {
-            const ni = ci + di, nj = cj + dj, nk = ck + dk;
-            if (!inGrid(ni, nj, nk) || world.get(ni, nj, nk) === 0) continue;
-            const nkey = packKey(ni, nj, nk);
-            if (anchored.has(nkey)) {
-              isAnchored = true;
-              break;
-            }
-            if (visited.has(nkey)) continue;
-            visited.add(nkey);
-            stack.push(ni, nj, nk);
-          }
-          if (isAnchored) break;
-        }
-        if (isAnchored) {
-          for (const vk of visited) anchored.add(vk);
-          continue;
-        }
-        // Floating island: gather full component (visited == component when not anchored).
-        let minI = Infinity, minJ = Infinity, minK = Infinity, maxI = -Infinity, maxJ = -Infinity, maxK = -Infinity;
-        for (let c = 0; c < component.length; c += 3) {
-          minI = Math.min(minI, component[c]);
-          maxI = Math.max(maxI, component[c]);
-          minJ = Math.min(minJ, component[c + 1]);
-          maxJ = Math.max(maxJ, component[c + 1]);
-          minK = Math.min(minK, component[c + 2]);
-          maxK = Math.max(maxK, component[c + 2]);
-        }
-        const vol = new VoxelVolume(maxI - minI + 1, maxJ - minJ + 1, maxK - minK + 1, VOXEL_SIZE_M);
-        for (let c = 0; c < component.length; c += 3) {
-          const ci = component[c], cj = component[c + 1], ck = component[c + 2];
-          vol.setVoxel(ci - minI, cj - minJ, ck - minK, world.get(ci, cj, ck));
-          islandVoxels.add(packKey(ci, cj, ck));
-        }
-        for (let c = 0; c < component.length; c += 3) {
-          const ci = component[c], cj = component[c + 1], ck = component[c + 2];
-          world.set(ci, cj, ck, 0);
-          touchChunk(touched, ci, cj, ck);
-        }
-        const position: Vec3 = [
-          WORLD_ORIGIN[0] + (minI + vol.sx / 2) * VOXEL_SIZE_M,
-          WORLD_ORIGIN[1] + (minJ + vol.sy / 2) * VOXEL_SIZE_M,
-          WORLD_ORIGIN[2] + (minK + vol.sz / 2) * VOXEL_SIZE_M,
-        ];
-        const voxelCount = component.length / 3;
-        islands.push(vol.toIslandDesc(counter.next++, position, [0, 0, 0, 1], voxelCount > 400 ? 'building_slab' : 'debris'));
-      }
+  touchedSerial++;
+  forEachUnsupportedComponent(world, options.islandSearchCap ?? 60000, (cells, values, count) => {
+    islands.push(liftIsland(world, touched, counter.next++, cells, values, count));
+  });
   return islands;
+}
+
+/**
+ * Move one component out of the world. Builds the descriptor `VoxelVolume.toIslandDesc` would, in a
+ * single pass: dense x, y, z order with the scorch flag stripped.
+ */
+function liftIsland(
+  world: VoxelWorld,
+  touched: Set<number>,
+  islandId: number,
+  cells: Int32Array,
+  values: Uint8Array,
+  count: number,
+): DynamicVoxelIslandDesc {
+  let minI = GRID_X, minJ = GRID_Y, minK = GRID_Z, maxI = 0, maxJ = 0, maxK = 0;
+  for (let c = 0; c < count * 3; c += 3) {
+    const ci = cells[c], cj = cells[c + 1], ck = cells[c + 2];
+    if (ci < minI) minI = ci;
+    if (ci > maxI) maxI = ci;
+    if (cj < minJ) minJ = cj;
+    if (cj > maxJ) maxJ = cj;
+    if (ck < minK) minK = ck;
+    if (ck > maxK) maxK = ck;
+  }
+  const sx = maxI - minI + 1, sy = maxJ - minJ + 1, sz = maxK - minK + 1;
+  const voxels = new Uint8Array(sx * sy * sz);
+  for (let n = 0, c = 0; n < count; n++, c += 3) {
+    const ci = cells[c], cj = cells[c + 1], ck = cells[c + 2];
+    voxels[ci - minI + sx * (cj - minJ + sy * (ck - minK))] = values[n] & VOXEL_MATERIAL_MASK;
+    world.set(ci, cj, ck, 0);
+    touchChunk(touched, ci, cj, ck);
+  }
+  return {
+    islandId,
+    voxelSizeM: VOXEL_SIZE_M,
+    dims: [sx, sy, sz],
+    voxels,
+    position: [
+      WORLD_ORIGIN[0] + (minI + sx / 2) * VOXEL_SIZE_M,
+      WORLD_ORIGIN[1] + (minJ + sy / 2) * VOXEL_SIZE_M,
+      WORLD_ORIGIN[2] + (minK + sz / 2) * VOXEL_SIZE_M,
+    ],
+    rotation: [0, 0, 0, 1],
+    massKg: islandMassKg(voxels),
+    kind: count > 400 ? 'building_slab' : 'debris',
+  };
 }

@@ -10,6 +10,7 @@ import {
   VOXEL_SIZE_M,
   type Vec3,
 } from '../shared/v4_protocol';
+import type { ArchitecturalDetail } from './architectural_detail';
 import type { VoxelSink } from './sculpt';
 
 export const CHUNK_DIM = VOXEL_CHUNK_DIM;
@@ -62,6 +63,8 @@ export class VoxelWorld implements VoxelSink {
   /** Optional millimetre heights at row boundaries for the continuous road cap.
    * Occupancy, ray queries, structural support and holes remain voxel based. */
   road?: { first: number; end: number; heights: Int32Array; slots: number[] };
+  /** Fine voxel volumes drawn over the 20 cm grid; see `architectural_detail.ts`. */
+  architecturalDetails: ArchitecturalDetail[] = [];
   readonly chunks: (VoxelChunk | undefined)[] = new Array(CHUNK_COUNT);
   /** Chunks whose mesh / occupancy must be rebuilt. */
   readonly dirtyChunks = new Set<number>();

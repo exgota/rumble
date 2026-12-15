@@ -14,6 +14,9 @@
  * stored depth equals the WebGPU NDC z; without it, stored depth = 0.5 + 0.5 * ndc z. Sky = depth 0.
  */
 import { HEAP_TEXTURE_WIDTH, SHADER_CONSTANTS as C, f } from './shader_constants';
+import { fitSkyRadiance, SKY_FIT_HORIZON } from './atmosphere';
+import { ARCHITECTURAL_SURFACE_GLSL } from './architectural_shading';
+import { weatherAt } from './weather';
 
 /** Slots per row of the 2D pool texture (row width = POOL_SLOTS_PER_ROW * SLOT_WORDS texels). */
 export const POOL_SLOTS_PER_ROW = 16;
@@ -26,6 +29,43 @@ export const SUB_BRICKS_Z = C.chunksZ * 4;
 export interface GlslOptions {
   /** EXT_clip_control active: depth buffer stores NDC z in [0, 1] exactly like WebGPU. */
   depthZeroToOne: boolean;
+}
+
+/**
+ * WebGL2 has no sky-view compute table. Its sky evaluates the same optical model as fitted
+ * polynomials, at five points of the weather blend and linearly in between.
+ */
+function skyFitSource(): string {
+  const blends = [0, 0.4, 0.7, 0.9, 1];
+  const fits = blends.map((blend) => {
+    // weatherAt eases its phase with a smoothstep; invert it to land on the requested blend.
+    const phase = blend === 0 || blend === 1 ? blend : 0.5 - Math.sin(Math.asin(1 - 2 * blend) / 3);
+    const w = weatherAt(phase);
+    return fitSkyRadiance(w.scattering, w.sunDir[1]);
+  });
+  const vector = (v: readonly number[]) => `vec3(${v.map((x) => f(Number(x.toPrecision(7)))).join(', ')})`;
+  const segments = blends.slice(1).map((end, i) => {
+    const start = blends[i];
+    const blended = (a: readonly number[], b: readonly number[]) => `mix(${vector(a)}, ${vector(b)}, a)`;
+    const term = (name: 'rayleigh' | 'aerosol' | 'isotropic') =>
+      `    ${name} = quartic(x, ${fits[i][name].map((c, k) => blended(c, fits[i + 1][name][k])).join(', ')});`;
+    return `${i < blends.length - 2 ? `if (golden < ${f(end)}) ` : ''}{
+    float a = (golden - ${f(start)}) * ${f(1 / (end - start))};
+${term('rayleigh')}
+${term('aerosol')}
+${term('isotropic')}
+    ground = ${blended(fits[i].groundMultipleScattering, fits[i + 1].groundMultipleScattering)};
+  }`;
+  });
+  return /* glsl */ `
+vec3 quartic(float x, vec3 c0, vec3 c1, vec3 c2, vec3 c3, vec3 c4) {
+  return c0 + x * (c1 + x * (c2 + x * (c3 + x * c4)));
+}
+void skyTerms(float golden, float mu, out vec3 rayleigh, out vec3 aerosol, out vec3 isotropic, out vec3 ground) {
+  float x = ${f(SKY_FIT_HORIZON)} / (${f(SKY_FIT_HORIZON)} + mu);
+  ${segments.join(' else ')}
+}
+`;
 }
 
 const HEAP_SHIFT = Math.log2(HEAP_TEXTURE_WIDTH);
@@ -155,25 +195,75 @@ vec3 normalFromId(uint id) {
   return vec3(0.0, 0.0, -1.0);
 }
 
-// Physically-motivated analytic sky (no textures): zenith/horizon gradient, Mie sun glow, disk.
-vec3 skyRadiance(vec3 dir, bool withSun) {
-  vec3 sunDir = frame.sunDir.xyz;
-  float up = max(dir.y, -0.02);
-  float horizonBlend = pow(1.0 - clamp(up, 0.0, 1.0), 4.0);
-  vec3 col = mix(frame.skyZenith.rgb, frame.skyHorizon.rgb, horizonBlend);
-  float mu = max(dot(dir, sunDir), 0.0);
-  float glow = frame.skyHorizon.a;
-  col += frame.sunColor.rgb * (pow(mu, 6.0) * 0.22 * glow + pow(mu, 48.0) * 0.55 * glow);
-  col = mix(col, frame.fogColor.rgb * 1.05, frame.skyZenith.a * exp(-max(up, 0.0) * 14.0));
-  if (dir.y < 0.0) {
-    col = mix(col, frame.fogColor.rgb * 0.9, clamp(-dir.y * 6.0, 0.0, 1.0));
-  }
-  if (withSun) {
-    col *= 2.6;
-    float disk = smoothstep(0.99985, 0.99993, mu);
-    col += frame.sunColor.rgb * frame.sunDir.w * disk * 40.0;
+${ARCHITECTURAL_SURFACE_GLSL}
+
+${skyFitSource()}
+// Clear-air radiance toward dir: the WebGPU sky-view kernel with its phase functions per pixel.
+vec3 skyView(vec3 dir) {
+  vec3 sun = frame.sunDir.xyz;
+  float mu = max(0.0, dir.y);
+  float azimuth = dot(normalize(dir.xz + vec2(1e-7)), normalize(sun.xz));
+  float cosAngle = sun.y * mu + sqrt((1.0 - mu * mu) * (1.0 - sun.y * sun.y)) * azimuth;
+  float golden = smoothstep(0.0, 1.0, frame.prevCamPos.w);
+  vec3 rayleigh, aerosol, isotropic, ground;
+  skyTerms(golden, mu, rayleigh, aerosol, isotropic, ground);
+  float g = frame.scattering.z;
+  float rayPhase = (3.0 / (16.0 * PI)) * (1.0 + cosAngle * cosAngle);
+  float miePhase = (1.0 - g * g) / (4.0 * PI * pow(max(0.001, 1.0 + g * g - 2.0 * g * cosAngle), 1.5));
+  vec3 daylight = rayleigh * rayPhase + aerosol * miePhase + isotropic;
+  vec3 marine = frame.skyHorizon.rgb * exp(-mu * 4.5) * frame.skyZenith.w;
+  float halo = smoothstep(0.58, 0.96, cosAngle);
+  vec3 warmFill = frame.skyZenith.rgb * 0.57 + frame.skyHorizon.rgb * (0.19 + halo * 0.41);
+  vec3 horizonFill = mix(frame.skyZenith.rgb * 0.38, warmFill, golden);
+  return (daylight * (1.0 - 0.12 * golden) + marine + horizonFill) * mix(vec3(1.0), vec3(1.08, 1.0, 0.76), golden * halo);
+}
+
+// Thin cirrus on a sheet far overhead, fixed in world directions.
+float cirrus(vec3 dir) {
+  vec2 sheet = dir.xz / (max(dir.y, 0.0) + 0.16);
+  vec2 wind = vec2(dot(sheet, vec2(0.83, 0.56)), dot(sheet, vec2(-0.56, 0.83)));
+  float warp = valueNoise3(vec3(wind * 0.9, 4.0));
+  float strand = valueNoise3(vec3(wind.x * 1.1 + warp, wind.y * 5.5 + warp * 2.4, 1.0)) * 0.62
+    + valueNoise3(vec3(wind.x * 2.7, wind.y * 13.0 + warp * 4.0, 7.0)) * 0.38;
+  return smoothstep(0.46, 0.78, strand) * smoothstep(0.28, 0.68, warp) * smoothstep(0.07, 0.30, dir.y);
+}
+
+// Clear air, with haze below the horizon.
+vec3 clearSky(vec3 dir) {
+  return mix(skyView(dir), frame.fogColor.rgb, clamp(-dir.y * 5.0, 0.0, 1.0));
+}
+
+vec3 cloudedSky(vec3 dir) {
+  vec3 col = clearSky(dir);
+  if (dir.y > 0.07) {
+    // Wisps fade where the sky is already near the display shoulder.
+    float cover = cirrus(dir) * (1.0 - smoothstep(1.0, 1.9, luminance(col)));
+    col = mix(col, col * 1.16 + frame.skyHorizon.rgb * 0.07, cover);
   }
   return col;
+}
+
+vec3 sunDisk(vec3 dir) {
+  float disk = smoothstep(0.999925, 0.999975, dot(frame.sunDir.xyz, dir));
+  return frame.sunColor.rgb * frame.sunDir.w * disk * 24.0;
+}
+
+// Radiance for reflections (withSun) and the clamped fill for diffuse secondary light.
+vec3 skyRadiance(vec3 dir, bool withSun) {
+  if (!withSun) return min(clearSky(dir) * 0.36, vec3(1.75));
+  return cloudedSky(dir) + sunDisk(dir);
+}
+
+// The sky the camera sees. The long slant path through marine air warms the golden horizon,
+// and a hue-preserving shoulder lets the backlit haze glow without bleaching to white.
+vec3 visibleSky(vec3 dir) {
+  float golden = smoothstep(0.0, 1.0, frame.prevCamPos.w);
+  vec3 col = cloudedSky(dir);
+  col *= mix(vec3(1.0), vec3(1.0, 0.95, 0.84), golden * (1.0 - smoothstep(0.08, 0.46, dir.y)));
+  float luma = max(luminance(col), 1e-4);
+  float excess = max(luma - 2.7, 0.0);
+  col *= mix(1.0, (min(luma, 2.7) + excess / (1.0 + 0.5 * excess)) / luma, golden);
+  return col + sunDisk(dir);
 }
 
 float depthToNdc(float d) {

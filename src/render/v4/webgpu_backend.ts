@@ -778,6 +778,14 @@ export class WebGpuBackend implements RenderBackend {
       }
       shadow.setPipeline(this.pipelines.shadowWorld);
       this.geometry.draw(shadow);
+      // Fine architecture never moves, so its depth is kept with the static world.
+      shadow.setPipeline(this.pipelines.shadowEntity);
+      shadow.setIndexBuffer(this.indexBuffer, 'uint32');
+      for (const draw of s.entityDraws) {
+        if (!draw.staticShadowMap) continue;
+        const mesh = this.entityMeshes.get(draw.meshId);
+        if (mesh) this.drawMesh(shadow, mesh, draw.tableIndex);
+      }
       endPass(shadow);
     }
     if (s.redrawCasters) {

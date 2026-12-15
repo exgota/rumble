@@ -1,3 +1,4 @@
+import { primeArchitecturalDetails, type ArchitecturalDetail } from './architectural_detail';
 import type { HeroVoxelAsset } from './assets';
 import { VoxelVolume } from './sculpt';
 import type { SanFranciscoCityLayout } from './city_layout';
@@ -5,14 +6,13 @@ import { fitRoadSurface, WORDS_PER_QUAD } from './mesher';
 import { VoxelOccupancyGrid } from './occupancy';
 import { CHUNK_COUNT, chunkCoordsOf, VoxelWorld } from './world';
 
-export const CITY_FORMAT = 0x32534652;
+export const CITY_FORMAT = 0x33534652;
 export const MESH_FORMAT = 0x314d4652;
 
 interface StreetAssets {
   cab: HeroVoxelAsset;
   silver: HeroVoxelAsset;
   cableCar: HeroVoxelAsset;
-  hands: HeroVoxelAsset;
 }
 
 interface Metadata {
@@ -20,6 +20,7 @@ interface Metadata {
   revision: number;
   layout: SanFranciscoCityLayout;
   road: { first: number; end: number; slots: number[]; heights: number[] };
+  details: Array<Pick<ArchitecturalDetail, 'kind' | 'origin' | 'houseId'> & { grid: [number, number, number, number]; runs: number }>;
 }
 
 export interface CityStream {
@@ -90,9 +91,29 @@ export function decodeMeshes(bytes: Uint8Array, road: VoxelWorld['road']): Map<n
   return meshes;
 }
 
+/** Fine volumes, run-length coded like chunks: `material | (count - 1) << 8` in x, y, z order. */
+function decodeDetails(descriptions: Metadata['details'], runs: Uint16Array): ArchitecturalDetail[] {
+  let cursor = 0;
+  const details = descriptions.map(({ kind, origin, houseId, grid: [x, y, z, size], runs: runCount }) => {
+    const end = cursor + runCount;
+    if (end > runs.length || x < 1 || y < 1 || z < 1 || !(size > 0)) throw new Error('Invalid architectural detail');
+    const volume = new VoxelVolume(x, y, z, size);
+    let cell = 0;
+    for (; cursor < end; cursor++) {
+      const count = (runs[cursor] >> 8) + 1;
+      volume.data.fill(runs[cursor] & 255, cell, cell + count);
+      cell += count;
+    }
+    if (cell !== volume.data.length) throw new Error('Incomplete architectural detail runs');
+    return houseId === undefined ? { kind, origin, volume } : { kind, origin, volume, houseId };
+  });
+  if (cursor !== runs.length) throw new Error('Unexpected architectural detail runs');
+  return details;
+}
+
 export function decodeSpawn(bytes: Uint8Array) {
-  const [json, recordBytes, materialBytes, occupancyBytes, meshBytes, assetBytes] = sections(bytes, CITY_FORMAT, 6);
-  const { layout, revision, road, assets: descriptions } = JSON.parse(new TextDecoder().decode(json)) as Metadata;
+  const [json, recordBytes, materialBytes, occupancyBytes, meshBytes, assetBytes, detailBytes] = sections(bytes, CITY_FORMAT, 7);
+  const { layout, revision, road, assets: descriptions, details } = JSON.parse(new TextDecoder().decode(json)) as Metadata;
   // JSON omits optional properties set to undefined by the generator.
   for (const house of layout.houses) if (house.exposedSideNormal === null) house.exposedSideNormal = undefined;
   const records = words(recordBytes);
@@ -107,6 +128,8 @@ export function decodeSpawn(bytes: Uint8Array) {
   }
   if (first !== runs.length || world.solidVoxelCount !== layout.solidVoxelCount) throw new Error('Inconsistent city voxel count');
   world.revision = revision;
+  world.architecturalDetails = decodeDetails(details, new Uint16Array(detailBytes.buffer, detailBytes.byteOffset, detailBytes.length / 2));
+  primeArchitecturalDetails(world);
   const occupancy = VoxelOccupancyGrid.restore(records, words(occupancyBytes));
   let offset = 0;
   const assets = {} as StreetAssets;
@@ -119,7 +142,7 @@ export function decodeSpawn(bytes: Uint8Array) {
     assets[description.key] = { name: description.name, pivot: description.pivot, volume };
     offset = end;
   }
-  if (offset !== assetBytes.length || !assets.cab || !assets.silver || !assets.cableCar || !assets.hands) throw new Error('Incomplete street assets');
+  if (offset !== assetBytes.length || !assets.cab || !assets.silver || !assets.cableCar) throw new Error('Incomplete street assets');
   return { world, layout, occupancy, assets, spawn: decodeMeshes(meshBytes, world.road) };
 }
 

@@ -32,15 +32,18 @@ export const enum SurfaceFlag {
   Timber = 64,
 }
 
-/** Local appearances for view-space art and the silver traffic finish. They
- * are never written to world occupancy or networked destruction payloads. */
+/** Local appearances of the traffic finishes. They are never written to world occupancy or
+ * networked destruction payloads. */
 export const enum Appearance {
-  Skin = 35,
-  Finger = 36,
-  Canvas = 37,
-  Cuff = 38,
   Silver = 39,
+  ChampagneSatin = 56,
+  TyreRubber = 57,
+  TailLamp = 58,
 }
+
+/** Exfoliating London plane bark on street tree trunks. Unlike `Appearance` it is world occupancy.
+ * It keeps the strength and density of a plank. 39 is the silver finish and 40 the district pass. */
+export const PLANE_BARK_MATERIAL = 41 as VoxelMat;
 
 export interface VoxelMaterialRenderSpec extends Omit<VoxelMaterialSpec, 'id'> {
   id: number;
@@ -62,7 +65,7 @@ const M = (
   emissiveRgb?: [number, number, number],
 ): VoxelMaterialRenderSpec => ({ id, name, rgb, roughness, metalness, emissive, strength, density, flags, emissiveRgb });
 
-/** Canonical palette, indexed by VoxelMat id. */
+/** Canonical palette in ascending id order. Ids are not contiguous: look entries up by id. */
 export const VOXEL_MATERIALS: readonly VoxelMaterialRenderSpec[] = [
   M(VoxelMat.Air, 'Air', [0, 0, 0], 1, 0, 0, 0, 0),
   M(VoxelMat.Asphalt, 'Asphalt', [62, 61, 62], 0.86, 0, 0, 2.2, 2300, SurfaceFlag.Ground),
@@ -89,7 +92,7 @@ export const VOXEL_MATERIALS: readonly VoxelMaterialRenderSpec[] = [
   M(VoxelMat.CableCarVermilion, 'Cable Car Vermilion', [196, 37, 21], 0.42, 0, 0, 1.6, 700),
   M(VoxelMat.CableCarCream, 'Cable Car Cream', [236, 222, 192], 0.5, 0, 0, 1.6, 700),
   M(VoxelMat.CybercabGold, 'Cybercab Champagne Gold', [214, 190, 151], 0.28, 0.54, 0, 3.0, 2700),
-  M(VoxelMat.CybercabGlass, 'Cybercab Glass', [20, 22, 24], 0.04, 0, 0, 0.6, 2500, SurfaceFlag.Glass),
+  M(VoxelMat.CybercabGlass, 'Cybercab Glass', [23, 22, 21], 0.04, 0, 0, 0.6, 2500, SurfaceFlag.Glass),
   M(VoxelMat.CybercabLightbarWarm, 'Cybercab Warm Lightbar', [232, 214, 178], 0.26, 0, 0.85, 1.0, 1200, 0, [255, 206, 150]),
   M(VoxelMat.FoliageOlive, 'Foliage Olive', [98, 120, 58], 0.9, 0, 0, 0.15, 300, SurfaceFlag.Foliage),
   M(VoxelMat.FoliageDeep, 'Foliage Deep', [52, 82, 40], 0.9, 0, 0, 0.15, 300, SurfaceFlag.Foliage),
@@ -99,19 +102,22 @@ export const VOXEL_MATERIALS: readonly VoxelMaterialRenderSpec[] = [
   M(VoxelMat.MetalBrass, 'Weathered Brass', [178, 136, 70], 0.36, 1, 0, 3.0, 8500),
   M(VoxelMat.EmberAmber, 'Ember Amber', [232, 132, 45], 0.5, 0, 1.5, 0.3, 900, 0, [255, 128, 36]),
   M(VoxelMat.WaterBay, 'Bay Water', [30, 52, 56], 0.04, 0, 0, 0.0, 1000, SurfaceFlag.Wet),
-  M(Appearance.Skin, 'Hand', [191, 131, 102], 0.62, 0, 0, 0, 0),
-  M(Appearance.Finger, 'Knuckle', [175, 111, 84], 0.64, 0, 0, 0, 0),
-  M(Appearance.Canvas, 'Cotton Canvas', [70, 65, 52], 0.86, 0, 0, 0, 0),
-  M(Appearance.Cuff, 'Ribbed Cuff', [42, 39, 34], 0.92, 0, 0, 0, 0),
   M(Appearance.Silver, 'Cybercab Silver', [222, 220, 215], 0.24, 0.24, 0, 3, 2700),
+  M(PLANE_BARK_MATERIAL, 'Plane Tree Bark', [96, 80, 66], 0.86, 0, 0, 1.4, 600),
+  M(Appearance.ChampagneSatin, 'Cybercab Satin Champagne Gold', [243, 219, 150], 0.31, 0.43, 0, 3, 2700),
+  M(Appearance.TyreRubber, 'Cybercab Tyre Rubber', [31, 29, 27], 0.86, 0, 0, 1.2, 1100),
+  M(Appearance.TailLamp, 'Cybercab Tail Lamp', [206, 46, 30], 0.24, 0, 0.6, 1.0, 1200, 0, [255, 58, 30]),
 ];
+
+const MATERIALS_BY_ID: VoxelMaterialRenderSpec[] = [];
+for (const spec of VOXEL_MATERIALS) MATERIALS_BY_ID[spec.id] = spec;
 
 export function materialOf(voxel: number): VoxelMat {
   return (voxel & VOXEL_MATERIAL_MASK) as VoxelMat;
 }
 
 export function materialSpec(mat: number): VoxelMaterialRenderSpec {
-  return VOXEL_MATERIALS[mat & VOXEL_MATERIAL_MASK] ?? VOXEL_MATERIALS[0];
+  return MATERIALS_BY_ID[mat & VOXEL_MATERIAL_MASK] ?? VOXEL_MATERIALS[0];
 }
 
 const srgbToLinear = (c: number): number => {
@@ -130,7 +136,7 @@ export const PALETTE_VEC4_PER_ENTRY = 3;
 export function buildGpuPalette(): Float32Array {
   const out = new Float32Array(MATERIAL_TABLE_SIZE * PALETTE_VEC4_PER_ENTRY * 4);
   for (let i = 0; i < MATERIAL_TABLE_SIZE; i++) {
-    const spec = VOXEL_MATERIALS[i] ?? VOXEL_MATERIALS[VoxelMat.Sidewalk];
+    const spec = MATERIALS_BY_ID[i] ?? MATERIALS_BY_ID[VoxelMat.Sidewalk];
     const base = i * PALETTE_VEC4_PER_ENTRY * 4;
     out[base + 0] = srgbToLinear(spec.rgb[0]);
     out[base + 1] = srgbToLinear(spec.rgb[1]);

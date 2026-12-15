@@ -13,9 +13,10 @@ const module = await build({
   stdin: {
     contents: `
       export { buildCybercabAsset, buildCableCarAsset } from './src/voxel/assets';
-      export { buildFirstPersonHands } from './src/voxel/assets_hands';
       export { buildSanFranciscoVoxelWorld } from './src/voxel/city';
       export { CITY_FORMAT, MESH_FORMAT, decodeMeshes, decodeSpawn } from './src/voxel/city_stream';
+      export { carveArchitecturalDetails, countUnsupportedCells, sampleArchitecturalDetails } from './src/voxel/architectural_detail';
+      export { VOXEL_SIZE_M } from './src/shared/v4_protocol';
       export { VoxelOccupancyGrid, SLOT_WORDS } from './src/voxel/occupancy';
       export { WorldMeshCache } from './src/voxel/mesher';
       export { chunkCoordsOf, WORLD_ORIGIN, CHUNKS_X, CHUNKS_Y, GRID_X, GRID_Y, GRID_Z } from './src/voxel/world';
@@ -25,9 +26,10 @@ const module = await build({
   write: false, bundle: true, platform: 'node', format: 'esm',
 });
 const {
-  buildCybercabAsset, buildCableCarAsset, buildFirstPersonHands, buildSanFranciscoVoxelWorld, VoxelOccupancyGrid, WorldMeshCache, chunkCoordsOf, WORLD_ORIGIN,
+  buildCybercabAsset, buildCableCarAsset, buildSanFranciscoVoxelWorld, VoxelOccupancyGrid, WorldMeshCache, chunkCoordsOf, WORLD_ORIGIN,
   CITY_FORMAT, MESH_FORMAT, decodeMeshes, decodeSpawn, SLOT_WORDS,
   CHUNKS_X, CHUNKS_Y, GRID_X, GRID_Y, GRID_Z,
+  carveArchitecturalDetails, countUnsupportedCells, sampleArchitecturalDetails, VOXEL_SIZE_M,
 } = await import('data:text/javascript;base64,' + Buffer.from(module.outputFiles[0].contents).toString('base64'));
 
 function buffer(view) { return Buffer.from(view.buffer, view.byteOffset, view.byteLength); }
@@ -99,16 +101,29 @@ function encodeMeshes(chunks) {
   return sections(MESH_FORMAT, new Uint32Array(directory), planes);
 }
 
-const assets = { cab: buildCybercabAsset(), silver: buildCybercabAsset('silver'), cableCar: buildCableCarAsset(), hands: buildFirstPersonHands() };
+const assets = { cab: buildCybercabAsset(), silver: buildCybercabAsset('silver'), cableCar: buildCableCarAsset() };
 const assetData = Buffer.concat(Object.values(assets).map((asset) => buffer(asset.volume.data)));
+// Fine facade and lamp volumes travel in the first packet: the fronts they replace are gone from the world.
+const detailRuns = [];
+const details = world.architecturalDetails.map(({ kind, origin, houseId, volume }) => {
+  const { data } = volume;
+  const first = detailRuns.length;
+  for (let i = 0; i < data.length;) {
+    const start = i;
+    const material = data[i];
+    do i++; while (i - start < 256 && i < data.length && data[i] === material);
+    detailRuns.push(material | ((i - start - 1) << 8));
+  }
+  return { kind, origin, houseId, grid: [volume.sx, volume.sy, volume.sz, volume.voxelSizeM], runs: detailRuns.length - first };
+});
 const metadata = Buffer.from(JSON.stringify({
   assets: Object.entries(assets).map(([key, { name, volume, pivot }]) => ({
     key, name, pivot, grid: [volume.sx, volume.sy, volume.sz, volume.voxelSizeM],
   })),
-  layout, revision: world.revision, road: { ...world.road, heights: Array.from(world.road.heights) },
+  details, layout, revision: world.revision, road: { ...world.road, heights: Array.from(world.road.heights) },
 }, (key, value) => key === 'exposedSideNormal' && value === undefined ? null : value));
 const city = sections(CITY_FORMAT, metadata, new Uint32Array(entries), new Uint16Array(runs),
-  occupancy.pool.subarray(0, occupancy.highWater * SLOT_WORDS), encodeMeshes(spawn), assetData);
+  occupancy.pool.subarray(0, occupancy.highWater * SLOT_WORDS), encodeMeshes(spawn), assetData, new Uint16Array(detailRuns));
 const blocks = encodeMeshes(remaining);
 const packets = { spawn: gzipSync(city, { level: 9 }), blocks: gzipSync(blocks, { level: 9 }) };
 
@@ -125,6 +140,35 @@ assert.deepEqual(restored.occupancy.table, occupancy.table);
 assert.deepEqual(restored.occupancy.skyline, occupancy.skyline);
 assert.deepEqual(restored.occupancy.chunkAlbedo, occupancy.chunkAlbedo);
 assert.deepEqual(restored.occupancy.pool.subarray(0, occupancy.pool.length), occupancy.pool);
+/** Solid cells and the faces they show to air, by detail kind. */
+function fineSurface(list) {
+  const totals = {};
+  for (const { kind, volume } of list) {
+    const total = (totals[kind] ??= { volumes: 0, solid: 0, faces: 0, squareMetres: 0 });
+    let faces = 0;
+    for (let z = 0; z < volume.sz; z++)
+      for (let y = 0; y < volume.sy; y++)
+        for (let x = 0; x < volume.sx; x++) {
+          if (!volume.getVoxel(x, y, z)) continue;
+          total.solid++;
+          for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]])
+            if (!volume.getVoxel(x + dx, y + dy, z + dz)) faces++;
+        }
+    total.volumes++;
+    total.faces += faces;
+    total.squareMetres += faces * volume.voxelSizeM ** 2;
+  }
+  return totals;
+}
+assert.equal(restored.world.architecturalDetails.length, world.architecturalDetails.length);
+world.architecturalDetails.forEach((detail, n) => {
+  const loaded = restored.world.architecturalDetails[n];
+  const { volume } = detail;
+  assert.deepEqual([loaded.kind, loaded.houseId, loaded.origin], [detail.kind, detail.houseId, detail.origin], 'detail ' + n);
+  assert.deepEqual([loaded.volume.sx, loaded.volume.sy, loaded.volume.sz, loaded.volume.voxelSizeM],
+    [volume.sx, volume.sy, volume.sz, volume.voxelSizeM], 'detail grid ' + n);
+  assert.equal(Buffer.compare(buffer(loaded.volume.data), buffer(volume.data)), 0, 'detail voxels ' + n);
+});
 assert.equal(restored.spawn.size + rest.size, meshes.chunkMeshes.size);
 for (const [id, words] of meshes.chunkMeshes) {
   const loaded = restored.spawn.get(id) ?? rest.get(id);
@@ -159,6 +203,40 @@ if (verify) {
   }
   assert.equal(count, restored.world.solidVoxelCount, 'detached material in the initial world');
   console.log('Connected initial world:', count, 'solid voxels');
+
+  const fine = fineSurface(restored.world.architecturalDetails);
+  for (const kind of ['facade', 'lamp']) assert.ok(fine[kind]?.faces > 0, 'no fine ' + kind + ' surface');
+  restored.world.architecturalDetails.forEach((detail, n) => {
+    assert.ok(detail.volume.voxelSizeM < VOXEL_SIZE_M, 'detail ' + n + ' is not finer than the world');
+    assert.equal(countUnsupportedCells(restored.world, detail), 0, 'detached fine material in detail ' + n);
+  });
+  console.log('Fine surfaces:', fine);
+
+  // A 5 cm hit on a second decoded copy: less than one world voxel of material, world untouched.
+  const target = decodeSpawn(gunzipSync(packets.spawn)).world;
+  for (const kind of ['facade', 'lamp']) {
+    const detail = target.architecturalDetails.find((candidate) => candidate.kind === kind);
+    const { volume, origin } = detail;
+    const size = volume.voxelSizeM;
+    // The solid cell with the most solid neighbours, so the hit does not cut a thin member loose.
+    let cell, best = -1;
+    for (let z = 0; z < volume.sz && best < 6; z++)
+      for (let y = 0; y < volume.sy && best < 6; y++)
+        for (let x = 0; x < volume.sx && best < 6; x++) {
+          if (!volume.getVoxel(x, y, z)) continue;
+          const neighbours = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+            .filter(([dx, dy, dz]) => volume.getVoxel(x + dx, y + dy, z + dz)).length;
+          if (neighbours > best) [cell, best] = [[x, y, z], neighbours];
+        }
+    const center = cell.map((c, axis) => origin[axis] + (c + 0.5) * size);
+    const solid = target.solidVoxelCount;
+    const hit = carveArchitecturalDetails(target, { kind: 'sphere', center, radiusM: 0.05, strength: 1.2, seed: 1 });
+    assert.ok(hit.removed > 0 && hit.changed.includes(detail), 'fine ' + kind + ' did not carve');
+    assert.notEqual(sampleArchitecturalDetails(target, center)?.detail, detail);
+    assert.equal(target.solidVoxelCount, solid);
+    if (kind === 'facade') assert.ok(hit.removed * size ** 3 < VOXEL_SIZE_M ** 3, 'hole is not smaller than a world voxel');
+    console.log('Fine', kind, 'carve removed', hit.removed, 'cells of', size, 'm');
+  }
 }
 if (!verify) mkdirSync(output, { recursive: true });
 for (const [key, packet] of Object.entries(packets)) {
@@ -168,3 +246,4 @@ for (const [key, packet] of Object.entries(packets)) {
   console.log(key, packet.length, 'gzip bytes');
 }
 console.log('Verified', world.solidVoxelCount, 'voxels,', occupancy.usedSlots, 'occupancy slots and', meshes.totalQuads, 'quads');
+console.log('Verified', details.length, 'fine volumes,', detailRuns.length * 2, 'run bytes');

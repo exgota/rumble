@@ -86,10 +86,94 @@ function reduce(source, side) {
 
 let layers = textures.map(([id, maps]) => pack(maps.map(([name, digest]) =>
   decode(readSource('https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/' + id + '/' + name, name, digest)))));
-const archive = 'asphalt21.zip';
-readSource('https://ambientcg.com/get?file=Asphalt021_1K-JPG.zip', archive, 'fde354f78fc839a9642c68f2b1a47e4abd44a78e07889dbe8d32b007a2672ddb');
-layers.push(pack(['Color', 'NormalGL', 'Roughness'].map((channel) =>
-  decode(execFileSync('unzip', ['-p', fileURLToPath(new URL(archive, directory)), 'Asphalt021_1K-JPG_' + channel + '.jpg'], { maxBuffer: 4 * 1024 * 1024 })))));
+function archiveMaps(archive, asset, digest, channels) {
+  readSource('https://ambientcg.com/get?file=' + asset + '_1K-JPG.zip', archive, digest);
+  return channels.map((channel) => decode(execFileSync('unzip',
+    ['-p', fileURLToPath(new URL(archive, directory)), asset + '_1K-JPG_' + channel + '.jpg'], { maxBuffer: 4 * 1024 * 1024 })));
+}
+layers.push(pack(archiveMaps('asphalt21.zip', 'Asphalt021',
+  'fde354f78fc839a9642c68f2b1a47e4abd44a78e07889dbe8d32b007a2672ddb', ['Color', 'NormalGL', 'Roughness'])));
+
+// Layers 5 to 9 are addressed by SURFACE_LAYER in surface_maps.ts. Indices are shader ABI: append only.
+// Every input is CC0: see polyhaven_license.txt and aggregate_license.txt beside the downloads.
+function polyHaven(id, digests) {
+  const [color, normals, roughness] = ['diff', 'nor_gl', 'rough'].map((map, i) => {
+    const name = id + '_' + map + '_1k.jpg';
+    return decode(readSource('https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/' + id + '/' + name, name, digests[i]));
+  });
+  // Remove the scan's average tilt, which would otherwise bend every face it covers.
+  for (let k = 0; k < 2; k++) {
+    let sum = 0;
+    for (let i = k; i < normals.length; i += 4) sum += normals[i];
+    const tilt = sum / (normals.length / 4) - 128;
+    for (let i = k; i < normals.length; i += 4) normals[i] = Math.max(0, Math.min(255, Math.round(normals[i] - tilt)));
+  }
+  return pack([color, normals, roughness]);
+}
+
+// Square window of one blade in an atlas, resampled to the full map. Background
+// takes the blade's mean colour and roughness with a flat normal, and the mean
+// tilt of the scanned blade is removed, so the layer carries venation alone.
+function bladeWindow([color, normals, roughness, opacity], [left, top, side]) {
+  const maps = [color, normals, roughness];
+  const mean = maps.map(() => [0, 0, 0]);
+  let weight = 0;
+  for (let y = top; y < top + side; y++) for (let x = left; x < left + side; x++) {
+    const i = 4 * (x + 1024 * y);
+    const alpha = opacity[i] / 255;
+    weight += alpha;
+    for (let m = 0; m < 3; m++) for (let k = 0; k < 3; k++) mean[m][k] += alpha * maps[m][i + k];
+  }
+  for (const sum of mean) for (let k = 0; k < 3; k++) sum[k] /= weight;
+  const bilinear = (map, x, y, k) => {
+    const x0 = Math.floor(x), y0 = Math.floor(y), fx = x - x0, fy = y - y0;
+    const at = (u, v) => map[4 * (u + 1024 * v) + k];
+    return (at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx) * (1 - fy) + (at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx) * fy;
+  };
+  const result = maps.map(() => Buffer.alloc(1024 * 1024 * 4));
+  for (let y = 0; y < 1024; y++) for (let x = 0; x < 1024; x++) {
+    const u = left + (x + 0.5) * side / 1024 - 0.5, v = top + (y + 0.5) * side / 1024 - 0.5;
+    const alpha = bilinear(opacity, u, v, 0) / 255;
+    for (let m = 0; m < 3; m++) for (let k = 0; k < 3; k++) {
+      const flat = m === 1 ? 128 : mean[m][k];
+      const value = bilinear(maps[m], u, v, k) - (m === 1 ? mean[m][k] - 128 : 0);
+      result[m][4 * (x + 1024 * y) + k] = Math.max(0, Math.min(255, Math.round(flat + alpha * (value - flat))));
+    }
+  }
+  return result;
+}
+
+layers.push(
+  // 5: London plane bark, 1.5 m wide. Poly Haven, Dimitrios Savva.
+  polyHaven('bark_platanus', [
+    '4e302eeb6a66d50880484a08bd2c6e43974eb1636397d94d9c8bc54d508c2c1b',
+    'af36a887dc9cac3ea70902bc6e26b1d3f2608f39f96880f6e7766d93fefe43f5',
+    '778135a767d90cdcdc486d4351956652c41645b8fd205ee86d73bfd7134bd1de',
+  ]),
+  // 6: the green centre blade of ambientCG LeafSet027. Its palmate venation
+  // is the closest scanned match for a plane leaf.
+  pack(bladeWindow(archiveMaps('leaf_27.zip', 'LeafSet027',
+    'd11ec35227d921e422b69279a12b94dfbe65d2f168511d472fc97e530d961f0e', ['Color', 'NormalGL', 'Roughness', 'Opacity']),
+  [422, 418, 170])),
+  // 7: coursed granite, 1.9 m wide. Poly Haven, Dimitrios Savva.
+  polyHaven('granite_wall', [
+    'a971fd7ad16322fb8731cfacb593224ceca24dd2eaf77724a5a84a1de50d17f1',
+    'ff57f9aebe854895b5b69c44d8725451c06da59b32c15e9457df8994130a7c53',
+    'e158fffb5af9e30ec181237fe8063a33c7eaa6fe1b74518b35daec54a1b1f3b9',
+  ]),
+  // 8: sandstone ashlar, 1.5 m wide. Poly Haven, Dimitrios Savva.
+  polyHaven('old_sandstone_02', [
+    'a58111224570bb33eba3c348bc7e3207255b5efb07f9cf274209c56b71d6825c',
+    '4dcaa85f9de33d77cec4e89e6f63cd1afecb81e436104c1b7eb4b151fe0b7f75',
+    '5473aa8e1c244f8e191f4e6616b75062af98fc04594c2c28f66c44aa078c0ebe',
+  ]),
+  // 9: weathered rough plaster, 1 m wide. Poly Haven, Rob Tuytel.
+  polyHaven('white_rough_plaster', [
+    '8de3dbca955bc3c719863015b6542326d76e2004c5d4a1f60928525a2031a71a',
+    '29420864bc82c81d0ca0f23420ddc669ad2ab74b6dd2fb6a2c93db4f315a033d',
+    'fbb5eee21c51e2495c0f61ea42b8b4ebbb9f7e8dc98d8ac65dfb6cd08f2194c2',
+  ]),
+);
 
 const payload = [];
 for (let width = 512; width >= 1; width /= 2) {

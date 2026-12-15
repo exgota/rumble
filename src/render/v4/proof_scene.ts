@@ -11,7 +11,8 @@
  *                               airborne cable car off broken rails, ragdoll dummies (visdev_2)
  * Shots render in the order 1, 2, 4, 5, 3, 6 because 3 and 6 carve the world; the board sorts by number.
  */
-import { VOXEL_SIZE_M, VoxelMat, type Quat, type Vec3 } from '../../shared/v4_protocol';
+import { VOXEL_SIZE_M, VoxelMat, type DynamicVoxelIslandDesc, type Quat, type Vec3 } from '../../shared/v4_protocol';
+import { extractFloatingIslands } from '../../voxel/carve';
 import type { CityStream } from '../../voxel/city_stream';
 import { buildSanFranciscoVoxelWorld } from '../../voxel/city';
 import { californiaStreetSurfaceY, type GroundPose, type VictorianHouseInfo } from '../../voxel/city_layout';
@@ -26,8 +27,11 @@ import {
   type HeroVoxelAsset,
   type ViewmodelWeaponId,
 } from '../../voxel/assets';
-import { buildFirstPersonHands } from '../../voxel/assets_hands';
-import { Sculptor } from '../../voxel/sculpt';
+import { Appearance } from '../../voxel/materials';
+import { Sculptor, VoxelVolume } from '../../voxel/sculpt';
+import { fbm3 } from '../../voxel/noise';
+import { chipArc, connectedParts, crackVolume, emberPlume, fractureVoxels, heapRubble, type CellBounds, type FragmentPose, type RemovedCell } from '../../voxel/structural_damage';
+import { QUALITY_PRESETS } from './quality';
 import { VoxelWorld, WORLD_ORIGIN } from '../../voxel/world';
 import type { ProofScene } from './proof_entry';
 import type { RumbleV4Renderer } from './renderer';
@@ -185,7 +189,10 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
 
   const cab = city?.assets.cab ?? buildCybercabAsset();
   const silver = city?.assets.silver ?? buildCybercabAsset('silver');
-  const hands = city?.assets.hands ?? buildFirstPersonHands();
+  // The cabs flanking the establishing view wear pale champagne satin over the same 2.5 cm cells,
+  // so the stream keeps its contract and the silver finish stays available.
+  const champagne: HeroVoxelAsset = { ...silver, volume: new VoxelVolume(silver.volume.sx, silver.volume.sy, silver.volume.sz, silver.volume.voxelSizeM) };
+  champagne.volume.data.set(silver.volume.data.map((material) => (material === Appearance.Silver ? Appearance.ChampagneSatin : material)));
   const cableCar = city?.assets.cableCar ?? buildCableCarAsset();
   const dummyParts = buildCrashTestDummyParts();
   const weaponIds: ViewmodelWeaponId[] = ['rocket_launcher', 'structural_winch', 'gravity_sling', 'portal_projector'];
@@ -196,7 +203,7 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
   const traffic: Array<{ id: number; position: Vec3; rotation: Quat }> = [];
   const addTraffic = (asset: HeroVoxelAsset, position: Vec3, rotation: Quat) =>
     traffic.push({ id: renderer.addVoxelEntity(asset.volume, { pivot: asset.pivot, position, rotation }), position, rotation });
-  for (const pose of layout.placements.cybercabsParked) addTraffic(pose.position[2] > 55 ? silver : cab, pose.position, poseRotation(pose));
+  for (const pose of layout.placements.cybercabsParked) addTraffic(pose.position[2] > 55 ? champagne : cab, pose.position, poseRotation(pose));
   for (const pose of layout.placements.cybercabsDriving) addTraffic(cab, pose.position, poseRotation(pose));
   for (const pose of layout.placements.cableCars) addTraffic(cableCar, pose.position, poseRotation(pose));
   for (const [x, z, yaw] of [
@@ -252,9 +259,10 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
     renderer.setEntityVisible(airborneCable, false);
   };
   const equipViewmodel = (on: boolean) => {
-    // Camera space: +x right, +y up, -z forward. Yaw PI turns the +Z muzzle forward; a few degrees
-    // of extra yaw/pitch aim it at screen centre from the lower right (visdev_1 framing).
-    if (on) renderer.setViewmodel(launcher.volume, launcher.pivot, [0.515, -0.60, -1.03], quatMultiply(ry(Math.PI + deg(13.5)), rx(deg(-2.0))), hands);
+    // Camera space: +x right, +y up, -z forward. Yaw PI turns the +Z end forward. Aimed almost
+    // straight ahead and dipped a few degrees, the prop reads alone from the lower right (visdev_1
+    // framing) and its underside stays tucked behind the casing or below the frame.
+    if (on) renderer.setViewmodel(launcher.volume, launcher.pivot, [0.415, -0.555, -0.92], quatMultiply(ry(Math.PI - deg(4.0)), rx(deg(4.0))));
     else renderer.setViewmodel(null);
   };
   const resetShot = (r: RumbleV4Renderer, phase: number, viewmodel: boolean) => {
@@ -268,6 +276,130 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
 
   const establishing = layout.cameraAnchors.upperCaliforniaEstablishing;
   const californiaHouses = layout.houses.filter((h) => h.street === 'california' && h.style !== 'commercial');
+
+  const ease = (from: number, to: number, value: number) => {
+    const x = Math.min(1, Math.max(0, (value - from) / (to - from)));
+    return x * x * (3 - 2 * x);
+  };
+
+  /**
+   * Visual-only damage applied after the 59 timed mutations: a torn side and snapped gable on the
+   * detached slab, ragged framing on the standing remainder, and a heap of broken material at its
+   * foot. These are authored voxel edits, not additional benchmark work or a physics result.
+   */
+  const fractureCollapse = async (r: RumbleV4Renderer, shell: {
+    house: VictorianHouseInfo; facade: number; back: number; bottom: number;
+    slab: DynamicVoxelIslandDesc; slabId: number; velocity: Vec3; spin: Vec3;
+  }) => {
+    const { house, facade, back, bottom, slab, velocity, spin } = shell;
+    const [, f1, , attic] = house.floorTopY;
+    const zc = (house.min[2] + house.max[2]) / 2;
+    const downhill = house.min[2];
+
+    // -- detached slab: tear open the downhill side, then crack the gable off --
+    const volume = VoxelVolume.fromIslandDesc(slab);
+    const origin: Vec3 = sub(slab.position, scale(slab.dims as Vec3, VOXEL_SIZE_M / 2));
+    const centreOf = (axis: number, cell: number) => origin[axis] + (cell + 0.5) * VOXEL_SIZE_M;
+    const tear = fractureVoxels(volume, { min: [0, 0, 0], max: [volume.sx, volume.sy, volume.sz] }, (i, j, k) => {
+      const x = centreOf(0, i), y = centreOf(1, j), z = centreOf(2, k);
+      const rag = (fbm3(y * 1.15, z * 1.3, x * 0.45, 3, 611) - 0.5) * 3.2;
+      const u = z - downhill;
+      // Narrow above the eaves so the snapped gable keeps a readable triangle.
+      const width = (2.2 + 1.5 * ease(0.5, 5.5, y - f1) + rag) * (1 - 0.6 * ease(attic - 0.6, attic + 0.8, y));
+      const reach = 1.2 + 3.0 * Math.max(0, 1 - Math.max(0, u / Math.max(0.4, width)) ** 3) + rag * 0.7;
+      const room = Math.min(width - u, x - (facade - reach));
+      // A full-depth bite under the eave breaks the roof line against the sky.
+      const notch = Math.min(1.5 + rag * 0.6 - u, y - (attic - 2.6 + rag));
+      return Math.max(room, notch) / VOXEL_SIZE_M;
+    }, { seed: 611, grainAxis: 0, splinterCells: 11 });
+    const crackY = (z: number, x: number) => attic + 0.35 - 0.1 * (z - zc) + (fbm3(z * 1.6, x * 1.2, 0.7, 3, 613) - 0.5) * 1.4;
+    const crack = crackVolume(volume, (i, k) => (crackY(centreOf(2, k), centreOf(0, i)) - origin[1]) / VOXEL_SIZE_M - 0.5, 613);
+
+    const slabCentre = slab.position;
+    const parts = connectedParts(volume);
+    r.removeEntity(shell.slabId);
+    const removed: RemovedCell[] = [...tear, ...crack];
+    const loose: FragmentPose[] = [];
+    const partVoxels: number[] = [];
+    // Scraps become loose chips so they never occupy rows of the 96-entity table.
+    const spill = (voxels: Uint8Array, dims: Vec3, corner: Vec3, motion: Vec3) => {
+      for (let n = 0; n < voxels.length; n += 1) {
+        const material = voxels[n] & 63;
+        if (!material || n % 3) continue;
+        const cell: Vec3 = [n % dims[0], Math.floor(n / dims[0]) % dims[1], Math.floor(n / (dims[0] * dims[1]))];
+        loose.push({
+          position: add(corner, scale(add(cell, [0.5, 0.5, 0.5]), VOXEL_SIZE_M)),
+          velocity: motion, rotation: [0, 0, 0, 1], size: VOXEL_SIZE_M, material, resting: false, life: 8,
+        });
+      }
+    };
+    parts.forEach((part, index) => {
+      const dims: Vec3 = [part.volume.sx, part.volume.sy, part.volume.sz];
+      const position = add(origin, scale(add(part.offset, scale(dims, 0.5)), VOXEL_SIZE_M));
+      // Every part starts with the rigid motion of the slab it broke from.
+      const motion = add(velocity, cross(spin, sub(position, slabCentre)));
+      if (index < 8 && part.solid >= 60) {
+        // The snapped gable settles into the tear instead of riding rigidly on the slab.
+        const gable = position[1] > attic + 0.6;
+        const id = r.addVoxelEntity(part.volume, { pivot: scale(dims, 0.5), position });
+        r.setEntityMotion(id, gable ? add(motion, [-1.1, -0.9, -1.1]) : motion, gable ? add(spin, [-0.5, 0.15, 0.25]) : spin);
+        partVoxels.push(part.solid);
+        return;
+      }
+      spill(part.volume.data, dims, add(origin, scale(part.offset, VOXEL_SIZE_M)), motion);
+    });
+
+    // -- standing remainder: ragged floors and walls instead of the flat beam planes --
+    const cells = (min: Vec3, max: Vec3): CellBounds => ({ min: VoxelWorld.toVoxel(...min), max: VoxelWorld.toVoxel(...max) });
+    const face = cells([back - 4.6, bottom, house.min[2] + 0.2], [back + 0.2, house.max[1] + 1.2, house.max[2] - 0.2]);
+    const faceTorn = fractureVoxels(world, face, (i, j, k) => {
+      const [x, y, z] = VoxelWorld.toWorld(i, j, k);
+      const rag = 0.2 + Math.max(0, fbm3(z * 0.85, y * 0.65, 3.1, 3, 227) - 0.34) * 6.2 + 1.2 * Math.max(0, 1 - (z - downhill) / 3.4);
+      return (x - (back - 0.7 - rag)) / VOXEL_SIZE_M;
+    }, { seed: 227, grainAxis: 0, splinterCells: 9 });
+    const sill = cells([back - 0.8, house.floorTopY[0] - 0.4, house.min[2] + 0.2], [facade + 1.4, bottom, house.max[2] - 0.2]);
+    const sillTorn = fractureVoxels(world, sill, (i, j, k) => {
+      const [x, y, z] = VoxelWorld.toWorld(i, j, k);
+      const rag = Math.max(0, fbm3(x * 0.8, z * 0.75, 8.3, 3, 229) - 0.34) * 5.0 + 0.9 * Math.max(0, 1 - (z - downhill) / 3.0);
+      return (y - (bottom - 0.7 - rag)) / VOXEL_SIZE_M;
+    }, { seed: 229, grainAxis: 1, splinterCells: 7 });
+    // The downhill neighbour's party wall, cut flat by the same beams, breaks back in patches.
+    const neighbour = cells([back - 1.0, bottom - 0.6, downhill - 2.6], [facade - 0.2, attic, downhill + 0.2]);
+    const neighbourTorn = fractureVoxels(world, neighbour, (i, j, k) => {
+      const [x, y, z] = VoxelWorld.toWorld(i, j, k);
+      const rag = Math.max(0, fbm3(x * 0.9, y * 0.8, 4.7, 3, 233) - 0.4) * 6.0;
+      return (z - (downhill - 0.6 - rag)) / VOXEL_SIZE_M;
+    }, { seed: 233, grainAxis: 2, splinterCells: 7 });
+    const floating = extractFloatingIslands(world, {
+      minI: face.min[0], minJ: neighbour.min[1], minK: neighbour.min[2], maxI: sill.max[0], maxJ: face.max[1], maxK: face.max[2],
+    }, new Set<number>());
+    for (const island of floating) {
+      const corner = sub(island.position, scale(island.dims as Vec3, VOXEL_SIZE_M / 2));
+      if (island.voxels.reduce((n, v) => n + (v ? 1 : 0), 0) >= 400) r.addIsland(island, { ballistic: true, velocity: [1.6, 0.4, -0.3] });
+      else spill(island.voxels, island.dims as Vec3, corner, [1.6, 0.4, -0.3]);
+    }
+    removed.push(...faceTorn, ...sillTorn, ...neighbourTorn);
+
+    const budget = QUALITY_PRESETS[r.quality].debris;
+    const heap = heapRubble(world, {
+      x: facade + 1.9, z: downhill + 1.5, radiusX: 2.9, radiusZ: 3.4, heightM: 3.0,
+      ceilingY: house.floorTopY[0] + 0.3, pieces: Math.round(budget * 0.13), seed: 5081,
+    });
+    r.syncWorld();
+    await r.finishMeshing();
+    return {
+      // Chips take their materials from the voxels that were actually removed.
+      materials: removed.map((cell) => cell.material),
+      fragments: [...heap.fragments, ...loose],
+      counts: {
+        slabVoxelsRemoved: tear.length + crack.length,
+        slabParts: partVoxels,
+        standingVoxelsRemoved: faceTorn.length + sillTorn.length + neighbourTorn.length,
+        floatingIslands: floating.length,
+        rubbleVoxels: heap.voxels,
+      },
+    };
+  };
 
   /** Shear the upper two storeys + roof off a Block B Painted Lady and tip them into the street. */
   const stageCollapse = async (r: RumbleV4Renderer): Promise<Record<string, unknown>> => {
@@ -333,10 +465,12 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
     // Bottom plane last: it frees the slab.
     const slabIds: number[] = [];
     const slabVoxels: number[] = [];
+    const freed: DynamicVoxelIslandDesc[] = [];
     for (let x = back; x <= front; x += step) {
       const res = await cut([x, bottom, z0], [x, bottom, z1], 3);
       slabIds.push(...res.islandEntityIds);
       slabVoxels.push(...res.islandEntityVoxels);
+      freed.push(...res.detachedIslands);
     }
     const cutMs = performance.now() - cutT0;
     // The biggest freed island is the slab: launch it outward and tip its top toward the street.
@@ -344,7 +478,12 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
     slabVoxels.forEach((v, n) => {
       if (slabIndex < 0 || v > slabVoxels[slabIndex]) slabIndex = n;
     });
-    if (slabIndex >= 0) r.setEntityMotion(slabIds[slabIndex], [4.2, 1.2, 0.6], [0.15, 0.1, -0.68]);
+    const solidCount = (island: DynamicVoxelIslandDesc) => island.voxels.reduce((n, v) => n + (v ? 1 : 0), 0);
+    const slab = freed.sort((a, b) => solidCount(b) - solidCount(a))[0];
+    // Top toward the street, with a lean toward the torn downhill side.
+    const slabVelocity: Vec3 = [4.2, 1.2, 0.6];
+    const slabSpin: Vec3 = [-0.2, 0.1, -0.68];
+    if (slabIndex >= 0) r.setEntityMotion(slabIds[slabIndex], slabVelocity, slabSpin);
     // Main charge in the ground-floor front room: blows the porch and bay out under the slab.
     const mainStart = performance.now();
     const main = r.blast(
@@ -361,12 +500,26 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
     const flushStart = performance.now();
     await r.finishMeshing();
     const meshFlushMs = performance.now() - flushStart;
+    // Snapshot the queue before the visual-only edits below add to it.
+    const benchmarkQueue = r.stats().meshQueue;
+    const damage = slab && slabIndex >= 0
+      ? await fractureCollapse(r, { house, facade: facade[0], back, bottom, slab, slabId: slabIds[slabIndex], velocity: slabVelocity, spin: slabSpin })
+      : undefined;
+    const budget = QUALITY_PRESETS[r.quality].debris;
+    const arcCount = Math.round(budget * 0.085);
+    const emberCount = Math.round(budget * 0.022);
     r.clearExplosions();
-    // The collapse has three luminous lobes above the open rooms. The two
-    // ground plumes are cooler, thinner and leave the broken track in view.
-    r.spawnExplosion([facade[0] + 4.2, f1 + 5.9, zc - 2.4], 3.94, { seed: 5, intensity: 2.15, smoke: 0.60 });
-    r.spawnExplosion([facade[0] + 5.6, f1 + 8.7, zc - 3.2], 2.90, { seed: 12, intensity: 1.73, smoke: 0.82 });
-    r.spawnExplosion([facade[0] + 6.8, f1 + 5.4, zc - 4.9], 2.45, { seed: 23, intensity: 1.56, smoke: 0.76 });
+    const placed = r.spawnFragments(damage?.fragments ?? [], arcCount + emberCount + Math.round(budget * 0.08));
+    // Fire starts inside the torn rooms, where standing timber cuts it into silhouettes, then
+    // rolls up and downhill into sooty heads. Listed nearest first: the march composites in order.
+    const fire = (x: number, y: number, z: number, radius: number, seed: number, intensity: number, smoke: number) =>
+      r.spawnExplosion([facade[0] + x, f1 + y, z0 + z], radius, { seed, intensity, smoke });
+    fire(0.9, 5.0, 1.5, 1.8, 47, 1.85, 0.30);
+    fire(3.0, 7.0, 0.5, 2.4, 61, 1.6, 0.50);
+    fire(3.6, 9.2, -1.4, 4.1, 5, 1.62, 0.66);
+    fire(5.0, 11.6, -0.2, 2.7, 12, 1.25, 0.80);
+    fire(3.9, 8.6, -4.8, 3.0, 23, 1.38, 0.74);
+    fire(2.6, 12.8, -3.6, 3.0, 88, 0.55, 1.0);
     r.spawnDust([facade[0] + 3.2, f0 + 0.5, zc + 0.6], 3.0, { seed: 41, density: 0.35, frozen: false });
     r.spawnDust([-1.7, sy + 0.35, streetZ], 1.7, { seed: 19, density: 0.14, frozen: false });
     // Impart a linear and rotational impulse to the cable car. The same
@@ -376,6 +529,15 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
     r.setEntityMotion(airborneCable, [1.28, 4.5, 0.12], [0.35, 0.31, 0.38]);
     r.setEntityVisible(airborneCable, true);
     r.simulate(0.46);
+    // Posed after the step so the arcs sit where they are composed for the still.
+    const tearMouth: Vec3 = [facade[0] + 1.3, f1 + 4.8, z0 + 1.4];
+    const materials = damage?.materials ?? [];
+    const airborne = [
+      ...chipArc(tearMouth, [facade[0] + 8.4, f1 + 0.6, z0 - 0.8], 3.4, Math.round(arcCount * 0.6), materials, 733),
+      ...chipArc(add(tearMouth, [0.6, 3.6, -0.6]), [facade[0] + 8.0, f1 + 9.4, z0 - 6.0], 2.6, Math.round(arcCount * 0.4), materials, 739),
+      ...emberPlume([facade[0] + 3.2, f1 + 9.0, z0 - 0.8], 2.6, 7.5, emberCount, 741),
+    ];
+    const airbornePlaced = r.spawnFragments(airborne);
     poseDummy(r, flyingDummyA, dummyParts, [2.65, sy + 2.5, zc - 2.2], quatMultiply(ry(deg(70)), rz(deg(35))), RAGDOLL_FLAIL_A);
     poseDummy(r, flyingDummyB, dummyParts, [3.7, sy + 1.48, zc + 0.2], quatMultiply(ry(deg(-40)), rx(deg(-55))), RAGDOLL_FLAIL_B);
     showTraffic([cam, [facade[0], f0, zc], [-1.7, sy, streetZ]], 12);
@@ -394,7 +556,7 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
         mainMeshMsP99: pct(mainMeshMs, 0.99),
         mainMeshMsMax: pct(mainMeshMs, 1),
         meshFlushMs,
-        meshQueue: r.stats().meshQueue,
+        meshQueue: benchmarkQueue,
         frameMsP50: pct(frameMs, 0.5),
         frameMsP95: pct(frameMs, 0.95),
         frameMsP99: pct(frameMs, 0.99),
@@ -424,6 +586,8 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
       railBroken: crater.railBroken,
       debris: stats.debris,
       entitiesOverBudget: stats.entitiesOverBudget,
+      // Authored after the timed mutations. Not counted in blasts or blastTimings.
+      visualOnly: damage && { ...damage.counts, restingPieces: placed, airbornePieces: airbornePlaced },
     };
   };
 
@@ -545,7 +709,6 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
       assetDims: {
         cybercab: [cab.volume.sx, cab.volume.sy, cab.volume.sz, cab.volume.voxelSizeM],
         silver: [silver.volume.sx, silver.volume.sy, silver.volume.sz, silver.volume.voxelSizeM],
-        hands: [hands.volume.sx, hands.volume.sy, hands.volume.sz, hands.volume.voxelSizeM],
         cableCar: [cableCar.volume.sx, cableCar.volume.sy, cableCar.volume.sz, cableCar.volume.voxelSizeM],
         launcher: [launcher.volume.sx, launcher.volume.sy, launcher.volume.sz, launcher.volume.voxelSizeM],
       },

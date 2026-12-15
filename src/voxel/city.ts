@@ -18,6 +18,7 @@
  *   build the quaternion with angle -pitchRad about local +X.)
  */
 import { VoxelMat, type Vec3 } from '../shared/v4_protocol';
+import { primeArchitecturalDetails } from './architectural_detail';
 import {
   CALIFORNIA,
   PARCELS,
@@ -47,6 +48,7 @@ import {
 } from './city_furniture';
 import { buildTransamericaPyramid } from './city_transamerica';
 import { buildVictorianHouse, type ExposedSide, type VictorianStyle } from './city_victorian';
+import { buildFineFacades } from './fine_facades';
 import { mulberry32 } from './noise';
 import { VoxelWorld } from './world';
 
@@ -138,6 +140,11 @@ export function buildSanFranciscoVoxelWorld(seed: number): { world: VoxelWorld; 
     cameraAnchors,
     heroShowcaseArea: { center: heroCenter, halfExtents: [...HERO_SHOWCASE_HALF_EXTENTS] as [number, number] },
   };
+  // Fine fronts replace their 20 cm ones, so the counts are taken again.
+  world.architecturalDetails.push(...buildFineFacades(world, layout));
+  layout.solidVoxelCount = world.solidVoxelCount;
+  layout.chunkCount = world.allocatedChunkCount;
+  primeArchitecturalDetails(world);
   // Every generated chunk stays in world.dirtyChunks so the first mesh/occupancy pass sees it.
   return { world, layout };
 }
@@ -182,7 +189,7 @@ function buildVictorianRows(ctx: CityContext, rng: () => number): void {
         const trim = plaster !== VoxelMat.PlasterCream && rng() < 0.3 ? VoxelMat.PlasterCream : VoxelMat.WoodTrim;
         const upper = row.street === 'california' && lot.zMin >= SEGMENTS.blockA[0];
         const frontage = side < 0
-          ? [VoxelMat.PlasterCream, VoxelMat.PlasterCream, VoxelMat.BrickWarm, VoxelMat.PlasterTerracotta, VoxelMat.PlasterCream]
+          ? [VoxelMat.PlasterCream, VoxelMat.PlasterOchre, VoxelMat.BrickWarm, VoxelMat.PlasterTerracotta, VoxelMat.PlasterCream]
           : [VoxelMat.PlasterTerracotta, VoxelMat.PlasterMint, VoxelMat.PlasterMint, VoxelMat.PlasterMint, VoxelMat.PlasterOchre];
         const color = upper ? frontage[HILL_LOTS.indexOf(lot) - firstUpper] : plaster;
         const house = buildVictorianHouse(ctx, {
@@ -195,7 +202,7 @@ function buildVictorianRows(ctx: CityContext, rng: () => number): void {
           depthM: CALIFORNIA.lotDepthM,
           exposed: lot.exposed,
           plaster: color,
-          accent: upper ? color : accent,
+          accent: !upper ? accent : color === VoxelMat.PlasterCream ? VoxelMat.PlasterOchre : color,
           trim: upper ? VoxelMat.WoodTrim : trim,
           garage: !turret && rng() < 0.4 && !upper,
           detail: row.detail,
@@ -408,6 +415,15 @@ function buildPlazaHall(ctx: CityContext): void {
 
 // ---------------------------------------------------------------------------------- furniture
 
+/** Trees and lamp posts (z, metres) of the upper California St frontages, composed by hand. */
+const COMPOSED_FRONTAGES: ReadonlyArray<{ block: readonly [number, number]; side: -1 | 1; trees: readonly number[]; lamps: readonly number[] }> = [
+  // The near trunk stands inside the establishing view and each lantern clears the crowns.
+  { block: SEGMENTS.blockA, side: -1, trees: [47.5, 55.6, 66.8], lamps: [52.8, 61.8] },
+  { block: SEGMENTS.blockA, side: 1, trees: [47, 52.8, 73.6], lamps: [58.7, 66] },
+  // The frontage of the house that collapses (z 13.8..21.4) stays open to the street.
+  { block: SEGMENTS.blockB, side: -1, trees: [-4, 6.5, 29.4], lamps: [1.25, 11.75, 24.8] },
+];
+
 function buildStreetFurniture(ctx: CityContext): WireSpan[] {
   const wires: WireSpan[] = [];
   const curb = CALIFORNIA.roadHalfWidthM;
@@ -419,32 +435,25 @@ function buildStreetFurniture(ctx: CityContext): WireSpan[] {
     poles.push(p);
     return p;
   };
-  // California St pole line on the +X curb (VisDev 2) with corner poles on the -X curb at each
-  // intersection; spans run along the curb, across each intersection and over the street.
-  const eastZ = [78, 69.6, 43, 33, 10, -13, -23];
-  const westZ = [43, 33, -13, -23];
-  const east = eastZ.map((z) => poleAt(poleX, z));
-  const west = westZ.map((z) => poleAt(-poleX, z));
+  // California St pole line on the +X curb (VisDev 2) and a pair of corner poles on the -X curb at
+  // the upper intersection. Spans follow the curbs and none crosses the roadway, so the view down
+  // the hill and the air above the collapse stay open.
+  const east = [78, 69.6, 43, 33, 10, -13].map((z) => poleAt(poleX, z));
+  const west = [43, 33].map((z) => poleAt(-poleX, z));
   for (let n = 0; n + 1 < east.length; n++) {
     wires.push(wireSpan(east[n].armEnds[0], east[n + 1].armEnds[0]));
     wires.push(wireSpan(east[n].armEnds[1], east[n + 1].armEnds[1]));
   }
-  for (const [a, b] of [
-    [0, 1],
-    [2, 3],
-  ])
-    wires.push(wireSpan(west[a].armEnds[1], west[b].armEnds[1]));
-  // Keep service lines on the curbs and cross streets. Leave the downhill
-  // view open above the two trackways.
-  wires.push(wireSpan(west[westZ.indexOf(-23)].cap, east[eastZ.indexOf(-23)].cap));
+  wires.push(wireSpan(west[0].armEnds[0], west[1].armEnds[0]));
 
-  // Cross-street pole lines (along X) on the downhill sidewalk of each intersection.
+  // Cross-street pole lines (along X) on the downhill sidewalk of each intersection. They start
+  // behind the building line; a span from the corner pole would lie across the horizon.
   for (const zCross of [33, -23]) {
     for (const side of [-1, 1] as const) {
-      let previous = side > 0 ? east[eastZ.indexOf(zCross)] : west[westZ.indexOf(zCross)];
+      let previous: UtilityPole | undefined;
       for (const ax of [20, 36, 60, 84]) {
         const p = poleAt(side * ax, zCross);
-        wires.push(wireSpan(previous.cap, p.cap));
+        if (previous) wires.push(wireSpan(previous.cap, p.cap));
         previous = p;
       }
     }
@@ -456,11 +465,10 @@ function buildStreetFurniture(ctx: CityContext): WireSpan[] {
   let salt = 1;
   for (const [zLo, zHi] of blocks) {
     for (const side of [-1, 1] as const) {
-      if (zLo === SEGMENTS.blockA[0]) {
-        for (const z of side < 0 ? [47.5, 53.9, 67.8] : [48.5, 56.3, 73.6]) {
-          buildStreetTree(ctx, side * treeX, z, salt++);
-        }
-        for (const z of [50.5, 62.65]) buildLampPost(ctx, side * poleX, z);
+      const composed = COMPOSED_FRONTAGES.find(({ block, side: frontage }) => block[0] === zLo && frontage === side);
+      if (composed) {
+        for (const z of composed.trees) buildStreetTree(ctx, side * treeX, z, salt++);
+        for (const z of composed.lamps) buildLampPost(ctx, side * poleX, z);
         continue;
       }
       for (let z = zLo + 3 + (side > 0 ? 0 : 5); z < zHi - 2; z += 10.5) {
@@ -505,8 +513,8 @@ function buildStreetFurniture(ctx: CityContext): WireSpan[] {
   buildPromenadeRailing(ctx, SEGMENTS.seawallZ + 0.3);
   // Cable car terminus bumpers.
   for (const x of CALIFORNIA.trackCentersX) buildTrackBumper(ctx, x, RAIL_TERMINUS_Z - 0.8);
-  // Loose curbside rubble.
-  scatterRubble(ctx, [SEGMENTS.blockA, SEGMENTS.blockB, SEGMENTS.blockC], 70);
+  // Loose curbside rubble below the swept top block.
+  scatterRubble(ctx, [SEGMENTS.blockB, SEGMENTS.blockC], 46);
   return wires;
 }
 

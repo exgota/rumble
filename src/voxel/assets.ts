@@ -5,7 +5,7 @@
  * Local axes for every asset: +X right, +Y up, +Z forward (vehicle nose / weapon muzzle).
  * `pivot` is expressed in local voxel units (voxel-corner coordinates, may be fractional):
  *   - vehicles: bottom centre on the tyre / rail contact plane
- *   - weapons: the main grip where the right hand holds it
+ *   - weapons: the centre of the main grip
  *   - dummy parts: the part's own joint (rotation centre)
  * All builders are pure and deterministic (no randomness).
  */
@@ -53,11 +53,7 @@ export type ViewmodelWeaponId = 'rocket_launcher' | 'structural_winch' | 'gravit
 
 /** Cybercab, 5 cm traffic / 2.5 cm silver hero, 1.75 x 1.40 x 4.25 m. */
 export function buildCybercabAsset(finish: 'gold' | 'silver' = 'gold'): HeroVoxelAsset {
-  const built = buildCybercabVolume(finish === 'silver' ? 0.025 : 0.05);
-  if (finish === 'silver') {
-    const bytes = built.volume.data;
-    for (let i = 0; i < bytes.length; i++) if (bytes[i] === VoxelMat.CybercabGold) bytes[i] = Appearance.Silver;
-  }
+  const built = finish === 'silver' ? buildCybercabVolume(0.025, Appearance.Silver) : buildCybercabVolume(0.05);
   return { name: 'cybercab', volume: built.volume, pivot: built.pivot };
 }
 

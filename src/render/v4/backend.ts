@@ -13,8 +13,9 @@ export interface FrameSubmission {
   entityTable: ArrayBuffer;
   entityCount: number;
   entityBins: Uint32Array;
-  /** Raster draws: entity mesh id + its row in the entity table. */
-  entityDraws: Array<{ meshId: number; tableIndex: number; castsShadowMap: boolean; visible: boolean }>;
+  /** Raster draws: entity mesh id + its row in the entity table. `castsShadowMap` draws are redrawn
+   * with the moving casters, `staticShadowMap` draws only when the static sun depth is. */
+  entityDraws: Array<{ meshId: number; tableIndex: number; castsShadowMap: boolean; visible: boolean; staticShadowMap?: boolean }>;
   /** Region indices to rasterise in the G-buffer pass (frustum culled). */
   visibleRegions: number[];
   /** Region indices for the sun shadow map pass. */

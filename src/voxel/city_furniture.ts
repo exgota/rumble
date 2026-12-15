@@ -5,8 +5,10 @@
  * railing, cable-car terminus bumpers and loose curbside rubble.
  */
 import { VoxelMat, type Vec3 } from '../shared/v4_protocol';
-import { CALIFORNIA, type WireSpan } from './city_layout';
+import { CALIFORNIA, SEGMENTS, type WireSpan } from './city_layout';
 import { CityContext, lowerY, mm } from './city_grid';
+import { buildFineLampPost } from './fine_lamps';
+import { PLANE_BARK_MATERIAL } from './materials';
 import { fbm3 } from './noise';
 import { GRID_X, GRID_Y, type VoxelWorld } from './world';
 
@@ -91,12 +93,12 @@ export function buildStreetTree(ctx: CityContext, x: number, z: number, salt: nu
     if (world.get(i, j, k) === 0) cells.set(cellKey(i, j, k), material);
   };
   for (let j = g - 1; j <= forkJ; j++)
-    for (let di = -1; di <= 0; di++) for (let dk = -1; dk <= 0; dk++) cells.set(cellKey(ci + di, j, ck + dk), VoxelMat.WoodPlank);
+    for (let di = -1; di <= 0; di++) for (let dk = -1; dk <= 0; dk++) cells.set(cellKey(ci + di, j, ck + dk), PLANE_BARK_MATERIAL);
   // Root flare.
   const turn = h < 0.5 ? 1 : 0;
-  grow(ci - 2, g, ck - turn, VoxelMat.WoodPlank);
-  grow(ci + 1, g, ck + turn - 1, VoxelMat.WoodPlank);
-  grow(ci - turn, g, ck + 1, VoxelMat.WoodPlank);
+  grow(ci - 2, g, ck - turn, PLANE_BARK_MATERIAL);
+  grow(ci + 1, g, ck + turn - 1, PLANE_BARK_MATERIAL);
+  grow(ci - turn, g, ck + 1, PLANE_BARK_MATERIAL);
 
   // A central mass with overlapping lobes and a crest: one rounded silhouette with a broken edge,
   // held clear of the facades and high enough to walk under.
@@ -123,7 +125,7 @@ export function buildStreetTree(ctx: CityContext, x: number, z: number, salt: nu
   // Limbs leave the trunk at staggered heights and end inside their crowns.
   crowns.forEach(({ centre }, n) => {
     const from: Vec3 = [centre[0] < ci ? ci - 1 : ci, forkJ - (n % 3), centre[2] < ck ? ck - 1 : ck];
-    traceCells(from, centre, (i, j, k) => grow(i, j, k, VoxelMat.WoodPlank));
+    traceCells(from, centre, (i, j, k) => grow(i, j, k, PLANE_BARK_MATERIAL));
   });
   for (const { centre, radius, height } of crowns) {
     const across = Math.ceil(radius * 1.6);
@@ -150,11 +152,19 @@ export function buildStreetTree(ctx: CityContext, x: number, z: number, salt: nu
   writeConnectedCells(world, cells, cellKey(ci - 1, g - 1, ck - 1));
 }
 
+/** |x| of the lamp line along both California St curbs. */
+const CALIFORNIA_LAMP_LINE_M = CALIFORNIA.roadHalfWidthM + 0.6;
+
 /**
- * Cast-iron lamp post (matte gunmetal), 5.2 m: stepped plinth, collared shaft with a ladder rest,
- * and a lantern that widens from its neck into a glass body under an overhanging cap.
+ * Cast-iron lamp post. The California St posts on the two upper blocks, seen close, are fine 4 cm
+ * details (`fine_lamps.ts`). The rest are 20 cm voxels, 5.2 m: stepped plinth, collared shaft with a
+ * ladder rest, and a lantern that widens from its neck into a glass body under an overhanging cap.
  */
 export function buildLampPost(ctx: CityContext, x: number, z: number): void {
+  if (z >= SEGMENTS.blockB[0] && Math.abs(Math.abs(x) - CALIFORNIA_LAMP_LINE_M) < 0.05) {
+    buildFineLampPost(ctx, x, z);
+    return;
+  }
   const { world } = ctx;
   const ci = cellX(x);
   const ck = cellZ(z);

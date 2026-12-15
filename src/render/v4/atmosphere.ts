@@ -1,14 +1,22 @@
+import type { Vec3 } from '../../shared/v4_protocol';
 import { FRAME_STRUCT } from './wgsl';
-import { FRAME } from './shader_constants';
+import { FRAME, f } from './shader_constants';
 
 // All atmospheric path lengths are in km. Local marine air and dust below
 // the camera use metres, like the voxel world. Tables are linear spectral RGB.
+const PLANET_RADIUS = 6360;
+const ATMOSPHERE_TOP = 80;
+const RAYLEIGH_SCATTERING: Vec3 = [0.005802, 0.013558, 0.033100];
+const OZONE_ABSORPTION: Vec3 = [0.000650, 0.001881, 0.000085];
+/** Radiometric scale and white balance, shared by the sky and wet specular. */
+const DAYLIGHT_SCALE: Vec3 = [37.5, 35.0, 32.5];
+
 const opticalModel = /* wgsl */ `
 ${FRAME_STRUCT.split('@group(1)')[0]}
-const PLANET = 6360.0;
-const TOP = 80.0;
-const RAYLEIGH = vec3<f32>(0.005802, 0.013558, 0.033100);
-const OZONE = vec3<f32>(0.000650, 0.001881, 0.000085);
+const PLANET = ${f(PLANET_RADIUS)};
+const TOP = ${f(ATMOSPHERE_TOP)};
+const RAYLEIGH = vec3<f32>(${RAYLEIGH_SCATTERING.join(', ')});
+const OZONE = vec3<f32>(${OZONE_ABSORPTION.join(', ')});
 fn altitude(h: f32, mu: f32, t: f32) -> f32 {
   let radius = PLANET + h;
   return max(0.0, sqrt(radius * radius + t * (t + 2.0 * radius * mu)) - PLANET);
@@ -93,8 +101,7 @@ fn skyView(@builtin(global_invocation_id) id: vec3<u32>) {
     trans *= stepT;
     last = t;
   }
-  // Radiometric scale and white balance are shared by the sky and wet specular.
-  let daylight = radiance * vec3<f32>(37.5, 35.0, 32.5);
+  let daylight = radiance * vec3<f32>(${DAYLIGHT_SCALE.join(', ')});
   let marine = frame.skyHorizon.rgb * exp(-mu * 4.5) * frame.skyZenith.w;
   let golden = smoothstep(0.0, 1.0, frame.prevCamPos.w);
   let halo = smoothstep(0.58, 0.96, cosAngle);
@@ -182,6 +189,150 @@ fn integrate(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 }
 `;
+
+// CPU evaluation of the three kernels above for the WebGL2 path, which has no
+// compute tables. Texels are built on demand with the same sizes and bilinear
+// filtering as the GPU tables, so both backends share one optical model.
+type Table = (u: number, v: number) => Vec3;
+
+function table(width: number, height: number, texel: (u: number, v: number) => Vec3): Table {
+  const cache = new Map<number, Vec3>();
+  const fetch = (x: number, y: number): Vec3 => {
+    const i = Math.min(width - 1, Math.max(0, x)), j = Math.min(height - 1, Math.max(0, y));
+    let value = cache.get(j * width + i);
+    if (!value) cache.set(j * width + i, value = texel((i + 0.5) / width, (j + 0.5) / height));
+    return value;
+  };
+  return (u, v) => {
+    const x = u * width - 0.5, y = v * height - 0.5, i = Math.floor(x), j = Math.floor(y), a = x - i, b = y - j;
+    const corners = [fetch(i, j), fetch(i + 1, j), fetch(i, j + 1), fetch(i + 1, j + 1)];
+    return [0, 1, 2].map((k) => (corners[0][k] * (1 - a) + corners[1][k] * a) * (1 - b)
+      + (corners[2][k] * (1 - a) + corners[3][k] * a) * b) as Vec3;
+  };
+}
+
+function altitudeAt(h: number, mu: number, t: number): number {
+  const radius = PLANET_RADIUS + h;
+  return Math.max(0, Math.sqrt(radius * radius + t * (t + 2 * radius * mu)) - PLANET_RADIUS);
+}
+
+function pathLengthAt(h: number, mu: number): number {
+  const projection = (PLANET_RADIUS + h) * mu;
+  return Math.sqrt(projection * projection + (ATMOSPHERE_TOP - h) * (2 * PLANET_RADIUS + ATMOSPHERE_TOP + h)) - projection;
+}
+
+/** Radiance toward the viewer, split so that the two phase functions can be applied per pixel. */
+export interface SkyRadianceTerms {
+  /** Multiplies the Rayleigh phase function. */
+  rayleigh: Vec3;
+  /** Multiplies the aerosol (Mie) phase function. */
+  aerosol: Vec3;
+  /** Higher-order scattering, independent of the view azimuth. */
+  isotropic: Vec3;
+}
+
+export function skyModel(scattering: readonly number[], sunElevation: number) {
+  const [rayleighScale, aerosolDensity, , ozoneScale] = scattering;
+  const rayleigh = (h: number, k: number): number => RAYLEIGH_SCATTERING[k] * rayleighScale * Math.exp(-h / 8);
+  const aerosol = (h: number): number => aerosolDensity * Math.exp(-h / 1.2);
+  const lookup = (source: Table, h: number, mu: number) =>
+    source(Math.sqrt(Math.min(1, Math.max(0, mu))), Math.sqrt(Math.min(1, Math.max(0, h / ATMOSPHERE_TOP))));
+
+  const transmittance = table(128, 32, (u, v) => {
+    const h = ATMOSPHERE_TOP * v * v, mu = u * u, length = pathLengthAt(h, mu);
+    let red = 0, green = 0, blue = 0;
+    for (let i = 1, last = 0; i <= 32; i++) {
+      const t = i * i * (length / 1024), sample = altitudeAt(h, mu, (last + t) * 0.5);
+      const molecules = rayleighScale * Math.exp(-sample / 8), particles = aerosol(sample) * 1.1;
+      const ozone = ozoneScale * Math.max(0, 1 - Math.abs(sample - 25) / 15);
+      red += (RAYLEIGH_SCATTERING[0] * molecules + particles + OZONE_ABSORPTION[0] * ozone) * (t - last);
+      green += (RAYLEIGH_SCATTERING[1] * molecules + particles + OZONE_ABSORPTION[1] * ozone) * (t - last);
+      blue += (RAYLEIGH_SCATTERING[2] * molecules + particles + OZONE_ABSORPTION[2] * ozone) * (t - last);
+      last = t;
+    }
+    return [Math.exp(-red), Math.exp(-green), Math.exp(-blue)];
+  });
+  const multiple = table(32, 32, (u, v) => {
+    const h = ATMOSPHERE_TOP * v * v, mu = u * u;
+    const albedo: Vec3 = [0, 0, 0];
+    for (let i = 0; i < 12; i++) {
+      const t = lookup(transmittance, h, (i + 0.5) / 12);
+      for (let k = 0; k < 3; k++) albedo[k] += 1 - t[k];
+    }
+    const key = lookup(transmittance, h, mu);
+    return albedo.map((a, k) => {
+      const bounded = Math.min(0.9, Math.max(0, a / 12 * 0.75 + 0.07 * rayleighScale * Math.exp(-h / 6)));
+      return (key[k] * (0.5 + 0.5 * mu) + 0.10) * bounded / (4 * Math.PI * (1 - bounded));
+    }) as Vec3;
+  });
+
+  return {
+    /** Higher-order radiance at street level, used as the ambient source of the air volume. */
+    groundMultipleScattering: lookup(multiple, 0, sunElevation),
+    radiance(mu: number): SkyRadianceTerms {
+      const result: SkyRadianceTerms = { rayleigh: [0, 0, 0], aerosol: [0, 0, 0], isotropic: [0, 0, 0] };
+      const trans: Vec3 = [1, 1, 1];
+      const length = pathLengthAt(0.02, mu);
+      for (let i = 1, last = 0; i <= 20; i++) {
+        const t = i * i * length / 400;
+        const h = altitudeAt(0.02, mu, (last + t) * 0.5);
+        const direct = lookup(transmittance, h, sunElevation), diffuse = lookup(multiple, h, sunElevation);
+        const m = aerosol(h), ozone = ozoneScale * Math.max(0, 1 - Math.abs(h - 25) / 15);
+        for (let k = 0; k < 3; k++) {
+          const r = rayleigh(h, k), ext = Math.max(r + m * 1.1 + OZONE_ABSORPTION[k] * ozone, 1e-6);
+          const step = Math.exp(-ext * (t - last)), weight = trans[k] * (1 - step) / ext * DAYLIGHT_SCALE[k];
+          result.rayleigh[k] += weight * direct[k] * r;
+          result.aerosol[k] += weight * direct[k] * m;
+          result.isotropic[k] += weight * diffuse[k] * (r + m);
+          trans[k] *= step;
+        }
+        last = t;
+      }
+      return result;
+    },
+  };
+}
+
+/** Elevation parameter of the fit: resolves the steep change just above the horizon. */
+export const SKY_FIT_HORIZON = 0.07;
+
+function solveLinearSystem(matrix: number[][], vector: number[]): number[] {
+  const n = vector.length, rows = matrix.map((row, i) => [...row, vector[i]]);
+  for (let c = 0; c < n; c++) {
+    let pivot = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(rows[r][c]) > Math.abs(rows[pivot][c])) pivot = r;
+    [rows[c], rows[pivot]] = [rows[pivot], rows[c]];
+    for (let r = 0; r < n; r++) {
+      if (r === c) continue;
+      const factor = rows[r][c] / rows[c][c];
+      for (let k = c; k <= n; k++) rows[r][k] -= factor * rows[c][k];
+    }
+  }
+  return rows.map((row, i) => row[n] / row[i]);
+}
+
+/**
+ * Least-squares quartics in SKY_FIT_HORIZON / (SKY_FIT_HORIZON + mu) for each radiance term.
+ * Each term is five RGB coefficients, constant first.
+ */
+export function fitSkyRadiance(scattering: readonly number[], sunElevation: number) {
+  const model = skyModel(scattering, sunElevation);
+  const nodes = Array.from({ length: 16 }, (_, i) => {
+    const mu = (0.5 - 0.5 * Math.cos(Math.PI * (i + 0.5) / 16)) ** 2;
+    return { x: SKY_FIT_HORIZON / (SKY_FIT_HORIZON + mu), value: model.radiance(mu) };
+  });
+  const powers = [0, 1, 2, 3, 4];
+  const normal = powers.map((i) => powers.map((j) => nodes.reduce((sum, node) => sum + node.x ** (i + j), 0)));
+  const fit = (term: keyof SkyRadianceTerms): Vec3[] => {
+    const channels = [0, 1, 2].map((k) => solveLinearSystem(normal,
+      powers.map((i) => nodes.reduce((sum, node) => sum + node.x ** i * node.value[term][k], 0))));
+    return powers.map((i) => [channels[0][i], channels[1][i], channels[2][i]] as Vec3);
+  };
+  return {
+    rayleigh: fit('rayleigh'), aerosol: fit('aerosol'), isotropic: fit('isotropic'),
+    groundMultipleScattering: model.groundMultipleScattering,
+  };
+}
 
 type AtmosphereStage = 'transmission' | 'multiscatter' | 'skyView' | 'integrate';
 interface Pass { label: AtmosphereStage; pipeline: GPUComputePipeline; group: GPUBindGroup; width: number; height: number }

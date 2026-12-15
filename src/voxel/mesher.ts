@@ -6,6 +6,7 @@
  *   word0 = x | y << 10 | z << 19 | normalId << 29        (voxel-corner coordinates, y < 512)
  *   word1 = voxelByte | ao << 8 | road grade (per mille) << 10 | signed vertical millimetres << 20
  * normalId: 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z.
+ * Entity volume meshes (meshVolume) instead carry a signed seven-bit normal in bits 10-30 of word1.
  */
 import {
   WORLD_ORIGIN,

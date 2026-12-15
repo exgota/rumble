@@ -25,6 +25,9 @@
 //   --source-root <path>    serve an archived revision for a controlled comparison
 //   --exercise-lifecycle    repeat edits, change size and verify mesh catch-up
 //   --compare <directory>   render a reference, baseline and current comparison board
+//   --architecture          write architecture_closeups.png: facade and lantern crops against VisDev 1
+//                           (and the --compare baseline) from the captured shot 1
+//   --fine-edit             cut the fine facade and lamp volumes outside all timing, check what changed
 //   --verify-mesh           compare all final live meshes and occupancy against a full synchronous rebuild
 //   --generate-city         compare against the procedural city instead of the bundled stream
 //   --quality <name>        desktop-ultra | laptop-high | mobile-webgl2
@@ -32,7 +35,7 @@
 //   --scale <fraction>      internal pixels per output pixel along each axis
 //   --profile-frames <n>    independent pass timing replays (default 24, 0 for live timestamps only)
 //   --width/--height <n>    output resolution, defaults to 1280 by 720
-import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { spawn } from 'node:child_process';
@@ -42,6 +45,7 @@ import { fileURLToPath } from 'node:url';
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const { chromium } = await import(path.join(repoRoot, 'node_modules/playwright/index.mjs'));
 const { createServer } = await import(path.join(repoRoot, 'node_modules/vite/dist/node/index.js'));
+const { auditFineEdits, captureCloseUpSheet, countFineVolumes } = await import(path.join(repoRoot, 'qa/architecture_audit.mjs'));
 
 function parseArgs(argv) {
   const o = { scene: 'sf', backend: '', shots: null, out: path.join(repoRoot, 'artifacts/v4_proof'), board: path.join(repoRoot, 'artifacts/v4_voxel_proof_board.jpg'), settle: 0, perfFrames: 240, width: 1280, height: 720, profile: 24, scale: null, motion: false, dynamic: false, target: null, quality: '' };
@@ -61,6 +65,8 @@ function parseArgs(argv) {
     else if (a === '--exercise-lifecycle') { o.lifecycle = true; o.verifyMesh = true; }
     else if (a === '--compare') o.compare = path.resolve(next());
     else if (a === '--verify-mesh') o.verifyMesh = true;
+    else if (a === '--architecture') o.architecture = true;
+    else if (a === '--fine-edit') o.fineEdit = true;
     else if (a === '--generate-city') o.generate = true;
     else if (a === '--quality') o.quality = next();
     else if (a === '--dynamic') o.dynamic = true;
@@ -75,6 +81,10 @@ function parseArgs(argv) {
     else throw new Error(`unknown argument ${a}`);
   }
   if (o.backend && !['webgpu', 'webgl2'].includes(o.backend)) throw new Error('Expected --backend webgpu or webgl2');
+  if ((o.architecture || o.fineEdit) && o.scene !== 'sf') throw new Error('--architecture and --fine-edit require the sf scene');
+  if (o.architecture && o.shots && !o.shots.some((name) => name.startsWith('shot1_'))) throw new Error('--architecture requires shot 1');
+  if (o.architecture && o.compare && !existsSync(path.join(o.compare, 'shot1_upper_california_golden.png')))
+    throw new Error('--architecture found no shot 1 in the --compare directory');
   return o;
 }
 
@@ -301,6 +311,12 @@ for (const mode of modes) {
   log(mode, { peakStep, coolHighlights, movie });
 }
 
+const fineVolumes = opts.architecture ? await countFineVolumes(page) : undefined;
+// Opt-in and outside every timed section. It edits the live world, so it runs before the mesh audit,
+// which then covers the edited world too.
+const fineEdit = opts.fineEdit ? await auditFineEdits(page, { outputDirectory: opts.out, settleFrames: opts.settle || 96 }) : undefined;
+if (fineEdit) log('fine edit audit', fineEdit.failures.length ? { failures: fineEdit.failures } : 'passed');
+
 // Deliberately outside timed frames. Compare the actual live world after edits
 // against fresh meshing and occupancy generation, including the edges of holes.
 const meshVerification = opts.verifyMesh ? await page.evaluate(async () => {
@@ -444,6 +460,32 @@ if (opts.compare) {
     writeFileSync(path.join(opts.out, destination), Buffer.from(proof, 'base64'));
   }
 }
+let architecture;
+if (opts.architecture) {
+  const hero = results.find((shot) => shot.name.startsWith('shot1_'));
+  const backendName = (kind) => kind === 'webgpu' ? 'WebGPU' : kind === 'webgl2' ? 'WebGL2' : 'backend not recorded';
+  const baselineMetrics = opts.compare && path.join(opts.compare, 'metrics.json');
+  const baselineBackend = baselineMetrics && existsSync(baselineMetrics) ? JSON.parse(readFileSync(baselineMetrics, 'utf8')).backend : undefined;
+  architecture = await captureCloseUpSheet(sheetPage, {
+    header: `RUMBLE v4 architecture close-ups   /   current backend ${backendName(meta.backend)}`,
+    sources: [
+      { label: 'VisDev 1 reference', note: 'concept art', file: path.join(repoRoot, 'research/visdev/visdev_1_sf_establishing.jpg') },
+      ...(opts.compare ? [{ label: `Baseline ${path.relative(repoRoot, opts.compare)}`, note: backendName(baselineBackend), file: path.join(opts.compare, hero.name + '.png') }] : []),
+      { label: `Current ${backendName(meta.backend)}`, note: `${hero.stats.internalSize.join(' × ')} internal, ${hero.stats.outputSize.join(' × ')} output`, file: hero.file },
+    ],
+    footer: `Same frame rectangle in each row. Unfiltered nearest-neighbour enlargement, no sharpening. Fine volumes in the current world: ${fineVolumes.facade} facade, ${fineVolumes.lamp} lamp.`,
+    outputFile: path.join(opts.out, 'architecture_closeups.png'),
+  });
+  architecture.fineVolumes = fineVolumes;
+  log('architecture sheet', architecture.file);
+}
+if (fineEdit?.stills.length) {
+  const tiles = fineEdit.stills.filter((still) => !/_repeat$/.test(still.name))
+    .map((still, i) => ({ n: i + 1, title: still.title, data: `data:image/png;base64,${readFileSync(still.file).toString('base64')}` }));
+  const board = await renderBoard(tiles, `RUMBLE v4 fine edits   /   ${meta.backend}`,
+    fineEdit.failures.length ? `FAILED: ${fineEdit.failures[0]}` : 'All fine edit checks passed', 800);
+  writeFileSync(path.join(opts.out, 'fine_edit.jpg'), Buffer.from(board, 'base64'));
+}
 mkdirSync(path.dirname(opts.board), { recursive: true });
 writeFileSync(opts.board, Buffer.from(jpgBase64, 'base64'));
 log('board', opts.board);
@@ -476,6 +518,8 @@ const metrics = {
   shots: results.map(({ name, title, file, settleFrames, ms, info, timing, stats }) => ({ name, title, file, settleFrames, ms, info, timing, stats, chunkRebuildMs: stats.lastChunkRebuildMs, chunksRebuilt: stats.lastChunksRebuilt, occupancyUpdateMs: stats.lastOccupancyUpdateMs, occupancyChunks: stats.lastOccupancyChunks })),
   sequences,
   meshVerification,
+  architecture,
+  fineEdit,
   consoleErrors,
 };
 writeFileSync(path.join(opts.out, 'metrics.json'), JSON.stringify(metrics, null, 2));
@@ -483,4 +527,4 @@ log('metrics', path.join(opts.out, 'metrics.json'));
 await browser.close();
 await server.close();
 
-if (meshVerification?.errors || Object.values(sequences).some((sequence) => sequence.coolHighlights || sequence.samples.some((item) => item.luma < 1)) || consoleErrors.some((entry) => !entry.startsWith('warning:')) || meta.glowAudit.length || (opts.backend && opts.backend !== meta.backend)) process.exitCode = 1;
+if (fineEdit?.failures.length || meshVerification?.errors || Object.values(sequences).some((sequence) => sequence.coolHighlights || sequence.samples.some((item) => item.luma < 1)) || consoleErrors.some((entry) => !entry.startsWith('warning:')) || meta.glowAudit.length || (opts.backend && opts.backend !== meta.backend)) process.exitCode = 1;

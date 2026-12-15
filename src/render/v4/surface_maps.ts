@@ -1,7 +1,15 @@
 // The maps modulate the palette, so the voxel byte remains authoritative for
 // damage, material response and the rendered colour. See qa/pack_voxel_surfaces.mjs.
 export const SURFACE_WIDTH = 512;
-export const SURFACE_LAYERS = 5;
+export const SURFACE_LAYERS = 10;
+/** Array layers by content, with the width in metres that the scan covers. */
+export const SURFACE_LAYER = {
+  bark: { index: 5, metres: 1.5 },
+  leaf: { index: 6, metres: 0.1 },
+  granite: { index: 7, metres: 1.9 },
+  sandstone: { index: 8, metres: 1.5 },
+  plaster: { index: 9, metres: 1 },
+} as const;
 export const SURFACE_LEVELS = Math.log2(SURFACE_WIDTH) + 1;
 
 /** Relative luminance, two tangent-space normal components and roughness.

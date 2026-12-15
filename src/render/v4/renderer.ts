@@ -4,23 +4,26 @@
  *
  * Owns the GPU-facing mirrors of the voxel world (greedy-meshed region batches + occupancy
  * brickmap), oriented voxel entities (hero vehicles, ragdoll parts, viewmodels, detached islands),
- * cosmetic debris, blackbody explosion volumes, overhead wires and the seamless weather cycle.
+ * fine architectural volumes (static entities, see `architectural_geometry.ts`), cosmetic debris,
+ * blackbody explosion volumes, overhead wires and the seamless weather cycle.
  */
 import { VoxelMat, VOXEL_SIZE_M, type DynamicVoxelIslandDesc, type Quat, type Vec3, type VoxelCarveBeamOp, type VoxelCarveSphereOp } from '../../shared/v4_protocol';
 import { VOXEL_MATERIAL_MASK, assertWarmEmissivePalette, buildGpuPalette, materialSpec } from '../../voxel/materials';
-import type { HeroVoxelAsset } from '../../voxel/assets';
+import { carveArchitecturalDetails, settleArchitecturalDetails, type ArchitecturalDetail } from '../../voxel/architectural_detail';
 import type { CityStream } from '../../voxel/city_stream';
 import { MeshScheduler, type MeshQueueStats } from '../../voxel/mesh_scheduler';
-import { REGION_COUNT, WorldMeshCache, meshVolume } from '../../voxel/mesher';
+import { REGION_COUNT, WORDS_PER_QUAD, WorldMeshCache, meshVolume } from '../../voxel/mesher';
 import { VoxelOccupancyGrid } from '../../voxel/occupancy';
 import { VoxelVolume } from '../../voxel/sculpt';
 import { CHUNK_DIM, GRID_X, GRID_Y, GRID_Z, WORLD_ORIGIN, VoxelWorld, chunkCoordsOf } from '../../voxel/world';
-import { carveBeam, carveSphere, type VoxelCarveResultEx } from '../../voxel/carve';
+import { carveBeam, carveSphere, type RemovedVoxelSample, type VoxelCarveResultEx } from '../../voxel/carve';
 import { mulberry32 } from '../../voxel/noise';
 import type { WireSpan } from '../../voxel/city_layout';
 import { RAIL_TERMINUS_Z } from '../../voxel/city_ground';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend, type RenderBackendKind } from './backend';
+import { findVolumeChange, meshBrick, partitionIntoBricks, reachesBrick, type CellBox } from './architectural_geometry';
 import {
+  ENTITY_FLAG_ARCHITECTURAL,
   ENTITY_FLAG_CASTS,
   ENTITY_FLAG_HIDDEN,
   ENTITY_FLAG_VIEWMODEL,
@@ -56,6 +59,7 @@ import { VFX_GLOW_COLORS, weatherAt, type WeatherState } from './weather';
 import { QUALITY_PRESETS, ResolutionController, type QualityPreset, type QualitySettings } from './quality';
 import { EntityBins } from './entity_bins';
 import { Canopy } from './canopy';
+import type { FragmentPose } from '../../voxel/structural_damage';
 import type { GpuTiming } from './gpu_timing';
 import { loadSurfaceMaps } from './surface_maps';
 import { WebGpuBackend } from './webgpu_backend';
@@ -90,11 +94,29 @@ export interface VoxelEntityOptions {
   ballistic?: boolean;
 }
 
-interface SharedGeometry {
+interface MeshBatch {
   meshId: number;
+  quads: number;
+  /** The cells covered, for a brick of a fine architectural volume. */
+  cells?: CellBox;
+}
+
+interface SharedGeometry {
+  /** Raster meshes drawn with the entity's row: one for a prop, one per brick for architecture. */
+  batches: MeshBatch[];
   heapOffset: number;
   heapBytes: number;
   references: number;
+  /** Solid cells, tracked for fine architectural volumes only. */
+  solidVoxels?: number;
+}
+
+interface ArchitecturalPlacement {
+  /** Entity table row, computed once because the volume never moves. */
+  row: Float32Array;
+  min: Vec3;
+  max: Vec3;
+  draws: Array<{ batch: MeshBatch; min: Vec3; max: Vec3; draw: FrameSubmission['entityDraws'][number] }>;
 }
 
 interface EntityRecord {
@@ -108,6 +130,7 @@ interface EntityRecord {
   velocity: Vec3;
   angularVelocity: Vec3;
   ballistic: boolean;
+  architecture?: ArchitecturalPlacement;
   /** Viewmodel: camera-space offset. */
   previousModel?: Mat4;
   previousFrame?: number;
@@ -127,6 +150,8 @@ interface DebrisParticle {
   previousPose?: Float32Array;
   detailThreshold?: number;
   ember?: number;
+  /** Share of gravity cancelled by hot rising air. */
+  lift?: number;
 }
 
 interface ExplosionInstance {
@@ -171,6 +196,13 @@ export interface RendererStats {
   shadowRedraws: number;
   casterRedraws: number;
   irradiance: { pending: number; lastUpdate: number; updated: number } | null;
+  /** Attached fine architectural volumes, with their solid cells and raster quads. */
+  fineVolumes: number;
+  fineVoxels: number;
+  fineQuads: number;
+  /** Main-thread time spent priming, meshing and copying the fine volumes of this world. */
+  initialArchitectureMs: number;
+  /** Table rows in use, including one per fine architectural volume. */
   entities: number;
   /** Visible entities that did not fit the MAX_ENTITIES table this frame (farthest first). */
   entitiesOverBudget: number;
@@ -206,9 +238,11 @@ export class RumbleV4Renderer {
   private readonly geometry = new Map<VoxelVolume, SharedGeometry>();
   private heap = new Uint8Array(1024 * 1024);
   private heapUsed = 0;
-  private heapDirtyStart = Number.POSITIVE_INFINITY;
-  private heapDirtyEnd = 0;
+  /** Byte ranges of the heap still to upload. */
+  private readonly heapDirty: Array<[number, number]> = [];
   private heapReallocated = true;
+  /** Entity id of each attached fine architectural volume. */
+  private readonly architecture = new Map<ArchitecturalDetail, number>();
   private readonly debris: DebrisParticle[] = [];
   private readonly explosions: ExplosionInstance[] = [];
   private readonly smokeCarves: Array<{ a: Vec3; b: Vec3; radius: number; strength: number }> = [];
@@ -254,6 +288,7 @@ export class RumbleV4Renderer {
     initialOccupancyMs: 0,
     visibleRegions: 0,
     entitiesOverBudget: 0,
+    initialArchitectureMs: 0,
   };
   private readonly viewmodelIds = new Set<number>();
 
@@ -337,6 +372,8 @@ export class RumbleV4Renderer {
 
   private attachWorld(world: VoxelWorld): void {
     this.scheduler?.dispose();
+    this.clearArchitecture();
+    this.statsState.initialArchitectureMs = 0;
     this.meshes = new WorldMeshCache(this.backend.kind === 'webgl2');
     this.world = world;
     this.scheduler = new MeshScheduler(world, (updates) => {
@@ -364,6 +401,7 @@ export class RumbleV4Renderer {
     this.canopy.refresh(this.meshes);
     this.backend.uploadWorld(this.meshes);
     this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
+    this.loadArchitecture();
     this.resetHistoryNext = true;
   }
 
@@ -385,6 +423,7 @@ export class RumbleV4Renderer {
     this.canopy.refresh(this.meshes);
     this.backend.uploadWorld(this.meshes);
     this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
+    this.loadArchitecture();
     onSpawnReady?.();
 
     const remaining = await city.remaining;
@@ -396,6 +435,8 @@ export class RumbleV4Renderer {
     this.statsState.initialMeshMs += performance.now() - start;
     this.canopy.refresh(this.meshes);
     this.backend.uploadWorld(this.meshes);
+    // Volumes that arrived with the later packet, or changed while it downloaded.
+    this.loadArchitecture();
     this.sunInvalid = true;
     this.shadowRect = null;
     this.resetHistoryNext = true;
@@ -405,27 +446,32 @@ export class RumbleV4Renderer {
    * guard covers the PCF footprint. All casters overlapping this rectangle are
    * redrawn, including unchanged occluders in front of and behind the edit. */
   private invalidateSun(dirty: number[]): void {
+    const size = CHUNK_DIM * VOXEL_SIZE_M;
+    for (const id of dirty) {
+      const [cx, cy, cz] = chunkCoordsOf(id);
+      const min: Vec3 = [WORLD_ORIGIN[0] + cx * size, WORLD_ORIGIN[1] + cy * size, WORLD_ORIGIN[2] + cz * size];
+      this.invalidateSunBox(min, [min[0] + size, min[1] + size, min[2] + size]);
+    }
+  }
+
+  private invalidateSunBox(min: Vec3, max: Vec3): void {
     if (this.sunInvalid && !this.shadowRect) return;
     const m = this.frame.subarray(FRAME.sunViewProj, FRAME.sunViewProj + 16);
     const half = SHADOW_MAP_SIZE * 0.5;
-    const size = CHUNK_DIM * VOXEL_SIZE_M;
-    const span = (row: number) => (Math.abs(m[row]) + Math.abs(m[row + 4]) + Math.abs(m[row + 8])) * (size * 0.5 + 0.13) * half + 2;
+    const x = (max[0] - min[0]) * 0.5 + 0.13, y = (max[1] - min[1]) * 0.5 + 0.13, z = (max[2] - min[2]) * 0.5 + 0.13;
+    const span = (row: number) => (Math.abs(m[row]) * x + Math.abs(m[row + 4]) * y + Math.abs(m[row + 8]) * z) * half + 2;
     const rx = span(0), ry = span(1);
     let x0 = SHADOW_MAP_SIZE, y0 = SHADOW_MAP_SIZE, x1 = 0, y1 = 0;
     if (this.shadowRect) {
-      const [x, y, w, h] = this.shadowRect;
-      x0 = x; y0 = y; x1 = x + w; y1 = y + h;
+      const [left, bottom, width, height] = this.shadowRect;
+      x0 = left; y0 = bottom; x1 = left + width; y1 = bottom + height;
     }
-    for (const id of dirty) {
-      const [cx, cy, cz] = chunkCoordsOf(id);
-      const center: Vec3 = [WORLD_ORIGIN[0] + (cx + 0.5) * size, WORLD_ORIGIN[1] + (cy + 0.5) * size, WORLD_ORIGIN[2] + (cz + 0.5) * size];
-      const projected = transformPoint(m, center);
-      const x = (projected[0] + 1) * half, y = (projected[1] + 1) * half;
-      x0 = Math.max(0, Math.min(x0, Math.floor(x - rx)));
-      y0 = Math.max(0, Math.min(y0, Math.floor(y - ry)));
-      x1 = Math.min(SHADOW_MAP_SIZE, Math.max(x1, Math.ceil(x + rx)));
-      y1 = Math.min(SHADOW_MAP_SIZE, Math.max(y1, Math.ceil(y + ry)));
-    }
+    const projected = transformPoint(m, [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5]);
+    const u = (projected[0] + 1) * half, v = (projected[1] + 1) * half;
+    x0 = Math.max(0, Math.min(x0, Math.floor(u - rx)));
+    y0 = Math.max(0, Math.min(y0, Math.floor(v - ry)));
+    x1 = Math.min(SHADOW_MAP_SIZE, Math.max(x1, Math.ceil(u + rx)));
+    y1 = Math.min(SHADOW_MAP_SIZE, Math.max(y1, Math.ceil(v + ry)));
     if (x1 <= x0 || y1 <= y0) return;
     this.shadowRect = [x0, y0, x1 - x0, y1 - y0];
     this.sunInvalid = true;
@@ -444,6 +490,9 @@ export class RumbleV4Renderer {
     this.resolution.worldChanged(this.frameIndex);
     const start = performance.now();
     this.scheduler!.enqueue(dirty, this.camPos);
+    // Edits that bypass the carve ops can still cut fine pieces loose.
+    const loose = settleArchitecturalDetails(this.world);
+    if (loose.changed.length) this.syncArchitecturalDetails(loose.changed);
     const meshMs = performance.now() - start;
     const occStats = this.occupancy.updateChunks(this.world, dirty);
     this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
@@ -461,10 +510,22 @@ export class RumbleV4Renderer {
   blast(
     op: VoxelCarveSphereOp | VoxelCarveBeamOp,
     effects: { fireball?: boolean; debrisEnergy?: number; islandImpulse?: number } = {},
-  ): VoxelCarveResultEx & { meshMs: number; occupancyMs: number; islandEntityIds: number[]; islandEntityVoxels: number[] } {
+  ): VoxelCarveResultEx & {
+    meshMs: number; occupancyMs: number; islandEntityIds: number[]; islandEntityVoxels: number[];
+    /** Fine cells removed (not part of `voxelsRemoved`). Their carve time is in `ms` and their
+     * main-thread re-mesh and copy time in `meshMs`. */
+    fineRemoved: number; fineCarveMs: number; fineMeshMs: number;
+  } {
     if (!this.world) throw new Error('setWorld first');
     const result = op.kind === 'sphere' ? carveSphere(this.world, op) : carveBeam(this.world, op);
+    // After the 20 cm carve, so fine pieces that lost their support go with this op.
+    const fineStart = performance.now();
+    const fine = carveArchitecturalDetails(this.world, op);
+    const fineCarveMs = performance.now() - fineStart;
     const sync = this.syncWorld();
+    const fineMeshStart = performance.now();
+    if (fine.changed.length) this.syncArchitecturalDetails(fine.changed);
+    const fineMeshMs = performance.now() - fineMeshStart;
     const center: Vec3 = op.kind === 'sphere' ? op.center : scale(add(op.start, op.end), 0.5);
     const radius = op.radiusM;
     const energy = effects.debrisEnergy ?? 9;
@@ -474,8 +535,8 @@ export class RumbleV4Renderer {
     // even when a sequence of structural edits has filled the rubble budget.
     const spawnLimit = Math.min(Math.floor(0.82 * this.settings.debris), this.debris.length + Math.max(24, Math.round(this.settings.debris * 0.25 * fraction * fraction)));
     const random = mulberry32(((op as VoxelCarveSphereOp).seed ?? 7) * 7919 + this.frameIndex);
-    for (const sample of result.removedSamples) {
-      if (this.debris.length >= spawnLimit) break;
+    const spawn = (sample: RemovedVoxelSample, cellM: number) => {
+      if (this.debris.length >= spawnLimit) return;
       const dir = normalize(add(sub(sample.position, center), [0, radius * 0.6, 0]));
       const speed = energy * (0.4 + random() * 0.9);
       this.debris.push({
@@ -483,11 +544,19 @@ export class RumbleV4Renderer {
         v: add(scale(dir, speed), [(random() - 0.5) * 2, random() * 3, (random() - 0.5) * 2]),
         q: quatFromAxisAngle([random(), random(), random()], random() * 6),
         w: [(random() - 0.5) * 14, (random() - 0.5) * 14, (random() - 0.5) * 14],
-        size: VOXEL_SIZE_M * (0.25 + random() ** 1.45 * 0.77),
+        size: cellM * (0.25 + random() ** 1.45 * 0.77),
         mat: sample.material,
         life: 8 + random() * 4,
         resting: false,
       });
+    };
+    const fineCellAt = (p: Vec3) => fine.changed.find(({ origin, volume }) =>
+      [volume.sx, volume.sy, volume.sz].every((cells, axis) => p[axis] >= origin[axis] && p[axis] < origin[axis] + cells * volume.voxelSizeM))
+      ?.volume.voxelSizeM ?? VOXEL_SIZE_M;
+    // Alternate, so both scales get a share of the particle budget.
+    for (let i = 0; i < result.removedSamples.length || i < fine.samples.length; i++) {
+      if (i < result.removedSamples.length) spawn(result.removedSamples[i], VOXEL_SIZE_M);
+      if (i < fine.samples.length) spawn(fine.samples[i], fineCellAt(fine.samples[i].position));
     }
     const impulse = effects.islandImpulse ?? 6;
     const islandEntityIds: number[] = [];
@@ -505,7 +574,13 @@ export class RumbleV4Renderer {
       }));
     }
     if (effects.fireball !== false) this.spawnExplosion(center, radius * 1.6, { seed: (op as VoxelCarveSphereOp).seed ?? 7 });
-    return { ...result, meshMs: sync.meshMs, occupancyMs: sync.occupancyMs, islandEntityIds, islandEntityVoxels };
+    return {
+      ...result,
+      ms: result.ms + fineCarveMs,
+      removedSamples: fine.samples.length ? [...result.removedSamples, ...fine.samples] : result.removedSamples,
+      meshMs: sync.meshMs + fineMeshMs, occupancyMs: sync.occupancyMs, islandEntityIds, islandEntityVoxels,
+      fineRemoved: fine.removed, fineCarveMs, fineMeshMs,
+    };
   }
 
   /**
@@ -547,27 +622,51 @@ export class RumbleV4Renderer {
   // ---------------------------------------------------------------- entities
 
   private allocateHeap(bytes: number): number {
-    const aligned = (this.heapUsed + 3) & ~3;
-    if (aligned + bytes > this.heap.length) {
-      // Compact live entities into a (possibly larger) heap.
-      let live = 0;
-      for (const e of this.geometry.values()) live += (e.heapBytes + 3) & ~3;
-      let capacity = this.heap.length;
-      while (live + bytes > capacity * 0.75) capacity *= 2;
-      const next = new Uint8Array(capacity);
-      let cursor = 0;
-      for (const e of this.geometry.values()) {
-        next.set(this.heap.subarray(e.heapOffset, e.heapOffset + e.heapBytes), cursor);
-        e.heapOffset = cursor;
-        cursor = (cursor + e.heapBytes + 3) & ~3;
-      }
-      this.heap = next;
-      this.heapUsed = cursor;
-      this.heapReallocated = true;
-      return this.allocateHeap(bytes);
+    if (((this.heapUsed + 3) & ~3) + bytes > this.heap.length) this.compactHeap(bytes);
+    const offset = (this.heapUsed + 3) & ~3;
+    this.heapUsed = offset + bytes;
+    return offset;
+  }
+
+  /** Move the live volumes into a new heap with room for `extra` more bytes. The headroom is small:
+   * fine architecture puts megabytes here and the GPU buffer is as large as this copy. */
+  private compactHeap(extra: number): void {
+    let needed = extra;
+    for (const e of this.geometry.values()) needed += (e.heapBytes + 3) & ~3;
+    const mebibyte = 1 << 20;
+    const next = new Uint8Array(Math.ceil((needed + Math.max(mebibyte, needed / 8)) / mebibyte) * mebibyte);
+    let cursor = 0;
+    for (const e of this.geometry.values()) {
+      next.set(this.heap.subarray(e.heapOffset, e.heapOffset + e.heapBytes), cursor);
+      e.heapOffset = cursor;
+      cursor = (cursor + e.heapBytes + 3) & ~3;
     }
-    this.heapUsed = aligned + bytes;
-    return aligned;
+    this.heap = next;
+    this.heapUsed = cursor;
+    this.heapReallocated = true;
+  }
+
+  private markHeapDirty(start: number, end: number): void {
+    const near = this.heapDirty.find((range) => start <= range[1] + 4096 && end >= range[0] - 4096);
+    if (near) {
+      near[0] = Math.min(near[0], start);
+      near[1] = Math.max(near[1], end);
+    } else this.heapDirty.push([start, end]);
+  }
+
+  private createGeometry(volume: VoxelVolume, batches: MeshBatch[]): SharedGeometry {
+    const bytes = volume.data.length;
+    const offset = this.allocateHeap(bytes);
+    this.heap.set(volume.data, offset);
+    this.markHeapDirty(offset, offset + bytes);
+    const geometry: SharedGeometry = { batches, heapOffset: offset, heapBytes: bytes, references: 0 };
+    this.geometry.set(volume, geometry);
+    return geometry;
+  }
+
+  private uploadBatch(batch: MeshBatch, words: Uint32Array): void {
+    batch.quads = words.length / WORDS_PER_QUAD;
+    this.backend.setEntityMesh(batch.meshId, words);
   }
 
   addVoxelEntity(volume: VoxelVolume, options: VoxelEntityOptions = {}): number {
@@ -576,14 +675,9 @@ export class RumbleV4Renderer {
     // volume. Their transforms differ, but only one mesh and voxel copy is needed.
     let geometry = this.geometry.get(volume);
     if (!geometry) {
-      const bytes = volume.data.length;
-      const offset = this.allocateHeap(bytes);
-      this.heap.set(volume.data, offset);
-      this.heapDirtyStart = Math.min(this.heapDirtyStart, offset);
-      this.heapDirtyEnd = Math.max(this.heapDirtyEnd, offset + bytes);
-      geometry = { meshId: this.nextMeshId++, heapOffset: offset, heapBytes: bytes, references: 0 };
-      this.geometry.set(volume, geometry);
-      this.backend.setEntityMesh(geometry.meshId, meshVolume(volume));
+      const batch: MeshBatch = { meshId: this.nextMeshId++, quads: 0 };
+      geometry = this.createGeometry(volume, [batch]);
+      this.uploadBatch(batch, meshVolume(volume));
     }
     geometry.references++;
     let flags = 0;
@@ -642,7 +736,7 @@ export class RumbleV4Renderer {
     const e = this.entities.get(id);
     if (!e) return;
     if (--e.geometry.references === 0) {
-      this.backend.deleteEntityMesh(e.geometry.meshId);
+      for (const batch of e.geometry.batches) this.backend.deleteEntityMesh(batch.meshId);
       this.geometry.delete(e.volume);
     }
     this.entities.delete(id);
@@ -651,18 +745,110 @@ export class RumbleV4Renderer {
 
   /** First-person viewmodel: camera-space offset (x right, y up, z back) and rotation. */
   setViewmodel(volume: VoxelVolume | null, pivot: Vec3 = [0, 0, 0], cameraOffset: Vec3 = [0.3, -0.28, -0.62],
-    cameraRotation: Quat = [0, 0, 0, 1], hands?: HeroVoxelAsset): void {
+    cameraRotation: Quat = [0, 0, 0, 1]): void {
     for (const id of this.viewmodelIds) this.removeEntity(id);
     if (!volume) return;
-    const attach = (shape: VoxelVolume, origin: Vec3) => {
-      const id = this.addVoxelEntity(shape, { pivot: origin, viewmodel: true });
+    const id = this.addVoxelEntity(volume, { pivot, viewmodel: true });
+    const e = this.entities.get(id)!;
+    e.viewOffset = cameraOffset;
+    e.viewRotation = cameraRotation;
+    this.viewmodelIds.add(id);
+  }
+
+  // ---------------------------------------------------------------- fine architecture
+
+  /** Publish fine architecture: drop volumes that left the world, re-mesh and re-upload the
+   * `changed` ones and attach new ones. blast() and syncWorld() call it; call it after editing
+   * detail cells any other way. */
+  syncArchitecturalDetails(changed: readonly ArchitecturalDetail[] = this.world?.architecturalDetails ?? []): void {
+    if (!this.world) return;
+    const details = this.world.architecturalDetails;
+    const present = new Set(details);
+    for (const [detail, id] of this.architecture) {
       const e = this.entities.get(id)!;
-      e.viewOffset = cameraOffset;
-      e.viewRotation = cameraRotation;
-      this.viewmodelIds.add(id);
-    };
-    attach(volume, pivot);
-    if (hands) attach(hands.volume, hands.pivot);
+      if (present.has(detail) && e.volume === detail.volume) continue;
+      this.invalidateSunBox(e.architecture!.min, e.architecture!.max);
+      this.removeEntity(id);
+      this.architecture.delete(detail);
+    }
+    for (const volume of new Set(changed.map((detail) => detail.volume))) this.refreshArchitecture(volume);
+    const arrivals = details.filter((detail) => !this.architecture.has(detail));
+    // Size the heap once for all arrivals, not volume by volume.
+    let incoming = 0;
+    for (const volume of new Set(arrivals.map((detail) => detail.volume))) {
+      if (!this.geometry.has(volume)) incoming += (volume.data.length + 3) & ~3;
+    }
+    if (((this.heapUsed + 3) & ~3) + incoming > this.heap.length) this.compactHeap(incoming);
+    for (const detail of arrivals) this.attachArchitecture(detail);
+  }
+
+  /** Start support tracking (dropping anything that already lost it), then publish every volume. */
+  private loadArchitecture(): void {
+    const start = performance.now();
+    settleArchitecturalDetails(this.world!);
+    this.syncArchitecturalDetails();
+    this.statsState.initialArchitectureMs += performance.now() - start;
+  }
+
+  private attachArchitecture(detail: ArchitecturalDetail): void {
+    const { volume, origin } = detail;
+    let geometry = this.geometry.get(volume);
+    if (!geometry) {
+      const bricks = partitionIntoBricks(volume).map((cells) => ({ meshId: this.nextMeshId++, quads: 0, cells }));
+      geometry = this.createGeometry(volume, bricks);
+      geometry.solidVoxels = volume.solidCount;
+      for (const brick of bricks) this.uploadBatch(brick, meshBrick(volume, brick.cells));
+    }
+    geometry.references++;
+    const flags = ENTITY_FLAG_CASTS | ENTITY_FLAG_ARCHITECTURAL;
+    const [min, max] = cellBounds(detail, { min: [0, 0, 0], max: [volume.sx, volume.sy, volume.sz] });
+    const model = fromRotationTranslationScale([0, 0, 0, 1], origin, volume.voxelSizeM);
+    const row = new Float32Array(ENTITY_FLOATS);
+    row.set(invert(new Float32Array(16), model));
+    row.set(model, 16);
+    new Uint32Array(row.buffer, 32 * 4, 3).set([volume.sx, volume.sy, volume.sz]);
+    row.set([...min, flags], 36);
+    row.set([...max, volume.voxelSizeM], 40);
+    row.set(model, 44);
+    const draws = geometry.batches.map((batch) => {
+      const [low, high] = cellBounds(detail, batch.cells!);
+      return { batch, min: low, max: high, draw: { meshId: batch.meshId, tableIndex: 0, castsShadowMap: false, visible: false, staticShadowMap: true } };
+    });
+    const id = this.nextEntityId++;
+    this.entities.set(id, {
+      id, volume, geometry, flags, pivot: [0, 0, 0], position: origin, rotation: [0, 0, 0, 1],
+      velocity: [0, 0, 0], angularVelocity: [0, 0, 0], ballistic: false, architecture: { row, min, max, draws },
+    });
+    this.architecture.set(detail, id);
+    this.invalidateSunBox(min, max);
+    this.resetHistoryNext = true;
+  }
+
+  /** Copy the cells that differ from the GPU's and re-mesh the bricks they reach. */
+  private refreshArchitecture(volume: VoxelVolume): void {
+    const geometry = this.geometry.get(volume);
+    if (geometry?.solidVoxels === undefined) return;
+    const mirror = this.heap.subarray(geometry.heapOffset, geometry.heapOffset + geometry.heapBytes);
+    const change = findVolumeChange(volume, mirror);
+    if (!change) return;
+    mirror.set(volume.data.subarray(change.first, change.end), change.first);
+    this.markHeapDirty(geometry.heapOffset + change.first, geometry.heapOffset + change.end);
+    geometry.solidVoxels += change.solidDelta;
+    for (const batch of geometry.batches) {
+      if (reachesBrick(change.box, batch.cells!)) this.uploadBatch(batch, meshBrick(volume, batch.cells!));
+    }
+    // The transform is unchanged, but the cached sun depth under these cells is stale.
+    for (const [detail, id] of this.architecture) {
+      if (this.entities.get(id)!.volume === volume) this.invalidateSunBox(...cellBounds(detail, change.box));
+    }
+    this.resolution.worldChanged(this.frameIndex);
+  }
+
+  private clearArchitecture(): void {
+    if (!this.architecture.size) return;
+    for (const id of this.architecture.values()) this.removeEntity(id);
+    this.architecture.clear();
+    this.compactHeap(0);
   }
 
   // ---------------------------------------------------------------- effects
@@ -688,17 +874,49 @@ export class RumbleV4Renderer {
     const count = Math.min(capacity, Math.floor(Math.min(145, 13 * radiusM * radiusM) * Math.min(1, 26 / distance)));
     for (let i = 0; i < count; i++) {
       const azimuth = random() * 2 * Math.PI;
-      const vertical = random() * 1.82 - 0.84;
+      const vertical = random() * 1.5 - 0.52;
       const radial = Math.sqrt(Math.max(0, 1 - vertical * vertical));
       const axis: Vec3 = [radial * Math.cos(azimuth), vertical, radial * Math.sin(azimuth)];
-      const velocity = scale(axis, (1.5 + random() * 3.3) * radiusM);
+      // Sparks leave radially, then the hot column carries them upward.
+      const velocity = add(scale(axis, (1.4 + random() * 3.2) * radiusM), [0, random() * random() * 3.6 * radiusM, 0]);
+      const direction = normalize(velocity);
       this.debris.push({
         p: add(center, scale(axis, radiusM * (0.12 + random() * 0.72))),
-        v: velocity, w: [0, 0, 0], q: normalizeQuat([axis[2], 0, -axis[0], 1 + axis[1]]),
-        size: 0.018 + random() * 0.041, mat: VoxelMat.EmberAmber, ember: 0.42 + random() * 0.58,
-        life: 0.58 + random() * 0.91, resting: false, detailThreshold: 0,
+        v: velocity, w: [0, 0, 0], q: normalizeQuat([direction[2], 0, -direction[0], 1 + direction[1]]),
+        size: 0.022 + random() ** 2 * 0.058, mat: VoxelMat.EmberAmber, ember: 0.03 + random() ** 3 * 0.24,
+        life: 0.7 + random() * 1.2, resting: false, detailThreshold: 0, lift: 0.72,
       });
     }
+  }
+
+  /**
+   * Posed chips, boards and embers: set dressing with explicit placement, outside any simulation
+   * claim. Resting pieces stay where placed; the others continue under the cosmetic ballistic step.
+   * They take priority over older chips within the particle budget, which are thinned evenly, and
+   * leave `reserve` slots free. Returns the number accepted.
+   */
+  spawnFragments(fragments: readonly FragmentPose[], reserve = 0): number {
+    const capacity = Math.max(0, this.settings.debris - reserve);
+    const accepted = Math.min(capacity, fragments.length);
+    const keep = capacity - accepted;
+    if (this.debris.length > keep) {
+      const older = this.debris.splice(0);
+      for (let i = 0; i < keep; i++) this.debris.push(older[Math.floor((i * older.length) / keep)]);
+    }
+    const added: DebrisParticle[] = [];
+    for (let i = 0; i < accepted; i++) {
+      // An even stride keeps every part of the arrangement when the budget is small.
+      const f = fragments[Math.floor((i * fragments.length) / accepted)];
+      added.push({
+        p: [...f.position] as Vec3, v: [...f.velocity] as Vec3, q: f.rotation,
+        w: f.resting || f.ember ? [0, 0, 0] : [f.velocity[2] * 0.9, 1.5, -f.velocity[0] * 0.9],
+        size: f.size, mat: f.material, life: f.life, resting: f.resting,
+        detailThreshold: f.ember ? 0 : (i * 0.618034) % 1,
+        ember: f.ember, lift: f.ember ? 0.72 : 0,
+      });
+    }
+    this.debris.unshift(...added);
+    return accepted;
   }
 
   /**
@@ -821,7 +1039,7 @@ export class RumbleV4Renderer {
         continue;
       }
       if (d.resting) continue;
-      d.v[1] += GRAVITY * dt;
+      d.v[1] += GRAVITY * (1 - (d.lift ?? 0)) * dt;
       d.v = scale(d.v, 1 - 0.35 * dt);
       if (d.ember) {
         const direction = normalize(d.v);
@@ -1005,14 +1223,31 @@ export class RumbleV4Renderer {
     // Table rows are a fixed budget: the viewmodel first, then the nearest entities. Anything past
     // MAX_ENTITIES is reported in stats().entitiesOverBudget rather than dropped silently.
     const candidates: EntityRecord[] = [];
-    for (const e of this.entities.values()) if (!(e.flags & ENTITY_FLAG_HIDDEN)) candidates.push(e);
+    // A fully destroyed fine volume needs no row.
+    for (const e of this.entities.values()) if (!(e.flags & ENTITY_FLAG_HIDDEN) && e.geometry.solidVoxels !== 0) candidates.push(e);
     if (candidates.length > MAX_ENTITIES) {
-      const key = (e: EntityRecord) => (e.viewOffset ? -1 : (e.position[0] - this.camPos[0]) ** 2 + (e.position[1] - this.camPos[1]) ** 2 + (e.position[2] - this.camPos[2]) ** 2);
+      // The viewmodel, then fine architecture (a house front must not drop out), then the nearest.
+      const key = (e: EntityRecord) => (e.viewOffset ? -2 : e.architecture ? -1 : (e.position[0] - this.camPos[0]) ** 2 + (e.position[1] - this.camPos[1]) ** 2 + (e.position[2] - this.camPos[2]) ** 2);
       candidates.sort((a, b) => key(a) - key(b));
     }
     this.statsState.entitiesOverBudget = Math.max(0, candidates.length - MAX_ENTITIES);
     for (const e of candidates) {
       if (row >= MAX_ENTITIES) break;
+      const fixed = e.architecture;
+      if (fixed) {
+        const base = row * ENTITY_FLOATS;
+        f32.set(fixed.row, base);
+        u32[base + 35] = e.geometry.heapOffset;
+        this.bins.insert(row, fixed.min, fixed.max);
+        for (const item of fixed.draws) {
+          if (!item.batch.quads) continue;
+          item.draw.tableIndex = row;
+          item.draw.visible = this.inView(viewProj, item.min, item.max);
+          draws.push(item.draw);
+        }
+        row++;
+        continue;
+      }
       let model: Mat4;
       if (e.viewOffset) {
         const local = fromRotationTranslationScale(e.viewRotation ?? [0, 0, 0, 1], e.viewOffset, e.volume.voxelSizeM);
@@ -1050,18 +1285,19 @@ export class RumbleV4Renderer {
       f32.set([...min, e.flags], base + 36);
       f32.set([...max, e.volume.voxelSizeM], base + 40);
       if ((e.flags & ENTITY_FLAG_CASTS) !== 0) this.bins.insert(row, min, max);
-      draws.push({ meshId: e.geometry.meshId, tableIndex: row, castsShadowMap: (e.flags & ENTITY_FLAG_CASTS) !== 0, visible: this.inView(viewProj, min, max) });
+      const visible = this.inView(viewProj, min, max);
+      for (const batch of e.geometry.batches) {
+        if (batch.quads) draws.push({ meshId: batch.meshId, tableIndex: row, castsShadowMap: (e.flags & ENTITY_FLAG_CASTS) !== 0, visible });
+      }
       row++;
     }
     this.frame[FRAME.frameInfo + 1] = row;
     this.frame.set(this.bins.minimum, FRAME.entityMin);
     this.frame.set(this.bins.maximum, FRAME.entityMax);
-    if (this.heapDirtyEnd > 0 || this.heapReallocated) {
-      this.backend.uploadEntityHeap(this.heap, this.heapDirtyStart === Infinity ? 0 : this.heapDirtyStart, this.heapDirtyEnd, this.heapReallocated);
-      this.heapDirtyStart = Number.POSITIVE_INFINITY;
-      this.heapDirtyEnd = 0;
-      this.heapReallocated = false;
-    }
+    if (this.heapReallocated) this.backend.uploadEntityHeap(this.heap, 0, this.heap.length, true);
+    else for (const [start, end] of this.heapDirty) this.backend.uploadEntityHeap(this.heap, start, end, false);
+    this.heapDirty.length = 0;
+    this.heapReallocated = false;
     // Debris
     const D = this.debrisData;
     const count = Math.min(this.debris.length, this.settings.debris);
@@ -1135,6 +1371,12 @@ export class RumbleV4Renderer {
   }
 
   stats(): RendererStats {
+    let fineVoxels = 0, fineQuads = 0;
+    for (const id of this.architecture.values()) {
+      const { geometry } = this.entities.get(id)!;
+      fineVoxels += geometry.solidVoxels!;
+      for (const batch of geometry.batches) fineQuads += batch.quads;
+    }
     return {
       backend: this.backend.kind,
       backendDescription: this.backend.description,
@@ -1165,6 +1407,10 @@ export class RumbleV4Renderer {
       irradiance: this.backend.irradiance ? {
         pending: this.backend.irradiance.pending, lastUpdate: this.backend.irradiance.lastUpdate, updated: this.backend.irradiance.updated,
       } : null,
+      fineVolumes: this.architecture.size,
+      fineVoxels,
+      fineQuads,
+      initialArchitectureMs: this.statsState.initialArchitectureMs,
       entities: this.entities.size,
       entitiesOverBudget: this.statsState.entitiesOverBudget,
       debris: this.debris.length,
@@ -1176,6 +1422,7 @@ export class RumbleV4Renderer {
   dispose(): void {
     this.scheduler?.dispose();
     this.scheduler = undefined;
+    this.clearArchitecture();
     this.backend.dispose();
   }
 
@@ -1183,6 +1430,12 @@ export class RumbleV4Renderer {
   static materialName(mat: number): string {
     return materialSpec(mat).name;
   }
+}
+
+/** World box of a range of fine cells. */
+function cellBounds({ origin, volume }: ArchitecturalDetail, cells: CellBox): [Vec3, Vec3] {
+  const at = (cell: Vec3) => cell.map((index, axis) => origin[axis] + index * volume.voxelSizeM) as Vec3;
+  return [at(cells.min), at(cells.max)];
 }
 
 function normalizeQuat(q: Quat): Quat {
