@@ -101,9 +101,11 @@ export interface MatchResult {
   rivalScore: number;
   /** Extra scoreboard rows beneath the score. */
   rows: [label: string, you: string | number, rival: string | number][];
+  /** Players who must vote for the rematch: 2 in 1v1, 4 in 2v2. */
+  seats?: number;
 }
 
-/** VICTORY or DEFEAT with a one-click rematch that counts both players in. */
+/** VICTORY or DEFEAT with a one-click rematch that counts every seat in. */
 export function matchEnd(host: HTMLElement, events: { onRematch: () => void; onLobby: () => void }) {
   const { root, find } = layer(
     host,
@@ -117,16 +119,17 @@ export function matchEnd(host: HTMLElement, events: { onRematch: () => void; onL
   const rematch = find<HTMLButtonElement>('.rematch');
   let requested = false;
   let ready = 0;
+  let seats = 2;
 
   function renderButton() {
-    rematch.textContent = `REMATCH ${ready}/2`;
+    rematch.textContent = `REMATCH ${ready}/${seats}`;
     rematch.disabled = requested;
   }
 
   rematch.onclick = () => {
     if (requested) return;
     requested = true;
-    ready = Math.min(2, ready + 1);
+    ready = Math.min(seats, ready + 1);
     renderButton();
     events.onRematch();
   };
@@ -136,6 +139,7 @@ export function matchEnd(host: HTMLElement, events: { onRematch: () => void; onL
     open(result: MatchResult) {
       requested = false;
       ready = 0;
+      seats = result.seats ?? 2;
       root.hidden = false;
       root.classList.toggle('defeat', !result.victory);
       write(find('h2'), result.victory ? 'VICTORY' : 'DEFEAT');
@@ -145,9 +149,9 @@ export function matchEnd(host: HTMLElement, events: { onRematch: () => void; onL
         .join('');
       renderButton();
     },
-    /** The opponent accepted the rematch. */
-    addReady() {
-      ready = Math.min(2, ready + 1);
+    /** Other players accepted the rematch. */
+    addReady(count = 1) {
+      ready = Math.min(seats, ready + count);
       renderButton();
     },
     close() {

@@ -96,8 +96,11 @@ export async function startGameClient(host: HTMLElement) {
   /** The online match this client is seated in, if any; null offline, in Solo and against the bot. */
   let net: NetworkMatch | null = null;
   let matchServer: MatchServer | null = null;
+  /** The online match the current simulation was built for. The room seats a queued player before
+   * that simulation exists, and the menu's Solo simulation has only seat 0. */
+  let seatedIn: NetworkMatch | null = null;
   /** This client's simulation index: its room seat online, 0 offline. */
-  const self = () => net?.seat ?? 0;
+  const self = () => seatedIn?.seat ?? 0;
   const presenter = new CityPresenter(renderer, city.assets, (x, z) => simulation?.groundHeightAt(x, z) ?? SAN_FRANCISCO_TERRAIN.elevationAt(x, z));
   const effects = new WorldEffects(renderer, simulationCity.store, presenter);
   const ordnance = new Ordnance(renderer);
@@ -107,6 +110,7 @@ export async function startGameClient(host: HTMLElement) {
   async function createSimulation(mode: V4MatchMode, network: NetworkMatch | null = null) {
     simulation?.dispose();
     simulation = null;
+    seatedIn = network;
     effects.clear();
     simulation = network
       ? await V4Simulation.create({ seed: network.seed, mode, city: simulationCity, roster: network.simulationRoster(), botsEnabled: false })
@@ -296,7 +300,7 @@ export async function startGameClient(host: HTMLElement) {
     const network = match === '1V1' || match === '2V2' ? net : null;
     if (!network) dropNetwork();
     const mode: V4MatchMode = network ? network.mode : match === 'SOLO' ? 'solo' : match === '2V2' ? '2v2' : '1v1';
-    if (network || simulation?.mode !== mode) await createSimulation(mode, network);
+    if (network || seatedIn || simulation?.mode !== mode) await createSimulation(mode, network);
     stage = 'drop';
     cutStarted = performance.now();
     cutCompleted = cutSwitched = 0;
@@ -631,12 +635,14 @@ export async function startGameClient(host: HTMLElement) {
           ['DEATHS', state.stats.deaths, rival.deaths],
           ['DAMAGE', Math.round(state.stats.damageDealt), Math.round(rival.damageDealt)],
         ],
+        seats: simulation!.players.length,
       });
     }
     if (rematchIn >= 0 && (rematchIn -= seconds) < 0) {
       if (net) net.requestRematch();
       else {
-        endScreen.addReady();
+        // Offline every other seat is a bot, and bots always accept.
+        endScreen.addReady(simulation!.players.length - 1);
         simulation!.requestRematch(0);
       }
     }

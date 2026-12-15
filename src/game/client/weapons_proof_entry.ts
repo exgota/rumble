@@ -19,6 +19,7 @@ import { rotateByQuat } from '../../voxel/assets_weapon_viewmodels';
 import { sampleArchitecturalDetails } from '../../voxel/architectural_detail';
 import { loadSanFranciscoCity } from '../../voxel/city_stream';
 import { SAN_FRANCISCO_TERRAIN } from '../city/san_francisco_city';
+import { openings, point } from '../../voxel/city_survey';
 import { composeViewmodelParts } from './first_person';
 import { lookRotation, Ordnance } from './ordnance';
 import { SceneMeshes } from './scene_meshes';
@@ -72,10 +73,13 @@ async function main() {
   const meshes = new SceneMeshes(renderer);
   const ordnance = new Ordnance(renderer);
   const world = city.world;
-  // The street spot: on California Street above the crossing.
-  const spotX = 1.1, spotZ = 26;
+  // The street spot: in Bell Exchange's west opening, a north-south street lined with facades.
+  const westOpening = openings.find((opening) => opening.name === 'west')!;
+  const [spotX, , spotZ] = point(westOpening.x, 0, westOpening.z + 10);
+  const [, , openingNorthZ] = point(westOpening.x, 0, westOpening.z - westOpening.half);
+  const [, , openingSouthZ] = point(westOpening.x, 0, westOpening.z + westOpening.half);
 
-  // Fine architectural detail volumes along this stretch of California Street.
+  // Fine architectural detail volumes along this street.
   const nearbyDetails = world.architecturalDetails.filter(({ volume, origin }) =>
     origin[0] < spotX + 30 && origin[0] + volume.sx * volume.voxelSizeM > spotX - 30);
 
@@ -109,7 +113,7 @@ async function main() {
   function flatWall(): { center: Vec3; normal: Vec3; spread: number } {
     let best: { center: Vec3; normal: Vec3; spread: number } | null = null;
     for (const side of [1, -1] as const)
-      for (let z = -108; z <= 76; z += 0.8) {
+      for (let z = openingNorthZ; z <= openingSouthZ; z += 0.8) {
         const base = ground(spotX, z);
         const depths: number[] = [];
         for (let du = -1.4; du <= 1.41; du += 0.7)
@@ -127,11 +131,12 @@ async function main() {
     return best;
   }
 
-  // The street spot: on California Street above the crossing, looking downhill.
+  // The street spot, looking north up the opening.
   const eye: Vec3 = [spotX, ground(spotX, spotZ) + 1.62, spotZ];
-  const street: Camera = { position: eye, target: [spotX - 0.4, ground(spotX, -14) + 1.9, -14], fov: 68 };
+  const lookZ = spotZ - 40;
+  const street: Camera = { position: eye, target: [spotX - 0.4, ground(spotX, lookZ) + 1.9, lookZ], fov: 68 };
   // A facade on the camera's right, for the C4, the portal and the cutter.
-  const facadeZ = 14;
+  const facadeZ = spotZ - 12;
   const facadeEye: Vec3 = [spotX, ground(spotX, facadeZ) + 1.5, facadeZ];
   const { point: facade, normal: facadeNormal } = facadeFrom(facadeEye);
 

@@ -172,7 +172,7 @@ try {
         const positions = [];
         const start = performance.now();
         const sample = () => {
-          positions.push([...window.rumble.simulation().snapshot().players[1].position]);
+          positions.push([...window.rumble.simulation().snapshot().players[1].position, performance.now()]);
           if (performance.now() - start < 2200) requestAnimationFrame(sample);
           else resolve(positions);
         };
@@ -184,13 +184,24 @@ try {
   await tabB.waitForTimeout(1500);
   await tabB.keyboard.up('KeyW');
   const positions = await track;
-  const steps = positions.slice(1).map((position, index) => Math.hypot(position[0] - positions[index][0], position[2] - positions[index][2]));
+  // Headless frames are uneven (two tabs share one GPU), so a jump is judged per second of
+  // elapsed time, not per frame: a long frame moves the dummy further without a jump in speed.
+  const steps = positions.slice(1).map((position, index) => ({
+    distance: Math.hypot(position[0] - positions[index][0], position[2] - positions[index][2]),
+    seconds: (position[3] - positions[index][3]) / 1000,
+  }));
   const moved = Math.hypot(positions.at(-1)[0] - positions[0][0], positions.at(-1)[2] - positions[0][2]);
-  const moving = steps.filter((step) => step > 0.005).sort((a, b) => a - b);
-  const median = moving[Math.floor(moving.length / 2)] ?? 0;
-  const largest = moving.at(-1) ?? 0;
+  const moving = steps.filter((step) => step.distance > 0.005 && step.seconds > 0);
+  const speeds = moving.map((step) => step.distance / step.seconds).sort((a, b) => a - b);
+  const median = speeds[Math.floor(speeds.length / 2)] ?? 0;
+  const largest = speeds.at(-1) ?? 0;
+  const longestFrameMs = Math.max(...steps.map((step) => step.seconds * 1000));
   check('tab A sees tab B walk (Hybrid III dummy driven by snapshots)', moved > 2, `${moved.toFixed(2)} m over ${positions.length} frames`);
-  check('the remote walk is smooth: no frame jumps beyond 3x the median step', moving.length > 10 && largest <= Math.max(3 * median, 0.12), `median ${median.toFixed(3)} m, largest ${largest.toFixed(3)} m`);
+  check(
+    'the remote walk is smooth: no frame jumps beyond 3x the median speed',
+    moving.length > 10 && largest <= Math.max(3 * median, 7.2),
+    `median ${median.toFixed(2)} m/s, largest ${largest.toFixed(2)} m/s, longest frame ${longestFrameMs.toFixed(1)} ms`
+  );
 
   // Face each other for the proof frames.
   const posA = await tabA.evaluate(() => [...window.rumble.simulation().players[0].mover.position]);
@@ -240,15 +251,53 @@ try {
   // ------------------------------------------------------------------ rocket KO, scores, death cam swap
   const eyeA = await tabA.evaluate(() => window.rumble.simulation().snapshot().players[0].eye);
   const yawA = await tabA.evaluate(() => window.rumble.controls.yaw);
-  await tabB.evaluate(
+  const runUp = await tabB.evaluate(
     ([eye, yaw]) => {
       const sim = window.rumble.simulation();
-      const x = eye[0] - Math.sin(yaw) * 9,
-        z = eye[2] - Math.cos(yaw) * 9;
-      sim.placePlayer(1, [x, sim.groundHeightAt(x, z) + 0.02, z], yaw + Math.PI);
+      const feetA = sim.groundHeightAt(eye[0], eye[2]);
+      // Bell Exchange blocks are close-set: turn from A's aim until 9 m of street is in clear view.
+      for (let turn = 0; turn < 24; turn++) {
+        const heading = yaw + (turn % 2 ? 1 : -1) * Math.ceil(turn / 2) * (Math.PI / 12);
+        const x = eye[0] - Math.sin(heading) * 9,
+          z = eye[2] - Math.cos(heading) * 9;
+        const ground = sim.groundHeightAt(x, z);
+        if (Math.abs(ground - feetA) > 1.2) continue;
+        const chest = [x, ground + 1.1, z];
+        const span = [chest[0] - eye[0], chest[1] - eye[1], chest[2] - eye[2]];
+        const length = Math.hypot(...span);
+        const direction = span.map((v) => v / length);
+        if (sim.field.raycast(eye, direction, length)) continue;
+        let aboveStreet = true;
+        for (let t = 0.1; t < 1; t += 0.1) {
+          const px = eye[0] + span[0] * t,
+            pz = eye[2] + span[2] * t;
+          if (eye[1] + span[1] * t < sim.groundHeightAt(px, pz) + 0.3) aboveStreet = false;
+        }
+        if (!aboveStreet) continue;
+        return { turn, position: [x, ground, z], yaw: heading + Math.PI, from: [...sim.players[1].mover.position] };
+      }
+      return null;
     },
     [eyeA, yawA]
   );
+  if (!runUp) throw new Error('no clear 9 m line of fire from tab A');
+  // The room snaps back any move faster than 90 m/s (plus 4 m), and Bell Exchange's opening pads sit
+  // about 50 m apart, so tab B glides to the run-up in 3 m steps every 100 ms instead of one jump.
+  const glide = Math.max(1, Math.ceil(Math.hypot(runUp.position[0] - runUp.from[0], runUp.position[2] - runUp.from[2]) / 3));
+  for (let step = 1; step <= glide; step++) {
+    await tabB.evaluate(
+      ([from, to, yaw, t]) => {
+        const sim = window.rumble.simulation();
+        const x = from[0] + (to[0] - from[0]) * t,
+          z = from[2] + (to[2] - from[2]) * t;
+        sim.placePlayer(1, [x, (t < 1 ? Math.max(from[1], to[1]) + 0.6 : sim.groundHeightAt(x, z)) + 0.02, z], yaw);
+      },
+      [runUp.from, runUp.position, runUp.yaw, step / glide]
+    );
+    await tabB.waitForTimeout(100);
+  }
+  const settled = await tabB.evaluate(() => window.rumble.simulation().players[1].mover.position);
+  const placedOff = Math.hypot(settled[0] - runUp.position[0], settled[2] - runUp.position[2]);
   let rockets = 0;
   for (; rockets < 6; rockets++) {
     if (!(await tabB.evaluate(() => window.rumble.simulation().players[1].alive))) break;
@@ -263,7 +312,7 @@ try {
     await tabA.waitForTimeout(900);
   }
   const koSeen = await reached(tabB, () => window.rumble.state().death, 4000);
-  check('rocket hits validated by the room knock out tab B', koSeen, `${rockets} rockets`);
+  check('rocket hits validated by the room knock out tab B', koSeen, `${rockets} rockets, run-up turn ${runUp.turn}, ${placedOff.toFixed(2)} m from the run-up spot`);
   const scoresSynced = (await reached(tabA, () => window.rumble.state().online.scores[0] === 1, 4000)) && (await reached(tabB, () => window.rumble.state().online.scores[0] === 1, 4000));
   const hudA = await tabA.evaluate(() => window.rumble.simulation().hud(0));
   const hudB = await tabB.evaluate(() => window.rumble.simulation().hud(1));
