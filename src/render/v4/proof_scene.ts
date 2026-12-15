@@ -286,6 +286,7 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
     for (let i = 0; i < 4; i++) { r.render(); await r.finish(); }
     const frameMs: number[] = [];
     const submitMs: number[] = [];
+    const scales: number[] = [];
     const cutT0 = performance.now();
     let cuts = 0;
     let cutVoxels = 0;
@@ -300,6 +301,7 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
       submitMs.push(performance.now() - start);
       await r.finish();
       frameMs.push(performance.now() - start);
+      scales.push(r.stats().resolutionScale);
     };
     const cut = async (a: Vec3, b: Vec3, impulse = 2) => {
       const start = performance.now();
@@ -367,6 +369,7 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
     return {
       blastTimings: {
         blasts: meshMs.length,
+        scales,
         frameMsP50: pct(frameMs, 0.5),
         frameMsP95: pct(frameMs, 0.95),
         frameMsP99: pct(frameMs, 0.99),

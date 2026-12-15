@@ -20,6 +20,8 @@ export interface FrameSubmission {
   /** Region indices for the sun shadow map pass. */
   shadowRegions: number[];
   redrawSun: boolean;
+  /** Bottom-left origin, in shadow texels. Null for full light changes. */
+  shadowRect: [number, number, number, number] | null;
   redrawCasters: boolean;
   /** Debris instances: DEBRIS_FLOATS per particle. */
   debris: Float32Array;

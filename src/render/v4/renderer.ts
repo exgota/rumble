@@ -11,7 +11,7 @@ import { VOXEL_MATERIAL_MASK, assertWarmEmissivePalette, buildGpuPalette, materi
 import { REGION_COUNT, WorldMeshCache, meshVolume } from '../../voxel/mesher';
 import { VoxelOccupancyGrid } from '../../voxel/occupancy';
 import { VoxelVolume } from '../../voxel/sculpt';
-import { GRID_X, GRID_Y, GRID_Z, WORLD_ORIGIN, VoxelWorld } from '../../voxel/world';
+import { CHUNK_DIM, GRID_X, GRID_Y, GRID_Z, WORLD_ORIGIN, VoxelWorld, chunkCoordsOf } from '../../voxel/world';
 import { carveBeam, carveSphere, type VoxelCarveResultEx } from '../../voxel/carve';
 import { mulberry32 } from '../../voxel/noise';
 import type { WireSpan } from '../../voxel/city_layout';
@@ -27,6 +27,7 @@ import {
   MAX_EXPLOSIONS,
   MAX_SMOKE_CARVES,
   SHADOW_MAP_HALF_EXTENT_M,
+  SHADOW_MAP_SIZE,
 } from './shader_constants';
 import {
   add,
@@ -48,6 +49,7 @@ import {
   type Mat4,
 } from './math';
 import { VFX_GLOW_COLORS, weatherAt, type WeatherState } from './weather';
+import { QUALITY_PRESETS, ResolutionController, type QualityPreset, type QualitySettings } from './quality';
 import { EntityBins } from './entity_bins';
 import type { GpuTiming } from './gpu_timing';
 import { WebGpuBackend } from './webgpu_backend';
@@ -60,6 +62,10 @@ export interface RumbleV4RendererOptions {
   historyCap?: number;
   /** Per-axis internal resolution as a fraction of the output canvas. */
   scale?: number;
+  quality?: QualityPreset;
+  /** Defaults to adaptive resolution unless a fixed scale was supplied. */
+  dynamicResolution?: boolean;
+  targetFrameMs?: number;
   /** Optional, called once for each completed (non-disjoint) query set. */
   onGpuTiming?: (sample: GpuTiming) => void;
 }
@@ -143,6 +149,11 @@ export interface RendererStats {
   framesSubmitted: number;
   internalSize: [number, number];
   outputSize: [number, number];
+  quality: QualityPreset;
+  resolutionScale: number;
+  scaleChanges: number;
+  targetFrameMs: number;
+  dynamicResolution: boolean;
   shadowRedraws: number;
   casterRedraws: number;
   irradiance: { pending: number; lastUpdate: number; updated: number } | null;
@@ -196,11 +207,14 @@ export class RumbleV4Renderer {
   private frameIndex = 0;
   private timeSec = 0;
   private historyCap: number;
-  private resolutionScale: number;
+  readonly quality: QualityPreset;
+  private readonly settings: QualitySettings;
+  private readonly resolution: ResolutionController;
   private sampleIndex = 0;
   private sunRevision = 0;
   private casterRevision = 0;
   private sunInvalid = true;
+  private shadowRect: FrameSubmission['shadowRect'] = null;
   private shadowDirection: Vec3 | null = null;
   private readonly casterIds = new Uint32Array(MAX_ENTITIES);
   private casterCount = 0;
@@ -226,9 +240,15 @@ export class RumbleV4Renderer {
   private constructor(canvas: HTMLCanvasElement, backend: RenderBackend, options: RumbleV4RendererOptions) {
     this.canvas = canvas;
     this.backend = backend;
-    backend.timings.onSample = options.onGpuTiming;
+    this.quality = backend.kind === 'webgl2' ? 'mobile-webgl2' : options.quality ?? 'desktop-ultra';
+    this.settings = QUALITY_PRESETS[this.quality];
+    this.resolution = new ResolutionController(this.settings, options.dynamicResolution ?? options.scale === undefined,
+      options.targetFrameMs ?? this.settings.targetMs, canvas.height, options.scale);
+    backend.timings.onSample = (sample) => {
+      this.resolution.observe(sample, this.frameIndex);
+      options.onGpuTiming?.(sample);
+    };
     this.historyCap = options.historyCap ?? 48;
-    this.resolutionScale = Math.min(1, Math.max(0.4, options.scale ?? 1));
     assertWarmEmissivePalette(VFX_GLOW_COLORS as Array<{ name: string; rgb: [number, number, number] }>);
     backend.uploadPalette(buildGpuPalette());
     this.regionBounds = new Float32Array(REGION_COUNT * 6);
@@ -244,9 +264,11 @@ export class RumbleV4Renderer {
   /** Create a renderer: WebGPU (native WGSL) first, WebGL2 3D-texture DDA fallback otherwise. */
   static async create(canvas: HTMLCanvasElement, options: RumbleV4RendererOptions = {}): Promise<RumbleV4Renderer> {
     let backend: RenderBackend | null = null;
-    if (options.forceBackend !== 'webgl2') {
+    if (options.quality !== undefined && !Object.hasOwn(QUALITY_PRESETS, options.quality)) throw new Error('Unknown quality preset');
+    if (options.quality === 'mobile-webgl2' && options.forceBackend === 'webgpu') throw new Error('mobile-webgl2 requires WebGL2');
+    if (options.forceBackend !== 'webgl2' && options.quality !== 'mobile-webgl2') {
       try {
-        backend = await WebGpuBackend.create(canvas);
+        backend = await WebGpuBackend.create(canvas, QUALITY_PRESETS[options.quality ?? 'desktop-ultra']);
       } catch (error) {
         console.warn('[rumble-v4] WebGPU init failed, falling back to WebGL2:', error);
         backend = null;
@@ -274,15 +296,15 @@ export class RumbleV4Renderer {
   private resizeTargets(): void {
     const w = Math.max(1, this.canvas.width);
     const h = Math.max(1, this.canvas.height);
-    const width = Math.max(2, Math.round(w * this.resolutionScale * 0.5) * 2);
-    const height = Math.max(2, Math.round(h * this.resolutionScale * 0.5) * 2);
+    const width = Math.max(2, Math.round(w * this.resolution.scale * 0.5) * 2);
+    const height = Math.max(2, Math.round(h * this.resolution.scale * 0.5) * 2);
     if (w === this.outputWidth && h === this.outputHeight && width === this.internalWidth && height === this.internalHeight) return;
+    if (w !== this.outputWidth || h !== this.outputHeight) this.resetHistoryNext = true;
     this.outputWidth = w;
     this.outputHeight = h;
     this.internalWidth = width;
     this.internalHeight = height;
     this.backend.resize(width, height, w, h);
-    this.resetHistoryNext = true;
   }
 
   // ---------------------------------------------------------------- world
@@ -290,6 +312,7 @@ export class RumbleV4Renderer {
   setWorld(world: VoxelWorld): void {
     this.world = world;
     this.sunInvalid = true;
+    this.shadowRect = null;
     const t0 = performance.now();
     this.meshes.rebuildAll(world);
     const t1 = performance.now();
@@ -302,12 +325,42 @@ export class RumbleV4Renderer {
     this.resetHistoryNext = true;
   }
 
+  /** Union the projected bounds of edits since the previous frame. A two-texel
+   * guard covers the PCF footprint. All casters overlapping this rectangle are
+   * redrawn, including unchanged occluders in front of and behind the edit. */
+  private invalidateSun(dirty: number[]): void {
+    if (this.sunInvalid && !this.shadowRect) return;
+    const m = this.frame.subarray(FRAME.sunViewProj, FRAME.sunViewProj + 16);
+    const half = SHADOW_MAP_SIZE * 0.5;
+    const size = CHUNK_DIM * VOXEL_SIZE_M;
+    const span = (row: number) => (Math.abs(m[row]) + Math.abs(m[row + 4]) + Math.abs(m[row + 8])) * (size * 0.5 + 0.13) * half + 2;
+    const rx = span(0), ry = span(1);
+    let x0 = SHADOW_MAP_SIZE, y0 = SHADOW_MAP_SIZE, x1 = 0, y1 = 0;
+    if (this.shadowRect) {
+      const [x, y, w, h] = this.shadowRect;
+      x0 = x; y0 = y; x1 = x + w; y1 = y + h;
+    }
+    for (const id of dirty) {
+      const [cx, cy, cz] = chunkCoordsOf(id);
+      const center: Vec3 = [WORLD_ORIGIN[0] + (cx + 0.5) * size, WORLD_ORIGIN[1] + (cy + 0.5) * size, WORLD_ORIGIN[2] + (cz + 0.5) * size];
+      const projected = transformPoint(m, center);
+      const x = (projected[0] + 1) * half, y = (projected[1] + 1) * half;
+      x0 = Math.max(0, Math.min(x0, Math.floor(x - rx)));
+      y0 = Math.max(0, Math.min(y0, Math.floor(y - ry)));
+      x1 = Math.min(SHADOW_MAP_SIZE, Math.max(x1, Math.ceil(x + rx)));
+      y1 = Math.min(SHADOW_MAP_SIZE, Math.max(y1, Math.ceil(y + ry)));
+    }
+    if (x1 <= x0 || y1 <= y0) return;
+    this.shadowRect = [x0, y0, x1 - x0, y1 - y0];
+    this.sunInvalid = true;
+  }
+
   /** Re-mesh and re-upload every dirty chunk (call after any world mutation). */
   syncWorld(): { chunks: number; meshMs: number; occupancyMs: number } {
     if (!this.world) return { chunks: 0, meshMs: 0, occupancyMs: 0 };
     const dirty = this.world.takeDirtyChunks();
     if (dirty.length === 0) return { chunks: 0, meshMs: 0, occupancyMs: 0 };
-    this.sunInvalid = true;
+    this.invalidateSun(dirty);
     const meshStats = this.meshes.rebuild(this.world, dirty);
     const occStats = this.occupancy.updateChunks(this.world, dirty);
     this.backend.uploadWorld(this.meshes, dirty);
@@ -335,7 +388,7 @@ export class RumbleV4Renderer {
     const energy = effects.debrisEnergy ?? 9;
     const random = mulberry32(((op as VoxelCarveSphereOp).seed ?? 7) * 7919 + this.frameIndex);
     for (const sample of result.removedSamples) {
-      if (this.debris.length >= MAX_DEBRIS) break;
+      if (this.debris.length >= this.settings.debris) break;
       const dir = normalize(add(sub(sample.position, center), [0, radius * 0.6, 0]));
       const speed = energy * (0.4 + random() * 0.9);
       this.debris.push({
@@ -383,7 +436,7 @@ export class RumbleV4Renderer {
       for (let y = 0; y < dy; y++)
         for (let x = 0; x < dx; x++) {
           const m = island.voxels[x + dx * (y + dy * z)];
-          if (m === 0 || this.debris.length >= MAX_DEBRIS) continue;
+          if (m === 0 || this.debris.length >= this.settings.debris) continue;
           const p: Vec3 = [
             island.position[0] + (x + 0.5 - dx / 2) * vs,
             island.position[1] + (y + 0.5 - dy / 2) * vs,
@@ -708,6 +761,7 @@ export class RumbleV4Renderer {
     if (!this.shadowDirection || dot(this.shadowDirection, w.sunDir) < Math.cos(Math.PI / 1800)) {
       this.shadowDirection = w.sunDir;
       this.sunInvalid = true;
+      this.shadowRect = null;
     }
     if (this.sunInvalid) {
       const center = add(WORLD_ORIGIN, scale([GRID_X, GRID_Y, GRID_Z], VOXEL_SIZE_M * 0.5));
@@ -718,6 +772,9 @@ export class RumbleV4Renderer {
       const sunProj = orthographic(-extent, extent, -extent, extent, 1, 900);
       F.set(multiply(new Float32Array(16), sunProj, sunView), FRAME.sunViewProj);
     }
+    const [x, y, sw, sh] = this.shadowRect ?? [0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE];
+    const step = 2 / SHADOW_MAP_SIZE;
+    F.set([x * step - 1, y * step - 1, (x + sw) * step - 1, (y + sh) * step - 1], FRAME.sunFootprint);
     F.set(viewProj, FRAME.viewProj);
     F.set(invViewProj, FRAME.invViewProj);
     F.set(this.prevViewProj ?? viewProj, FRAME.prevViewProj);
@@ -729,6 +786,8 @@ export class RumbleV4Renderer {
     F.set([...w.skyHorizon, w.sunGlow], FRAME.skyHorizon);
     F.set([...w.fogColor, w.fogDensity], FRAME.fogColor);
     F.set(w.scattering, FRAME.scattering);
+    const tier = this.quality === 'desktop-ultra' ? 0 : this.quality === 'laptop-high' ? 1 : 2;
+    F.set([tier, this.settings.contactRays, this.settings.volumeSteps, this.resolution.scale], FRAME.quality);
     F.set([w.fogHeightFalloff, w.shaftStrength, w.giStrength, w.reflectionStrength], FRAME.fogParams);
     F.set([width, height, 1 / width, 1 / height], FRAME.resolution);
     F.set([w.grade.contrast, w.grade.saturation, w.grade.warmth, w.grade.vignette], FRAME.grade);
@@ -861,7 +920,7 @@ export class RumbleV4Renderer {
     }
     // Debris
     const D = this.debrisData;
-    const count = Math.min(this.debris.length, MAX_DEBRIS);
+    const count = Math.min(this.debris.length, this.settings.debris);
     for (let i = 0; i < count; i++) {
       const d = this.debris[i];
       const o = i * DEBRIS_FLOATS;
@@ -889,12 +948,14 @@ export class RumbleV4Renderer {
       visibleRegions: visible,
       shadowRegions,
       redrawSun: this.sunInvalid,
+      shadowRect: this.shadowRect,
       redrawCasters: castersChanged,
       debris: D,
       debrisCount: count,
       drawWires: this.wiresUploaded,
     });
     this.sunInvalid = false;
+    this.shadowRect = null;
     this.prevViewProj = viewProj;
     this.prevCamPos = [...this.camPos] as Vec3;
     this.frameIndex++;
@@ -938,6 +999,11 @@ export class RumbleV4Renderer {
       framesSubmitted: this.frameIndex,
       internalSize: [this.internalWidth, this.internalHeight],
       outputSize: [this.outputWidth, this.outputHeight],
+      quality: this.quality,
+      resolutionScale: this.resolution.scale,
+      scaleChanges: this.resolution.changes,
+      targetFrameMs: this.resolution.targetMs,
+      dynamicResolution: this.resolution.enabled,
       shadowRedraws: this.sunRevision,
       casterRedraws: this.casterRevision,
       irradiance: this.backend.irradiance ? {

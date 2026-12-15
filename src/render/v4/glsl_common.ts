@@ -67,6 +67,8 @@ layout(std140) uniform FrameBlock {
   vec4 jitter;
   vec4 outputSize;
   vec4 scattering;
+  vec4 quality;
+  vec4 sunFootprint;
   vec4 smokeCarves[${C.maxSmokeCarves * 2}];
 } frame;
 
@@ -414,13 +416,6 @@ TraceHit traceScene(vec3 ro, vec3 rd, float tMax, int maxIter, uint kind) {
   return best;
 }
 
-float sunVisibility(vec3 p, vec3 n, float offset) {
-  vec3 L = frame.sunDir.xyz;
-  if (dot(n, L) <= 0.0) return 0.0;
-  TraceHit h = traceScene(p + n * offset, L, 260.0, 320, RAY_SHADOW);
-  return h.hit ? 0.0 : 1.0;
-}
-
 // Radiance leaving a traced hit toward the ray origin (sun bounce with secondary visibility ray,
 // sky fill, warm emissives).
 vec3 hitRadiance(TraceHit h, vec3 ro, vec3 rd, int shadowIter) {
@@ -435,7 +430,11 @@ vec3 hitRadiance(TraceHit h, vec3 ro, vec3 rd, int shadowIter) {
       TraceHit s = traceScene(p + h.normal * 0.06, L, 160.0, shadowIter, RAY_SHADOW);
       lit = s.hit ? 0.0 : 1.0;
     } else {
-      lit = textureLod(uShadowMap, vec3(c.xy * 0.5 + 0.5, c.z - 0.00010), 0.0);
+      float ref = c.z - 0.00010;
+#if !DEPTH_ZERO_TO_ONE
+      ref = ref * 0.5 + 0.5;
+#endif
+      lit = textureLod(uShadowMap, vec3(c.xy * 0.5 + 0.5, ref), 0.0);
     }
     direct = frame.sunColor.rgb * frame.sunDir.w * ndl * lit;
   }

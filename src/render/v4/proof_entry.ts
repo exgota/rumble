@@ -5,6 +5,7 @@
  */
 import { RumbleV4Renderer, type RendererStats } from './renderer';
 import type { RenderBackendKind } from './backend';
+import type { QualityPreset } from './quality';
 import type { GpuTiming } from './gpu_timing';
 import { auditWarmEmissivePalette, buildGpuPalette, VOXEL_MATERIALS } from '../../voxel/materials';
 import { VFX_GLOW_COLORS } from './weather';
@@ -76,7 +77,13 @@ function summarizeTimings(samples: GpuTiming[], allProfiles: GpuTiming[] = []) {
 
 async function boot() {
   const timings: GpuTiming[] = [];
-  const renderer = await RumbleV4Renderer.create(canvas, { forceBackend, historyCap: 64, scale: Number(params.get('scale') ?? 1), onGpuTiming: (sample) => timings.push(sample) });
+  const renderer = await RumbleV4Renderer.create(canvas, {
+    forceBackend, historyCap: 64, scale: params.has('scale') ? Number(params.get('scale')) : undefined,
+    quality: (params.get('quality') ?? undefined) as QualityPreset | undefined,
+    dynamicResolution: params.has('dynamic'),
+    targetFrameMs: params.has('target') ? Number(params.get('target')) : undefined,
+    onGpuTiming: (sample) => timings.push(sample),
+  });
   const measurements = (start: number) => summarizeTimings(
     timings.filter((sample) => !sample.isolated && sample.frame >= start),
     timings.filter((sample) => sample.isolated && sample.frame >= start),
@@ -201,6 +208,7 @@ async function boot() {
       const first = renderer.stats().framesSubmitted;
       scene.preparePerf?.(renderer);
       const times: number[] = [];
+      const scales: number[] = [];
       for (let i = 0; i < frames; i++) {
         scene.perfCamera(renderer, i / 60);
         const t = performance.now();
@@ -208,6 +216,7 @@ async function boot() {
         renderer.render();
         await renderer.finish();
         if (i > 3) times.push(performance.now() - t);
+        scales.push(renderer.stats().resolutionScale);
       }
       if (profileFrames) {
         scene.preparePerf?.(renderer);
@@ -217,7 +226,7 @@ async function boot() {
           await renderer.profileFrame();
         }
       }
-      return { ...summarize(times), ...measurements(first + 4), frames, samples: timings.filter((sample) => sample.frame >= first + 4) };
+      return { ...summarize(times), ...measurements(first + 4), frames, scales, samples: timings.filter((sample) => sample.frame >= first + 4) };
     },
     albedoAudit() {
       const palette = buildGpuPalette();

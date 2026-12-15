@@ -2,7 +2,7 @@
  * WebGL2 fallback backend ("WebGL2 3D-texture DDA fallback", GLSL ES 3.00).
  *
  * Same frame structure as the WebGPU path, with fragment passes in place of compute:
- *   G-buffer raster (MRT) -> sun shadow map -> full-res ray-traced sun visibility -> half-res
+ *   G-buffer raster (MRT) -> sun shadow map -> cached sun visibility -> half-res
  *   1-ray GI + reflections with temporal accumulation -> composite (shafts, fog, far field,
  *   blackbody fireballs) -> bloom -> linear grade + display mapping.
  *
@@ -16,6 +16,7 @@
 import { NOISE_SIDE, volumeNoise } from './volume_noise';
 import { temporalGlShader } from './temporal';
 import { BIN_DIMENSIONS, BIN_TEXTURE_HEIGHT } from './entity_bins';
+import { QUALITY_PRESETS } from './quality';
 import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT, CHUNKS_X, CHUNKS_Y, CHUNKS_Z } from '../../voxel/world';
 import { SLOT_MASK_OFFSET, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
@@ -37,7 +38,7 @@ import {
 } from './glsl_passes';
 
 const QUADS_PER_BATCH = 1 << 18;
-const BLOOM_LEVELS = 5;
+const BLOOM_LEVELS = QUALITY_PRESETS['mobile-webgl2'].bloomLevels;
 const ENTITY_TEXELS = ENTITY_FLOATS / 4;
 const POOL_ROW_TEXELS = POOL_SLOTS_PER_ROW * SLOT_WORDS;
 const CHUNK_SLICE = CHUNKS_X * CHUNKS_Y;
@@ -440,9 +441,10 @@ export class WebGl2Backend implements RenderBackend {
 
   // ------------------------------------------------------------------ targets
 
-  private deleteTargets(t: Targets): void {
+  private deleteTargets(t: Targets, keepHistory = false): void {
     const gl = this.gl;
-    for (const texture of [t.albedo, t.normal, t.material, t.motion, ...t.history, t.depth, t.sunVis, ...t.gi, ...t.refl, ...t.dist, t.hdr, ...t.bloom]) gl.deleteTexture(texture);
+    if (!keepHistory) for (const texture of t.history) gl.deleteTexture(texture);
+    for (const texture of [t.albedo, t.normal, t.material, t.motion, t.depth, t.sunVis, ...t.gi, ...t.refl, ...t.dist, t.hdr, ...t.bloom]) gl.deleteTexture(texture);
     for (const fbo of [t.gbufferFbo, ...t.historyFbo, t.sunVisFbo, ...t.indirectFbo, t.hdrFbo, ...t.bloomFbo]) gl.deleteFramebuffer(fbo);
   }
 
@@ -451,7 +453,8 @@ export class WebGl2Backend implements RenderBackend {
     const h = Math.max(2, height & ~1);
     if (this.targets && this.targets.width === w && this.targets.height === h && this.targets.outputWidth === outputWidth && this.targets.outputHeight === outputHeight) return;
     const gl = this.gl;
-    if (this.targets) this.deleteTargets(this.targets);
+    const retained = this.targets?.outputWidth === outputWidth && this.targets.outputHeight === outputHeight ? this.targets.history : undefined;
+    if (this.targets) this.deleteTargets(this.targets, Boolean(retained));
     const hw = w >> 1;
     const hh = h >> 1;
     const half = gl.RGBA16F;
@@ -460,7 +463,7 @@ export class WebGl2Backend implements RenderBackend {
     const normal = this.texture2d(half, w, h, gl.NEAREST);
     const material = this.texture2d(gl.RGBA8, w, h, gl.NEAREST);
     const motion = this.texture2d(half, w, h, gl.NEAREST);
-    const history: [WebGLTexture, WebGLTexture] = [
+    const history: [WebGLTexture, WebGLTexture] = retained ?? [
       this.texture2d(half, outputWidth, outputHeight, gl.LINEAR),
       this.texture2d(half, outputWidth, outputHeight, gl.LINEAR),
     ];
@@ -902,6 +905,7 @@ export class WebGl2Backend implements RenderBackend {
         if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
         beginPass('sun-shadow-map');
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.staticShadowFbo);
+        if (s.shadowRect) { gl.enable(gl.SCISSOR_TEST); gl.scissor(...s.shadowRect); }
         gl.clearBufferfv(gl.DEPTH, 0, [1]);
         gl.enable(gl.CULL_FACE);
         this.use('shadowWorld');
@@ -910,6 +914,7 @@ export class WebGl2Backend implements RenderBackend {
           if (mesh) this.drawMesh(mesh);
         }
         gl.disable(gl.CULL_FACE);
+        if (s.shadowRect) gl.disable(gl.SCISSOR_TEST);
       }
       if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
       beginPass('sun-shadow-entities');
@@ -932,9 +937,10 @@ export class WebGl2Backend implements RenderBackend {
     gl.bindVertexArray(this.emptyVao);
     if (debug) this.checkErrors('shadow map');
 
-    // ---- ray-traced sun visibility (full res) ----
+    // ---- sun visibility from the static and dynamic shadow map ----
     if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
     beginPass('direct');
+    this.bindTexture(SAMPLER_UNITS.uShadowMap, gl.TEXTURE_2D, this.shadowMap);
     this.bindTexture(SAMPLER_UNITS.uDepth, gl.TEXTURE_2D, t.depth);
     this.bindTexture(SAMPLER_UNITS.uNormal, gl.TEXTURE_2D, t.normal);
     this.bindTexture(SAMPLER_UNITS.uMaterial, gl.TEXTURE_2D, t.material);

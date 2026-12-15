@@ -73,7 +73,9 @@ export const FRAME = {
   jitter: 124 + MAX_EXPLOSIONS * 8, // normalized current and previous raster offsets
   outputSize: 128 + MAX_EXPLOSIONS * 8, // output width, height and reciprocals
   scattering: 132 + MAX_EXPLOSIONS * 8,
-  smokeCarves: 136 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
+  quality: 136 + MAX_EXPLOSIONS * 8, // tier, GI contact budget, volume steps, resolution scale
+  sunFootprint: 140 + MAX_EXPLOSIONS * 8, // NDC rectangle invalidated by a carve
+  smokeCarves: 144 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
 } as const;
 export const MAX_SMOKE_CARVES = 4;
 export const FRAME_FLOATS = FRAME.smokeCarves + MAX_SMOKE_CARVES * 8;

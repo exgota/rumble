@@ -18,6 +18,8 @@
 //   --settle <n>            override settle frame count
 //   --perf-frames <n>       frames for perf measurement (default 240; 0 skips)
 //   --motion                also capture a 2 s descent and Control to Golden to Control weather sweep
+//   --quality <name>        desktop-ultra | laptop-high | mobile-webgl2
+//   --dynamic [--target ms] enable GPU-driven resolution scaling
 //   --scale <fraction>      internal pixels per output pixel along each axis
 //   --profile-frames <n>    independent pass timing replays (default 24, 0 for live timestamps only)
 //   --width/--height <n>    output resolution, defaults to 1280 by 720
@@ -31,7 +33,7 @@ const { chromium } = await import(path.join(repoRoot, 'node_modules/playwright/i
 const { createServer } = await import(path.join(repoRoot, 'node_modules/vite/dist/node/index.js'));
 
 function parseArgs(argv) {
-  const o = { scene: 'sf', backend: '', shots: null, out: path.join(repoRoot, 'artifacts/v4_proof'), board: path.join(repoRoot, 'artifacts/v4_voxel_proof_board.jpg'), settle: 0, perfFrames: 240, width: 1280, height: 720, profile: 24, scale: 1, motion: false };
+  const o = { scene: 'sf', backend: '', shots: null, out: path.join(repoRoot, 'artifacts/v4_proof'), board: path.join(repoRoot, 'artifacts/v4_voxel_proof_board.jpg'), settle: 0, perfFrames: 240, width: 1280, height: 720, profile: 24, scale: null, motion: false, dynamic: false, target: null, quality: '' };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
@@ -43,6 +45,9 @@ function parseArgs(argv) {
     else if (a === '--settle') o.settle = Number(next());
     else if (a === '--perf-frames') o.perfFrames = Number(next());
     else if (a === '--profile-frames') o.profile = Number(next());
+    else if (a === '--quality') o.quality = next();
+    else if (a === '--dynamic') o.dynamic = true;
+    else if (a === '--target') o.target = Number(next());
     else if (a === '--motion') o.motion = true;
     else if (a === '--scale') o.scale = Number(next());
     else if (a === '--width') o.width = Number(next());
@@ -103,7 +108,10 @@ page.on('pageerror', (e) => {
 
 const query = new URLSearchParams({ scene: opts.scene, w: String(opts.width), h: String(opts.height) });
 query.set('profile', String(opts.profile));
-query.set('scale', String(opts.scale));
+if (opts.scale !== null) query.set('scale', String(opts.scale));
+if (opts.quality) query.set('quality', opts.quality);
+if (opts.dynamic) query.set('dynamic', '1');
+if (opts.target !== null) query.set('target', String(opts.target));
 if (opts.backend) query.set('backend', opts.backend);
 const url = `${origin}/src/render/v4/proof.html?${query}`;
 log('open', url);
@@ -154,7 +162,7 @@ let gpuBound = null;
 if (opts.perfFrames > 0) {
   perf = await page.evaluate((n) => window.__rumbleV4.measurePerf(n), opts.perfFrames);
   gpuBound = await page.evaluate((n) => window.__rumbleV4.measureGpuBound(n), Math.min(120, opts.perfFrames));
-  log('perf', JSON.stringify(perf), 'gpuBound', JSON.stringify({ ...gpuBound, passes: undefined, samples: undefined }));
+  log('perf', JSON.stringify(perf), 'gpuBound', JSON.stringify({ ...gpuBound, passes: undefined, samples: undefined, scales: undefined }));
 }
 const finalStats = await page.evaluate(() => window.__rumbleV4.stats());
 const sequences = {};

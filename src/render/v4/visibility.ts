@@ -92,6 +92,7 @@ fn visibleFaces(chunk: Chunk, sun: bool, useDepth: bool) -> u32 {
   let clip = m * vec4<f32>(center, 1.0);
   let span = abs(m[0]) * radius.x + abs(m[1]) * radius.y + abs(m[2]) * radius.z;
   if (clip.w + span.w <= 0.0 || any(abs(clip.xy) > vec2<f32>(clip.w + span.w) + span.xy)) { return 0u; }
+  if (sun && (any(clip.xy + span.xy < frame.sunFootprint.xy) || any(clip.xy - span.xy > frame.sunFootprint.zw))) { return 0u; }
   if (useDepth && occluded(clip, span)) { return 0u; }
   var eye = frame.camPos.xyz - center;
   if (sun) { eye = frame.sunDir.xyz * 10000.0; }

@@ -7,6 +7,7 @@
 import { classifyReflections, traceReflections, resolveReflections } from './reflections';
 import { temporalShader } from './temporal';
 import { ENTITY_BIN_COUNT } from './entity_bins';
+import type { QualitySettings } from './quality';
 import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT } from '../../voxel/world';
 import { COLUMN_COUNT, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
@@ -22,7 +23,6 @@ import { compositeShader, directShader, gbufferShader, indirectShader, postShade
 const QUADS_PER_BATCH = 1 << 18;
 /** TS 5.9 typed-array generics vs @webgpu/types: all our views are backed by plain ArrayBuffers. */
 const src = (view: ArrayBufferView | ArrayBuffer): ArrayBufferView<ArrayBuffer> => view as unknown as ArrayBufferView<ArrayBuffer>;
-const BLOOM_LEVELS = 5;
 const QUERY_COUNT = 96; // 48 begin/end pairs, including conditional passes
 const READBACK_LIMIT = 8;
 
@@ -112,7 +112,7 @@ export class WebGpuBackend implements RenderBackend {
   private readonly pendingTimings = new Set<Promise<void>>();
   private group1Dirty = true;
 
-  static async create(canvas: HTMLCanvasElement): Promise<WebGpuBackend | null> {
+  static async create(canvas: HTMLCanvasElement, settings: QualitySettings): Promise<WebGpuBackend | null> {
     if (!('gpu' in navigator) || !navigator.gpu) return null;
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) return null;
@@ -132,7 +132,7 @@ export class WebGpuBackend implements RenderBackend {
     device.addEventListener('uncapturederror', (event) => console.error(`[webgpu] ${(event as GPUUncapturedErrorEvent).error.message}`));
     void device.lost.then((lost) => console.error(`[webgpu] device lost: ${lost.message}`));
     device.pushErrorScope('validation');
-    const backend = new WebGpuBackend(device, context, wantTimestamps);
+    const backend = new WebGpuBackend(device, context, wantTimestamps, settings);
     const error = await device.popErrorScope();
     if (error) throw new Error(`WebGPU pipeline validation failed: ${error.message}`);
     backend.description = `webgpu (${info?.vendor ?? 'unknown'} ${info?.architecture ?? ''})`.trim();
@@ -143,6 +143,7 @@ export class WebGpuBackend implements RenderBackend {
     private readonly device: GPUDevice,
     context: GPUCanvasContext,
     timestamps: boolean,
+    private readonly settings: QualitySettings,
   ) {
     this.context = context;
     this.format = navigator.gpu.getPreferredCanvasFormat();
@@ -210,7 +211,7 @@ export class WebGpuBackend implements RenderBackend {
       visibility: GPUShaderStage.COMPUTE,
       storageTexture: { access: 'write-only', format },
     });
-    this.bgl.direct = d.createBindGroupLayout({ entries: [tex(0, 'depth'), tex(1), store(2, 'r32float')] });
+    this.bgl.direct = d.createBindGroupLayout({ entries: [tex(0, 'depth'), tex(1), store(2, 'r32float'), tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }] });
     this.bgl.indirect = d.createBindGroupLayout({
       entries: [tex(0, 'depth'), tex(1), tex(4), tex(6), store(7, 'rgba16float'), store(9, 'r32float'),
         tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }],
@@ -290,6 +291,11 @@ export class WebGpuBackend implements RenderBackend {
       vertex: { module: shadow, entryPoint: 'vsDepthWorld', buffers: [voxelVertex] },
       primitive: { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: depthState,
+    });
+    this.pipelines.clearSun = d.createRenderPipeline({
+      label: 'clear-sun-rectangle', layout: base,
+      vertex: { module: shadow, entryPoint: 'vsClearSun' },
+      depthStencil: { format: 'depth32float', depthCompare: 'always', depthWriteEnabled: true },
     });
     this.pipelines.shadowWorld = d.createRenderPipeline({
       label: 'shadow-world',
@@ -375,9 +381,11 @@ export class WebGpuBackend implements RenderBackend {
     const h = Math.max(2, height & ~1);
     if (this.targets && this.targets.width === w && this.targets.height === h && this.targets.outputWidth === outputWidth && this.targets.outputHeight === outputHeight) return;
     const d = this.device;
+    const history = this.targets?.outputWidth === outputWidth && this.targets.outputHeight === outputHeight ? this.targets.history : undefined;
     if (this.targets) {
       const t = this.targets;
-      for (const tex of [t.albedo, t.normal, t.material, t.motion, ...t.history, t.depth, t.sunVis, ...t.gi, ...t.refl, t.reflectionTiles, t.hitRadiance, t.hitDirection, ...t.dist, t.hdr, ...t.bloom]) tex.destroy();
+      if (!history) for (const tex of t.history) tex.destroy();
+      for (const tex of [t.albedo, t.normal, t.material, t.motion, t.depth, t.sunVis, ...t.gi, ...t.refl, t.reflectionTiles, t.hitRadiance, t.hitDirection, ...t.dist, t.hdr, ...t.bloom]) tex.destroy();
     }
     const RA = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
     const ST = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
@@ -385,13 +393,13 @@ export class WebGpuBackend implements RenderBackend {
     const hw = w >> 1;
     const hh = h >> 1;
     const bloom: GPUTexture[] = [];
-    for (let i = 1; i <= BLOOM_LEVELS; i++) bloom.push(mk([Math.max(1, w >> i), Math.max(1, h >> i)], 'rgba16float', RA));
+    for (let i = 1; i <= this.settings.bloomLevels; i++) bloom.push(mk([Math.max(1, w >> i), Math.max(1, h >> i)], 'rgba16float', RA));
     this.targets = {
       width: w,
       height: h,
       outputWidth, outputHeight,
       motion: mk([w, h], 'rgba16float', RA),
-      history: [mk([outputWidth, outputHeight], 'rgba16float', RA), mk([outputWidth, outputHeight], 'rgba16float', RA)],
+      history: history ?? [mk([outputWidth, outputHeight], 'rgba16float', RA), mk([outputWidth, outputHeight], 'rgba16float', RA)],
       albedo: mk([w, h], 'rgba8unorm', RA),
       normal: mk([w, h], 'rgba16float', RA),
       material: mk([w, h], 'rgba8unorm', RA),
@@ -415,6 +423,8 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 0, resource: v(t.depth) },
         { binding: 1, resource: v(t.normal) },
         { binding: 2, resource: v(t.sunVis) },
+        { binding: 10, resource: v(this.shadowMap) },
+        { binding: 11, resource: this.shadowSampler },
       ],
     });
     const indirect = [0, 1].map((p) =>
@@ -486,8 +496,8 @@ export class WebGpuBackend implements RenderBackend {
       });
     // bloom[0] = threshold(hdr); bloom[i] = down(bloom[i-1]); then up-add bloom[i] -> bloom[i-1]
     const bloomGroups = [postGroup(t.hdr, this.placeholder)];
-    for (let i = 1; i < BLOOM_LEVELS; i++) bloomGroups.push(postGroup(t.bloom[i - 1], this.placeholder));
-    for (let i = BLOOM_LEVELS - 1; i >= 1; i--) bloomGroups.push(postGroup(t.bloom[i], this.placeholder));
+    for (let i = 1; i < this.settings.bloomLevels; i++) bloomGroups.push(postGroup(t.bloom[i - 1], this.placeholder));
+    for (let i = this.settings.bloomLevels - 1; i >= 1; i--) bloomGroups.push(postGroup(t.bloom[i], this.placeholder));
     this.passGroups = { direct, indirect, reflectClassify, reflectTrace, reflectResolve, composite, temporal, bloom: bloomGroups,
       post: [postGroup(t.history[0], t.bloom[0]), postGroup(t.history[1], t.bloom[0])] };
   }
@@ -619,7 +629,7 @@ export class WebGpuBackend implements RenderBackend {
       names.push(name);
       return { querySet, beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1 };
     };
-    const refresh = this.irradiance.update(enc, timestamps, 512);
+    const refresh = this.irradiance.update(enc, timestamps, this.settings.cacheChunks);
     if (refresh) endPass(refresh);
     const depthReady = this.geometry.validOccluders;
     if (depthReady) {
@@ -638,10 +648,16 @@ export class WebGpuBackend implements RenderBackend {
       endPass(this.geometry.dispatch(enc, this.group0, 'sunCull', timestamps('sun-cull')));
       const shadow = enc.beginRenderPass({
         label: 'sun-shadow-map', timestampWrites: timestamps('sun-shadow-map'), colorAttachments: [],
-        depthStencilAttachment: { view: this.staticShadow.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
+        depthStencilAttachment: { view: this.staticShadow.createView(), depthClearValue: 1, depthLoadOp: s.shadowRect ? 'load' : 'clear', depthStoreOp: 'store' },
       });
       shadow.setBindGroup(0, this.group0);
       shadow.setBindGroup(1, this.group1);
+      if (s.shadowRect) {
+        const [x, y, width, height] = s.shadowRect;
+        shadow.setScissorRect(x, SHADOW_MAP_SIZE - y - height, width, height);
+        shadow.setPipeline(this.pipelines.clearSun);
+        shadow.draw(3);
+      }
       shadow.setPipeline(this.pipelines.shadowWorld);
       this.geometry.draw(shadow);
       endPass(shadow);
@@ -764,8 +780,8 @@ export class WebGpuBackend implements RenderBackend {
     // Bloom stays at internal resolution and is sampled in output UV space.
     fullscreenPass('temporal-resolve', t.history[p], this.pipelines.temporal, this.passGroups.temporal[p], 'clear');
     fullscreenPass('bloom-threshold', t.bloom[0], this.pipelines.threshold, this.passGroups.bloom[g++], 'clear');
-    for (let i = 1; i < BLOOM_LEVELS; i++) fullscreenPass(`bloom-down-${i}`, t.bloom[i], this.pipelines.down, this.passGroups.bloom[g++], 'clear');
-    for (let i = BLOOM_LEVELS - 1; i >= 1; i--) fullscreenPass(`bloom-up-${i}`, t.bloom[i - 1], this.pipelines.up, this.passGroups.bloom[g++], 'load');
+    for (let i = 1; i < this.settings.bloomLevels; i++) fullscreenPass(`bloom-down-${i}`, t.bloom[i], this.pipelines.down, this.passGroups.bloom[g++], 'clear');
+    for (let i = this.settings.bloomLevels - 1; i >= 1; i--) fullscreenPass(`bloom-up-${i}`, t.bloom[i - 1], this.pipelines.up, this.passGroups.bloom[g++], 'load');
 
     // ---- post to swapchain ----
     const isolate = this.timings.isolate;

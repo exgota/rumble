@@ -36,6 +36,8 @@ struct Frame {
   jitter: vec4<f32>,
   outputSize: vec4<f32>,
   scattering: vec4<f32>,
+  quality: vec4<f32>,
+  sunFootprint: vec4<f32>,
   smokeCarves: array<vec4<f32>, ${C.maxSmokeCarves * 2}>,
 };
 
@@ -674,6 +676,11 @@ export function shadowMapShader(): string {
   return /* wgsl */ `
 ${FRAME_STRUCT}
 @vertex
+fn vsClearSun(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+  let corners = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  return vec4<f32>(corners[i], 1.0, 1.0);
+}
+@vertex
 fn vsDepthWorld(@location(0) packed: vec2<u32>) -> @builtin(position) vec4<f32> {
   let c = vec3<f32>(f32(packed.x & 1023u), f32((packed.x >> 10u) & 511u), f32((packed.x >> 19u) & 1023u));
   let wp = ORIGIN + c * VOXEL + vec3<f32>(0.0, f32(bitcast<i32>(packed.y) >> 20u) * 0.001, 0.0);
@@ -712,6 +719,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let nw = textureLoad(normalTex, p, 0);
   let wp = reconstructWorld(vec2<f32>(gid.xy) + 0.5, d);
   let entity = nw.w >= 16.0;
+  if (frame.quality.x > 0.5) {
+    let projected = frame.sunViewProj * vec4<f32>(wp + nw.xyz * select(0.14, 0.05, entity), 1.0);
+    let uv = projected.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let lit = textureSampleCompareLevel(hitShadowMap, hitShadowSampler, uv, projected.z - 0.00010);
+    textureStore(sunVisOut, p, vec4<f32>(select(0.0, lit, dot(nw.xyz, frame.sunDir.xyz) > 0.0)));
+    return;
+  }
   let vis = sunVisibility(wp, nw.xyz, select(0.14, 0.035, entity));
   textureStore(sunVisOut, p, vec4<f32>(vis));
 }
@@ -800,11 +814,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   // World-space transfer supplies the distant bounces. A short stochastic
   // ray recovers contact shadows, moving vehicles and newly exposed cavities.
   var gi = cachedIrradiance(wp, n, entity);
-  let dir = cosineSample(n, rand(&rng), rand(&rng));
-  let hit = traceScene(ro, dir, 2.0, 32, RAY_SECONDARY);
-  if (hit.hit) {
-    let bounce = hitRadiance(hit, ro, dir);
-    gi = mix(gi, bounce, 0.64 * (1.0 - 0.40 * hit.t));
+  if (frame.quality.y > 0.0) {
+    let dir = cosineSample(n, rand(&rng), rand(&rng));
+    let hit = traceScene(ro, dir, 2.0, 32, RAY_SECONDARY);
+    if (hit.hit) {
+      let bounce = hitRadiance(hit, ro, dir);
+      gi = mix(gi, bounce, 0.64 * (1.0 - 0.40 * hit.t));
+    }
   }
 
   // ---- temporal accumulation with reprojection ----
@@ -1027,7 +1043,7 @@ fn explosions(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, jitter: f32) -> vec4<f32>
     let t0 = max(-bq - sq, 0.0);
     let t1 = min(-bq + sq, maxT);
     if (t1 <= t0) { continue; }
-    let steps = 28;
+    let steps = i32(frame.quality.z);
     let dt = (t1 - t0) / f32(steps);
     var t = t0 + dt * jitter;
     let lobe = 0.55 + 0.45 * hgPhase(cosSun, 0.35) * 4.0 * PI;

@@ -3,7 +3,7 @@
  *
  *   gbuffer      raster micro-voxel regions / entities / debris / water / wires into MRT
  *   shadowmap    sun-space depth (volumetric sun shafts only; surface shadows are ray traced)
- *   sunvis       full-res ray-traced sun visibility through the 3D-texture brickmap + entity volumes
+ *   sunvis       cached shadow-map visibility from static voxels and moving casters
  *   indirect     half-res 1-ray voxel GI (+ secondary sun ray) and glossy reflections, temporally
  *                accumulated with reprojection
  *   composite    shading, sky + far field, volumetric shafts, blackbody fireballs, haze
@@ -385,7 +385,13 @@ void main() {
   vec4 nw = texelFetch(uNormal, p, 0);
   vec3 wp = reconstructNdc(gl_FragCoord.xy, depthToNdc(d));
   bool entity = nw.w >= 16.0;
-  oVisibility = vec4(sunVisibility(wp, nw.xyz, entity ? 0.035 : 0.14));
+  vec4 c = frame.sunViewProj * vec4(wp + nw.xyz * (entity ? 0.05 : 0.14), 1.0);
+  float ref = c.z - 0.00010;
+#if !DEPTH_ZERO_TO_ONE
+  ref = ref * 0.5 + 0.5;
+#endif
+  float lit = textureLod(uShadowMap, vec3(c.xy * 0.5 + 0.5, ref), 0.0);
+  oVisibility = vec4(dot(nw.xyz, frame.sunDir.xyz) > 0.0 ? lit : 0.0);
 }
 `;
 }
@@ -448,7 +454,7 @@ void main() {
     float u1 = rand(rng);
     float u2 = rand(rng);
     vec3 dir = cosineSample(n, u1, u2);
-    TraceHit h = traceScene(ro, dir, 30.0, ${budget.giIterations}, RAY_SECONDARY);
+    TraceHit h = traceScene(ro, dir, 10.0, ${budget.giIterations}, RAY_SECONDARY);
     if (h.hit) gi += hitRadiance(h, ro, dir, ${budget.secondaryShadowIterations});
     else gi += skyRadiance(dir, false) * (dir.y < 0.0 ? 0.55 : 1.0);
   }
@@ -694,7 +700,7 @@ vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
     float t0 = max(-bq - sq, 0.0);
     float t1 = min(-bq + sq, maxT);
     if (t1 <= t0) continue;
-    const int steps = 28;
+    int steps = int(frame.quality.z);
     float dt = (t1 - t0) / float(steps);
     float t = t0 + dt * jitter;
     // forward-scattering lobe for fine dust, near-isotropic for thick soot
