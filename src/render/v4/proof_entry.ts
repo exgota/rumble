@@ -76,6 +76,9 @@ function summarizeTimings(samples: GpuTiming[], allProfiles: GpuTiming[] = []) {
 }
 
 async function boot() {
+  const sceneName = params.get('scene') ?? 'sf';
+  const stream = sceneName === 'sf' && !params.has('generate') && typeof DecompressionStream !== 'undefined'
+    ? import('../../voxel/city_stream').then((module) => module.loadSanFranciscoCity()) : undefined;
   const timings: GpuTiming[] = [];
   const renderer = await RumbleV4Renderer.create(canvas, {
     forceBackend, historyCap: 64, scale: params.has('scale') ? Number(params.get('scale')) : undefined,
@@ -90,10 +93,9 @@ async function boot() {
   );
   const profileFrames = Number(params.get('profile') ?? 0);
   status.textContent = `backend ${renderer.backendKind}; building scene...`;
-  const sceneName = params.get('scene') ?? 'sf';
   const t0 = performance.now();
   const scene: ProofScene =
-    sceneName === 'smoke' ? (await import('./smoke_scene')).createSmokeScene(renderer) : await (await import('./proof_scene')).createProofScene(renderer);
+    sceneName === 'smoke' ? (await import('./smoke_scene')).createSmokeScene(renderer) : await (await import('./proof_scene')).createProofScene(renderer, stream);
   const buildMs = performance.now() - t0;
   status.textContent = `ready (${renderer.backendKind})`;
   // Captured frames stay clean: the backend is recorded in metrics.json and on the board footer.
@@ -103,6 +105,7 @@ async function boot() {
   meter.width = 160;
   meter.height = 90;
   const meterContext = meter.getContext('2d', { willReadFrequently: true })!;
+  let firstFrameMs = 0;
   const api = {
     renderer,
     backend: renderer.backendKind,
@@ -131,13 +134,14 @@ async function boot() {
         renderer.update(dtSec);
         renderer.render();
         await renderer.finish();
+        if (!firstFrameMs) firstFrameMs = performance.now();
         if (i < 10) cacheUpdates.push(renderer.stats().irradiance);
         if (i >= warmup) intervals.push(performance.now() - start);
       }
       for (let i = 0; i < Math.min(12, profileFrames); i++) await renderer.profileFrame();
       if (profileFrames) { renderer.render(); await renderer.finish(); }
       await new Promise((r) => requestAnimationFrame(() => r(null)));
-      return { ...summarize(intervals), ...measurements(first + warmup), cacheUpdates, firstFrame: timings.find((sample) => sample.frame === first) };
+      return { ...summarize(intervals), ...measurements(first + warmup), firstFrameMs, cacheUpdates, firstFrame: timings.find((sample) => sample.frame === first) };
     },
     /** Visual-only sequence. Readback is deliberately separate from the timed benchmark. */
     async sequence(mode: 'weather' | 'downhill', start: number, stop: number) {

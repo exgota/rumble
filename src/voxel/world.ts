@@ -79,6 +79,28 @@ export class VoxelWorld implements VoxelSink {
     return n;
   }
 
+  /** Restore one complete, immutable-at-load chunk from material run lengths.
+   * Once installed, the bytes are ordinary editable voxels. */
+  restoreChunk(index: number, version: number, runs: Uint16Array): void {
+    if (index >= CHUNK_COUNT || this.chunks[index]) throw new Error('Invalid or duplicate city chunk');
+    const chunk = new VoxelChunk(index, ...chunkCoordsOf(index));
+    let cursor = 0;
+    for (let i = 0; i < runs.length; i++) {
+      const run = runs[i];
+      const count = (run >> 8) + 1;
+      const material = run & 255;
+      if (material) {
+        chunk.voxels.fill(material, cursor, cursor + count);
+        chunk.solidCount += count;
+      }
+      cursor += count;
+    }
+    if (cursor !== CHUNK_VOLUME) throw new Error('Incomplete city voxel runs');
+    this.solidTotal += chunk.solidCount;
+    chunk.version = version;
+    this.chunks[index] = chunk;
+  }
+
   /** World metres to voxel cell. */
   static toVoxel(x: number, y: number, z: number): [number, number, number] {
     return [
@@ -150,13 +172,17 @@ export class VoxelWorld implements VoxelSink {
     chunk.version++;
     this.revision++;
     this.dirtyChunks.add(index);
-    // Faces and baked AO of neighbours depend on this voxel when it sits on a chunk border.
-    if (lx === 0 && cx > 0) this.markDirty(cx - 1, cy, cz);
-    if (lx === CHUNK_MASK && cx < CHUNKS_X - 1) this.markDirty(cx + 1, cy, cz);
-    if (ly === 0 && cy > 0) this.markDirty(cx, cy - 1, cz);
-    if (ly === CHUNK_MASK && cy < CHUNKS_Y - 1) this.markDirty(cx, cy + 1, cz);
-    if (lz === 0 && cz > 0) this.markDirty(cx, cy, cz - 1);
-    if (lz === CHUNK_MASK && cz < CHUNKS_Z - 1) this.markDirty(cx, cy, cz + 1);
+    // The padded mesh reads diagonal neighbours for corner occlusion, too.
+    const dx = lx === 0 && cx > 0 ? -1 : lx === CHUNK_MASK && cx + 1 < CHUNKS_X ? 1 : 0;
+    const dy = ly === 0 && cy > 0 ? -1 : ly === CHUNK_MASK && cy + 1 < CHUNKS_Y ? 1 : 0;
+    const dz = lz === 0 && cz > 0 ? -1 : lz === CHUNK_MASK && cz + 1 < CHUNKS_Z ? 1 : 0;
+    if (dx) this.markDirty(cx + dx, cy, cz);
+    if (dy) this.markDirty(cx, cy + dy, cz);
+    if (dz) this.markDirty(cx, cy, cz + dz);
+    if (dx && dy) this.markDirty(cx + dx, cy + dy, cz);
+    if (dx && dz) this.markDirty(cx + dx, cy, cz + dz);
+    if (dy && dz) this.markDirty(cx, cy + dy, cz + dz);
+    if (dx && dy && dz) this.markDirty(cx + dx, cy + dy, cz + dz);
     return previous;
   }
 

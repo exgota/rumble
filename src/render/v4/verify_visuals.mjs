@@ -18,6 +18,8 @@
 //   --settle <n>            override settle frame count
 //   --perf-frames <n>       frames for perf measurement (default 240; 0 skips)
 //   --motion                also capture a 2 s descent and Control to Golden to Control weather sweep
+//   --verify-mesh           compare all final live meshes and occupancy against a full synchronous rebuild
+//   --generate-city         compare against the procedural city instead of the bundled stream
 //   --quality <name>        desktop-ultra | laptop-high | mobile-webgl2
 //   --dynamic [--target ms] enable GPU-driven resolution scaling
 //   --scale <fraction>      internal pixels per output pixel along each axis
@@ -45,6 +47,8 @@ function parseArgs(argv) {
     else if (a === '--settle') o.settle = Number(next());
     else if (a === '--perf-frames') o.perfFrames = Number(next());
     else if (a === '--profile-frames') o.profile = Number(next());
+    else if (a === '--verify-mesh') o.verifyMesh = true;
+    else if (a === '--generate-city') o.generate = true;
     else if (a === '--quality') o.quality = next();
     else if (a === '--dynamic') o.dynamic = true;
     else if (a === '--target') o.target = Number(next());
@@ -109,6 +113,7 @@ page.on('pageerror', (e) => {
 const query = new URLSearchParams({ scene: opts.scene, w: String(opts.width), h: String(opts.height) });
 query.set('profile', String(opts.profile));
 if (opts.scale !== null) query.set('scale', String(opts.scale));
+if (opts.generate) query.set('generate', '1');
 if (opts.quality) query.set('quality', opts.quality);
 if (opts.dynamic) query.set('dynamic', '1');
 if (opts.target !== null) query.set('target', String(opts.target));
@@ -117,7 +122,7 @@ const url = `${origin}/src/render/v4/proof.html?${query}`;
 log('open', url);
 const bootT0 = Date.now();
 await page.goto(url);
-await page.waitForFunction(() => window.__rumbleV4Ready || window.__rumbleV4Error, null, { timeout: 600000, polling: 250 });
+await page.waitForFunction(() => window.__rumbleV4Ready || window.__rumbleV4Error, null, { timeout: 600000, polling: 15 });
 const bootError = await page.evaluate(() => window.__rumbleV4Error ?? null);
 if (bootError) {
   log('BOOT FAILED:', bootError);
@@ -165,6 +170,35 @@ if (opts.perfFrames > 0) {
   log('perf', JSON.stringify(perf), 'gpuBound', JSON.stringify({ ...gpuBound, passes: undefined, samples: undefined, scales: undefined }));
 }
 const finalStats = await page.evaluate(() => window.__rumbleV4.stats());
+// Deliberately outside timed frames. Compare the actual live world after edits
+// against fresh meshing and occupancy generation, including the edges of holes.
+const meshVerification = opts.verifyMesh ? await page.evaluate(async () => {
+  const { renderer } = window.__rumbleV4;
+  await renderer.finishMeshing();
+  const { meshWorldChunk } = await import('/src/voxel/mesher.ts');
+  const { VoxelOccupancyGrid, SLOT_WORDS } = await import('/src/voxel/occupancy.ts');
+  const reference = new VoxelOccupancyGrid(renderer.world.allocatedChunkCount);
+  reference.buildAll(renderer.world);
+  const actual = renderer.occupancy;
+  let count = 0, quads = 0;
+  const mismatch = [];
+  for (let i = 0; i < reference.table.length; i++) {
+    const a = reference.table[i], b = actual.table[i];
+    const mesh = renderer.meshes.chunkMeshes.get(i);
+    if (!a && !b && !mesh) continue;
+    const words = meshWorldChunk(renderer.world, i);
+    if ((mesh?.length ?? 0) !== words.length || words.some((word, j) => word !== mesh[j])) mismatch.push({ i, issue: 'mesh' });
+    if (Boolean(a) !== Boolean(b) || reference.chunkAlbedo[i] !== actual.chunkAlbedo[i]) mismatch.push({ i, issue: 'slot' });
+    if (a && b) for (let j = 0; j < SLOT_WORDS; j++) {
+      if (reference.pool[(a - 1) * SLOT_WORDS + j] !== actual.pool[(b - 1) * SLOT_WORDS + j]) { mismatch.push({ i, issue: 'occupancy' }); break; }
+    }
+    quads += words.length / 8;
+    count++;
+  }
+  if (reference.skyline.some((word, j) => word !== actual.skyline[j])) mismatch.push({ issue: 'skyline' });
+  return { count, quads, errors: mismatch.length, examples: mismatch.slice(0, 10) };
+}) : undefined;
+if (meshVerification) log('mesh audit', meshVerification);
 const sequences = {};
 if (opts.motion) for (const mode of ['downhill', 'weather']) {
   const samples = [], frames = [];
@@ -255,6 +289,7 @@ const metrics = {
   backend: meta.backend,
   backendDescription: finalStats.backendDescription,
   bootMs,
+  firstFrameMs: results[0]?.timing.firstFrameMs,
   sceneBuildMs: meta.buildMs,
   sceneInfo: meta.info,
   voxels: meta.stats.solidVoxels,
@@ -270,6 +305,7 @@ const metrics = {
   finalStats,
   shots: results.map(({ name, title, file, settleFrames, ms, info, timing, stats }) => ({ name, title, file, settleFrames, ms, info, timing, stats, chunkRebuildMs: stats.lastChunkRebuildMs, chunksRebuilt: stats.lastChunksRebuilt, occupancyUpdateMs: stats.lastOccupancyUpdateMs, occupancyChunks: stats.lastOccupancyChunks })),
   sequences,
+  meshVerification,
   consoleErrors,
 };
 writeFileSync(path.join(opts.out, 'metrics.json'), JSON.stringify(metrics, null, 2));
@@ -277,4 +313,4 @@ log('metrics', path.join(opts.out, 'metrics.json'));
 await browser.close();
 await server.close();
 
-if (consoleErrors.some((entry) => !entry.startsWith('warning:')) || meta.glowAudit.length || (opts.backend && opts.backend !== meta.backend)) process.exitCode = 1;
+if (meshVerification?.errors || consoleErrors.some((entry) => !entry.startsWith('warning:')) || meta.glowAudit.length || (opts.backend && opts.backend !== meta.backend)) process.exitCode = 1;

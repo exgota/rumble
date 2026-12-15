@@ -8,6 +8,7 @@
  */
 import { VOXEL_SIZE_M, type DynamicVoxelIslandDesc, type Quat, type Vec3, type VoxelCarveBeamOp, type VoxelCarveSphereOp } from '../../shared/v4_protocol';
 import { VOXEL_MATERIAL_MASK, assertWarmEmissivePalette, buildGpuPalette, materialSpec } from '../../voxel/materials';
+import type { CityStream } from '../../voxel/city_stream';
 import { MeshScheduler, type MeshQueueStats } from '../../voxel/mesh_scheduler';
 import { REGION_COUNT, WorldMeshCache, meshVolume } from '../../voxel/mesher';
 import { VoxelOccupancyGrid } from '../../voxel/occupancy';
@@ -184,9 +185,9 @@ export class RumbleV4Renderer {
   readonly canvas: HTMLCanvasElement;
   private readonly backend: RenderBackend;
   private world: VoxelWorld | null = null;
-  private readonly meshes: WorldMeshCache;
+  private meshes: WorldMeshCache;
   private scheduler?: MeshScheduler;
-  private readonly occupancy = new VoxelOccupancyGrid(16384);
+  private occupancy = new VoxelOccupancyGrid(1);
   private readonly entities = new Map<number, EntityRecord>();
   private nextEntityId = 1;
   private nextMeshId = 1;
@@ -316,8 +317,9 @@ export class RumbleV4Renderer {
 
   // ---------------------------------------------------------------- world
 
-  setWorld(world: VoxelWorld): void {
+  private attachWorld(world: VoxelWorld): void {
     this.scheduler?.dispose();
+    this.meshes = new WorldMeshCache(this.backend.kind === 'webgl2');
     this.world = world;
     this.scheduler = new MeshScheduler(world, (updates) => {
       const changed = [...updates.keys()];
@@ -327,6 +329,12 @@ export class RumbleV4Renderer {
     });
     this.sunInvalid = true;
     this.shadowRect = null;
+    this.resetHistoryNext = true;
+  }
+
+  setWorld(world: VoxelWorld): void {
+    this.attachWorld(world);
+    this.occupancy = new VoxelOccupancyGrid(Math.max(1, Math.ceil(world.allocatedChunkCount * 1.06)));
     const t0 = performance.now();
     this.meshes.rebuildAll(world);
     const t1 = performance.now();
@@ -336,6 +344,38 @@ export class RumbleV4Renderer {
     this.statsState.initialOccupancyMs = t2 - t1;
     this.backend.uploadWorld(this.meshes);
     this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
+    this.resetHistoryNext = true;
+  }
+
+  /** Install the complete collision/lighting data and the spawn corridor first.
+   * The returned promise resolves after the rest of the geometry is resident.
+   * On a new scene, late packets from the prior scene cannot overwrite it. */
+  async streamWorld(city: CityStream, onSpawnReady?: () => void): Promise<void> {
+    const { world, occupancy, spawn } = city;
+    this.attachWorld(world);
+    const scheduler = this.scheduler;
+    const revision = world.revision;
+    const edited = new Set(world.takeDirtyChunks());
+    const first = performance.now();
+    for (const key of edited) spawn.delete(key);
+    this.meshes.rebuild(world, [...spawn.keys(), ...edited], spawn);
+    this.statsState.initialMeshMs = performance.now() - first;
+    this.occupancy = occupancy;
+    this.statsState.initialOccupancyMs = this.occupancy.updateChunks(world, edited).ms;
+    this.backend.uploadWorld(this.meshes);
+    this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
+    onSpawnReady?.();
+
+    const remaining = await city.remaining;
+    if (this.scheduler !== scheduler) return;
+    const start = performance.now();
+    for (const key of edited) remaining.delete(key);
+    // If edits raced the download, rebuild affected data from the authoritative world.
+    this.meshes.rebuild(world, remaining.keys(), revision === world.revision ? remaining : undefined);
+    this.statsState.initialMeshMs += performance.now() - start;
+    this.backend.uploadWorld(this.meshes);
+    this.sunInvalid = true;
+    this.shadowRect = null;
     this.resetHistoryNext = true;
   }
 
@@ -1048,6 +1088,7 @@ export class RumbleV4Renderer {
 
   dispose(): void {
     this.scheduler?.dispose();
+    this.scheduler = undefined;
     this.backend.dispose();
   }
 

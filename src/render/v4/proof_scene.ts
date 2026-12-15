@@ -12,6 +12,7 @@
  * Shots render in the order 1, 2, 4, 5, 3, 6 because 3 and 6 carve the world; the board sorts by number.
  */
 import { VOXEL_SIZE_M, VoxelMat, type Quat, type Vec3 } from '../../shared/v4_protocol';
+import type { CityStream } from '../../voxel/city_stream';
 import { buildSanFranciscoVoxelWorld } from '../../voxel/city';
 import { californiaStreetSurfaceY, type GroundPose, type VictorianHouseInfo } from '../../voxel/city_layout';
 import {
@@ -145,9 +146,10 @@ function bottomCentre(asset: HeroVoxelAsset): Vec3 {
   return [asset.volume.sx / 2, 0, asset.volume.sz / 2];
 }
 
-export async function createProofScene(renderer: RumbleV4Renderer): Promise<ProofScene> {
+export async function createProofScene(renderer: RumbleV4Renderer, stream?: Promise<CityStream>): Promise<ProofScene> {
   const t0 = performance.now();
-  const { world, layout } = buildSanFranciscoVoxelWorld(1337);
+  const city = await stream;
+  const { world, layout } = city ?? buildSanFranciscoVoxelWorld(1337);
   const worldMs = performance.now() - t0;
   const sculpt = new Sculptor(world);
 
@@ -175,8 +177,8 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
   const tableTop = tableCenter[1] + 5 * VOXEL_SIZE_M;
 
   const t1 = performance.now();
-  renderer.setWorld(world);
-  const uploadMs = performance.now() - t1;
+  let corridorReadyMs = 0;
+  const uploading = city ? renderer.streamWorld(city, () => { corridorReadyMs = performance.now(); }) : renderer.setWorld(world);
   renderer.setOverheadWires(layout.overheadWires);
 
   const cab = buildCybercabAsset();
@@ -414,6 +416,8 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
     };
   };
 
+  await uploading;
+  const uploadAndStagingMs = performance.now() - t1;
   const shots: ProofScene['shots'] = [
     {
       name: 'shot1_upper_california_golden',
@@ -517,7 +521,11 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
     shots,
     info: {
       worldBuildMs: worldMs,
-      worldUploadMs: uploadMs,
+      uploadAndStagingMs,
+      source: city ? 'prebuilt' : 'generated',
+      corridorReadyMs,
+      spawnBytes: city?.spawnBytes,
+      remainingBytes: city?.remainingBytes,
       layoutBuildMs: layout.buildMs,
       solidVoxels: world.solidVoxelCount,
       chunks: world.allocatedChunkCount,

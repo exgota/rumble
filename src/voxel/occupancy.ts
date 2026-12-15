@@ -93,6 +93,25 @@ export class VoxelOccupancyGrid {
     this.pool = new Uint32Array(initialCapacity * SLOT_WORDS);
   }
 
+  /** Install precomputed occupancy in the same slot order used by buildAll.
+   * The active table, free list and skyline are ready for live edits. */
+  static restore(entries: Uint32Array, data: Uint32Array): VoxelOccupancyGrid {
+    const count = entries.length / 5;
+    if (!Number.isInteger(count) || data.length !== count * SLOT_WORDS) throw new Error('Invalid occupancy payload');
+    const grid = new VoxelOccupancyGrid(Math.max(1, Math.ceil(count * 1.06)));
+    grid.highWater = count;
+    grid.pool.set(data);
+    for (let slot = 0; slot < count; slot++) {
+      const id = entries[slot * 5];
+      if (id >= CHUNK_COUNT || grid.table[id]) throw new Error('Invalid occupancy slot');
+      grid.table[id] = slot + 1;
+      grid.chunkAlbedo[id] = entries[slot * 5 + 3];
+      grid.updateCeiling(id, entries[slot * 5 + 4]);
+    }
+    grid.rebuildSkyline();
+    return grid;
+  }
+
   get usedSlots(): number {
     return this.highWater - this.freeSlots.length;
   }
