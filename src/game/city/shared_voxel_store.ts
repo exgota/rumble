@@ -8,15 +8,22 @@
  *   crater field. Craters excavate the matching ground cells so the pit is visible.
  * - A 20 cm cell mostly filled by fine facade cells counts as solid, because the generator
  *   removed the coarse front those cells replace.
+ *
+ * Fine volumes may be shared templates. Every write goes through `exclusiveVolume`, so the edited
+ * detail gets its own copy and the others keep the template; the pristine cells are kept once per
+ * template, not once per detail.
  */
 import { SF_WORLD_BOUNDS, VOXEL_SIZE_M, VoxelMat, type Vec3, type VoxelCarveOp } from '../../shared/v4_protocol.ts';
 import { streetElevationAt } from '../../sim/v4/terrain.ts';
 import {
   carveArchitecturalDetails,
+  exclusiveVolume,
+  placementOf,
   primeArchitecturalDetails,
   settleArchitecturalDetails,
   type ArchitecturalDetail,
 } from '../../voxel/architectural_detail.ts';
+import type { VoxelVolume } from '../../voxel/sculpt.ts';
 import { VOXEL_FLAG_SCORCHED, VOXEL_MATERIAL_MASK } from '../../voxel/materials.ts';
 import { CHUNK_VOLUME, GRID_X, GRID_Y, GRID_Z, chunkCoordsOf, chunkIndexOf, localIndex, type VoxelWorld } from '../../voxel/world.ts';
 
@@ -66,14 +73,17 @@ export class SharedVoxelStore {
   /** Ground depth below the street at a world column; the crater field installs it. */
   craterDepthAt: (x: number, z: number) => number = () => 0;
   private readonly pristineChunks = new Map<number, Uint8Array>();
-  private readonly pristineDetails = new Map<ArchitecturalDetail, Uint8Array>();
+  /** The volume each detail had when the city was built, and the cells of each such volume. */
+  private readonly pristineVolumes = new Map<ArchitecturalDetail, { volume: VoxelVolume; shared?: boolean }>();
+  private readonly pristineCells = new Map<VoxelVolume, Uint8Array>();
   private readonly fine = new Map<number, FineCell>();
   private readonly pristineFine = new Map<number, FineCell>();
   private readonly fineKeys = new Map<ArchitecturalDetail, number[]>();
 
   constructor(readonly world: VoxelWorld) {
     for (const detail of world.architecturalDetails) {
-      this.pristineDetails.set(detail, detail.volume.data.slice());
+      this.pristineVolumes.set(detail, { volume: detail.volume, shared: detail.shared });
+      if (!this.pristineCells.has(detail.volume)) this.pristineCells.set(detail.volume, detail.volume.data.slice());
       this.downsample(detail);
     }
     for (const [key, cell] of this.fine) this.pristineFine.set(key, cell);
@@ -138,17 +148,26 @@ export class SharedVoxelStore {
     const cell = this.fine.get(key);
     if (!cell) return;
     this.fine.delete(key);
-    const { volume, origin } = cell.detail;
-    const size = volume.voxelSizeM;
+    const { detail } = cell;
+    const { origin } = detail;
+    const size = detail.volume.voxelSizeM;
+    const { dims, base, strides } = placementOf(detail);
     const low = [SF_WORLD_BOUNDS.minX + i * VOXEL_SIZE_M, SF_WORLD_BOUNDS.minY + j * VOXEL_SIZE_M, SF_WORLD_BOUNDS.minZ + k * VOXEL_SIZE_M];
-    const dims = [volume.sx, volume.sy, volume.sz];
     const range = low.map((value, axis) => [
       Math.max(0, Math.ceil((value - origin[axis]) / size - 0.5)),
       Math.min(dims[axis], Math.ceil((value + VOXEL_SIZE_M - origin[axis]) / size - 0.5)),
     ]);
-    for (let z = range[2][0]; z < range[2][1]; z++)
-      for (let y = range[1][0]; y < range[1][1]; y++)
-        for (let x = range[0][0]; x < range[0][1]; x++) volume.data[x + volume.sx * (y + volume.sy * z)] = 0;
+    const cells: number[] = [];
+    let data = detail.volume.data;
+    for (let c = range[2][0]; c < range[2][1]; c++)
+      for (let b = range[1][0]; b < range[1][1]; b++)
+        for (let a = range[0][0]; a < range[0][1]; a++) {
+          const index = base + a * strides[0] + b * strides[1] + c * strides[2];
+          if (data[index]) cells.push(index);
+        }
+    if (!cells.length) return;
+    data = exclusiveVolume(this.world, detail).data;
+    for (const index of cells) data[index] = 0;
     this.changedDetails.add(cell.detail);
   }
 
@@ -157,7 +176,8 @@ export class SharedVoxelStore {
     for (const key of this.fineKeys.get(detail) ?? []) if (this.fine.get(key)?.detail === detail) this.fine.delete(key);
     const { volume, origin } = detail;
     const size = volume.voxelSizeM;
-    const { sx, sy, sz, data } = volume;
+    const { data } = volume;
+    const { dims: [sx, sy, sz], base, strides: [sa, sb, sc] } = placementOf(detail);
     const cellsAlong = (count: number, start: number, toIndex: (value: number) => number) =>
       Int32Array.from({ length: count }, (_, cell) => toIndex(start + (cell + 0.5) * size));
     const ix = cellsAlong(sx, origin[0], indexX),
@@ -168,16 +188,18 @@ export class SharedVoxelStore {
       nk = iz[sz - 1] - iz[0] + 1;
     const counts = new Uint16Array(ni * nj * nk);
     const materials = new Uint8Array(ni * nj * nk);
-    let cursor = 0;
     for (let z = 0; z < sz; z++)
-      for (let y = 0; y < sy; y++)
+      for (let y = 0; y < sy; y++) {
+        const row = base + y * sb + z * sc;
+        const slotRow = ni * (iy[y] - iy[0] + nj * (iz[z] - iz[0])) - ix[0];
         for (let x = 0; x < sx; x++) {
-          const value = data[cursor++];
+          const value = data[row + x * sa];
           if (!value) continue;
-          const slot = ix[x] - ix[0] + ni * (iy[y] - iy[0] + nj * (iz[z] - iz[0]));
+          const slot = ix[x] + slotRow;
           counts[slot]++;
           materials[slot] = simulationMaterial(value);
         }
+      }
     const threshold = Math.max(1, Math.ceil(FINE_FILL_FRACTION * (VOXEL_SIZE_M / size) ** 3));
     const keys: number[] = [];
     for (let slot = 0; slot < counts.length; slot++) {
@@ -251,10 +273,13 @@ export class SharedVoxelStore {
       }
     }
     this.pristineChunks.clear();
-    for (const [detail, data] of this.pristineDetails) {
-      detail.volume.data.set(data);
+    // Copies made by copy on write are dropped: each detail returns to the volume it was built with.
+    for (const [detail, { volume, shared }] of this.pristineVolumes) {
+      detail.volume = volume;
+      if (shared) detail.shared = true;
       this.changedDetails.add(detail);
     }
+    for (const [volume, cells] of this.pristineCells) volume.data.set(cells);
     this.fine.clear();
     for (const [key, cell] of this.pristineFine) this.fine.set(key, cell);
     primeArchitecturalDetails(this.world);

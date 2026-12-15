@@ -9,7 +9,15 @@
  */
 import { VoxelMat, VOXEL_SIZE_M, type DynamicVoxelIslandDesc, type Quat, type Vec3, type VoxelCarveBeamOp, type VoxelCarveSphereOp } from '../../shared/v4_protocol';
 import { VOXEL_MATERIAL_MASK, assertWarmEmissivePalette, buildGpuPalette, materialSpec } from '../../voxel/materials';
-import { carveArchitecturalDetails, settleArchitecturalDetails, type ArchitecturalDetail } from '../../voxel/architectural_detail';
+import {
+  carveArchitecturalDetails,
+  detailBounds,
+  localBoxBounds,
+  placementMatrix,
+  quarterTurnRotation,
+  settleArchitecturalDetails,
+  type ArchitecturalDetail,
+} from '../../voxel/architectural_detail';
 import type { CityStream } from '../../voxel/city_stream';
 import { MeshScheduler, type MeshQueueStats } from '../../voxel/mesh_scheduler';
 import { REGION_COUNT, WORDS_PER_QUAD, WorldMeshCache, meshVolume } from '../../voxel/mesher';
@@ -21,7 +29,7 @@ import { mulberry32 } from '../../voxel/noise';
 import type { WireSpan } from '../../voxel/city_layout';
 import { RAIL_TERMINUS_Z } from '../../voxel/city_ground';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type MeshDraw, type RenderBackend, type RenderBackendKind } from './backend';
-import { findVolumeChange, meshBrick, partitionIntoBricks, reachesBrick, type CellBox } from './architectural_geometry';
+import { findVolumeChange, frontFaceRanges, meshBrick, meshVolumeBrick, partitionIntoBricks, reachesBrick, sortQuadsByFace, type CellBox } from './architectural_geometry';
 import {
   ENTITY_FLAG_ARCHITECTURAL,
   ENTITY_FLAG_CASTS,
@@ -101,7 +109,11 @@ interface MeshBatch {
   quads: number;
   /** The cells covered, for a brick of a fine architectural volume. */
   cells?: CellBox;
+  /** First quad of each face direction, then the quad count (see `sortQuadsByFace`). */
+  faces?: Uint32Array;
 }
+
+type EntityDraw = FrameSubmission['entityDraws'][number];
 
 interface SharedGeometry {
   /** Raster meshes drawn with the entity's row: one for a prop, one per brick for architecture. */
@@ -114,11 +126,14 @@ interface SharedGeometry {
 }
 
 interface ArchitecturalPlacement {
+  detail: ArchitecturalDetail;
   /** Entity table row, computed once because the volume never moves. */
   row: Float32Array;
   min: Vec3;
   max: Vec3;
-  draws: Array<{ batch: MeshBatch; min: Vec3; max: Vec3; draw: FrameSubmission['entityDraws'][number] }>;
+  draws: Array<{ batch: MeshBatch; min: Vec3; max: Vec3; draw: EntityDraw }>;
+  /** Within `cullDistanceM` of the camera, so it holds a table row and casts into the static sun map. */
+  active: boolean;
 }
 
 interface EntityRecord {
@@ -133,6 +148,11 @@ interface EntityRecord {
   angularVelocity: Vec3;
   ballistic: boolean;
   architecture?: ArchitecturalPlacement;
+  /** Reused G-buffer draw records of a moving entity, one per batch. */
+  draws?: EntityDraw[];
+  /** World boxes of a bricked entity's batches (low xyz, high xyz each) and the model they were made for. */
+  brickBounds?: Float32Array;
+  brickModel?: Mat4;
   /** Viewmodel: camera-space offset. */
   previousModel?: Mat4;
   previousFrame?: number;
@@ -204,6 +224,14 @@ export interface RendererStats {
   fineQuads: number;
   /** Main-thread time spent priming, meshing and copying the fine volumes of this world. */
   initialArchitectureMs: number;
+  /** Distinct fine volumes on the GPU and the heap bytes they hold. Instances of one template share both. */
+  fineTemplates: number;
+  fineHeapBytes: number;
+  /** Fine volumes beyond their cull distance this frame: no row, no bin, no draw. */
+  fineCulled: number;
+  /** Raster quads submitted this frame, and those skipped because every face in the range looks away. */
+  entityQuadsDrawn: number;
+  entityQuadsSkipped: number;
   /** Table rows in use, including one per fine architectural volume. */
   entities: number;
   /** Visible entities that did not fit the MAX_ENTITIES table this frame (farthest first). */
@@ -214,6 +242,11 @@ export interface RendererStats {
 }
 
 const GRAVITY = -9.81;
+/** WebGPU entity volumes at least this many cells are meshed in bricks (static city scenery, not vehicles). */
+const BRICKED_PROP_CELLS = 1 << 21;
+/** How far outside the view a fine interior or prop still joins the ray bins, metres. */
+const TRACE_MARGIN_M = 6;
+const grow = (point: Vec3, by: number): Vec3 => [point[0] + by, point[1] + by, point[2] + by];
 function halton(index: number, base: number): number {
   let value = 0;
   for (let fraction = 1 / base; index > 0; fraction /= base) {
@@ -292,6 +325,9 @@ export class RumbleV4Renderer {
     visibleRegions: 0,
     entitiesOverBudget: 0,
     initialArchitectureMs: 0,
+    fineCulled: 0,
+    entityQuadsDrawn: 0,
+    entityQuadsSkipped: 0,
   };
   private readonly viewmodelIds = new Set<number>();
   /** Viewmodel entity ids in the order their parts were given to setViewmodelParts. */
@@ -673,9 +709,12 @@ export class RumbleV4Renderer {
     return geometry;
   }
 
+  /** Upload a batch with its quads grouped by face direction, so a draw can skip directions facing away. */
   private uploadBatch(batch: MeshBatch, words: Uint32Array): void {
-    batch.quads = words.length / WORDS_PER_QUAD;
-    this.backend.setEntityMesh(batch.meshId, words);
+    const sorted = sortQuadsByFace(words);
+    batch.quads = sorted.words.length / WORDS_PER_QUAD;
+    batch.faces = sorted.faces;
+    this.backend.setEntityMesh(batch.meshId, sorted.words);
   }
 
   addVoxelEntity(volume: VoxelVolume, options: VoxelEntityOptions = {}): number {
@@ -684,9 +723,17 @@ export class RumbleV4Renderer {
     // volume. Their transforms differ, but only one mesh and voxel copy is needed.
     let geometry = this.geometry.get(volume);
     if (!geometry) {
-      const batch: MeshBatch = { meshId: this.nextMeshId++, quads: 0 };
-      geometry = this.createGeometry(volume, [batch]);
-      this.uploadBatch(batch, meshVolume(volume));
+      // Large scenery on WebGPU: bricks are frustum, face and occlusion culled one by one. ANGLE
+      // pays more for the extra draw calls than the culled bricks save, so WebGL2 keeps one mesh.
+      if (volume.data.length >= BRICKED_PROP_CELLS && this.backend.kind === 'webgpu') {
+        const bricks: MeshBatch[] = partitionIntoBricks(volume).map((cells) => ({ meshId: this.nextMeshId++, quads: 0, cells }));
+        geometry = this.createGeometry(volume, bricks);
+        for (const brick of bricks) this.uploadBatch(brick, meshVolumeBrick(volume, brick.cells!));
+      } else {
+        const batch: MeshBatch = { meshId: this.nextMeshId++, quads: 0 };
+        geometry = this.createGeometry(volume, [batch]);
+        this.uploadBatch(batch, meshVolume(volume));
+      }
     }
     geometry.references++;
     let flags = 0;
@@ -849,8 +896,9 @@ export class RumbleV4Renderer {
     }
     geometry.references++;
     const flags = ENTITY_FLAG_CASTS | ENTITY_FLAG_ARCHITECTURAL;
-    const [min, max] = cellBounds(detail, { min: [0, 0, 0], max: [volume.sx, volume.sy, volume.sz] });
-    const model = fromRotationTranslationScale([0, 0, 0, 1], origin, volume.voxelSizeM);
+    const [min, max] = detailBounds(detail);
+    // Exact quarter turns: every entry is 0 or +-voxelSizeM, so turned cells stay on the lattice.
+    const model = placementMatrix(detail);
     const row = new Float32Array(ENTITY_FLOATS);
     row.set(invert(new Float32Array(16), model));
     row.set(model, 16);
@@ -859,17 +907,51 @@ export class RumbleV4Renderer {
     row.set([...max, volume.voxelSizeM], 40);
     row.set(model, 44);
     const draws = geometry.batches.map((batch) => {
-      const [low, high] = cellBounds(detail, batch.cells!);
-      return { batch, min: low, max: high, draw: { meshId: batch.meshId, tableIndex: 0, castsShadowMap: false, visible: false, staticShadowMap: true } };
+      const [low, high] = localBoxBounds(detail, batch.cells!.min, batch.cells!.max);
+      const draw: EntityDraw = { meshId: batch.meshId, tableIndex: 0, castsShadowMap: false, visible: false, staticShadowMap: true, ranges: [], low, high };
+      return { batch, min: low, max: high, draw };
     });
     const id = this.nextEntityId++;
+    const active = detail.cullDistanceM === undefined || this.boxDistance(min, max) <= detail.cullDistanceM;
     this.entities.set(id, {
-      id, volume, geometry, flags, pivot: [0, 0, 0], position: origin, rotation: [0, 0, 0, 1],
-      velocity: [0, 0, 0], angularVelocity: [0, 0, 0], ballistic: false, architecture: { row, min, max, draws },
+      id, volume, geometry, flags, pivot: [0, 0, 0], position: origin, rotation: quarterTurnRotation(detail.quarterTurns ?? 0),
+      velocity: [0, 0, 0], angularVelocity: [0, 0, 0], ballistic: false, architecture: { detail, row, min, max, draws, active },
     });
     this.architecture.set(detail, id);
-    this.invalidateSunBox(min, max);
+    if (active) this.invalidateSunBox(min, max);
     this.resetHistoryNext = true;
+  }
+
+  /** Camera distance to a world box, zero inside it. */
+  private boxDistance(min: Vec3, max: Vec3): number {
+    const c = this.camPos;
+    return Math.hypot(
+      Math.max(min[0] - c[0], 0, c[0] - max[0]),
+      Math.max(min[1] - c[1], 0, c[1] - max[1]),
+      Math.max(min[2] - c[2], 0, c[2] - max[2]),
+    );
+  }
+
+  /**
+   * Turn fine volumes with a cull distance on or off for this camera. A volume that turns on or off
+   * redraws its patch of the static sun map, so the shadows it casts come and go with it. Small
+   * hysteresis keeps a camera standing at the limit from redrawing every frame.
+   */
+  private cullArchitecture(): void {
+    let culled = 0;
+    for (const id of this.architecture.values()) {
+      const placement = this.entities.get(id)!.architecture!;
+      const limit = placement.detail.cullDistanceM;
+      if (limit === undefined) continue;
+      const distance = this.boxDistance(placement.min, placement.max);
+      const active = placement.active ? distance <= limit * 1.04 + 0.5 : distance <= limit;
+      if (active !== placement.active) {
+        placement.active = active;
+        this.invalidateSunBox(placement.min, placement.max);
+      }
+      if (!active) culled++;
+    }
+    this.statsState.fineCulled = culled;
   }
 
   /** Copy the cells that differ from the GPU's and re-mesh the bricks they reach. */
@@ -887,7 +969,7 @@ export class RumbleV4Renderer {
     }
     // The transform is unchanged, but the cached sun depth under these cells is stale.
     for (const [detail, id] of this.architecture) {
-      if (this.entities.get(id)!.volume === volume) this.invalidateSunBox(...cellBounds(detail, change.box));
+      if (this.entities.get(id)!.volume === volume) this.invalidateSunBox(...localBoxBounds(detail, change.box.min, change.box.max));
     }
     this.resolution.worldChanged(this.frameIndex);
   }
@@ -1284,6 +1366,8 @@ export class RumbleV4Renderer {
   render(): void {
     this.scheduler?.commitFrame();
     this.resizeTargets();
+    // Before the frame is built, so a sun patch redrawn for a volume turning on is in this frame.
+    this.cullArchitecture();
     const { viewProj } = this.buildFrame(this.internalWidth, this.internalHeight);
     // Entities -> table
     this.bins.clear();
@@ -1297,13 +1381,33 @@ export class RumbleV4Renderer {
     // Table rows are a fixed budget: the viewmodel first, then the nearest entities. Anything past
     // MAX_ENTITIES is reported in stats().entitiesOverBudget rather than dropped silently.
     const candidates: EntityRecord[] = [];
-    // A fully destroyed fine volume needs no row.
-    for (const e of this.entities.values()) if (!(e.flags & ENTITY_FLAG_HIDDEN) && e.geometry.solidVoxels !== 0) candidates.push(e);
+    // A fully destroyed fine volume needs no row, nor one beyond its cull distance.
+    for (const e of this.entities.values())
+      if (!(e.flags & ENTITY_FLAG_HIDDEN) && e.geometry.solidVoxels !== 0 && e.architecture?.active !== false) candidates.push(e);
     if (candidates.length > MAX_ENTITIES) {
-      // The viewmodel, then fine architecture (a house front must not drop out), then the nearest.
-      const key = (e: EntityRecord) => (e.viewOffset ? -2 : e.architecture ? -1 : (e.position[0] - this.camPos[0]) ** 2 + (e.position[1] - this.camPos[1]) ** 2 + (e.position[2] - this.camPos[2]) ** 2);
+      // The viewmodel, then fine architecture without a cull distance (a house front must not drop
+      // out), then the nearest, fine interiors and props included.
+      const key = (e: EntityRecord) => {
+        if (e.viewOffset) return -2;
+        if (e.architecture) {
+          if (e.architecture.detail.cullDistanceM === undefined) return -1;
+          return this.boxDistance(e.architecture.min, e.architecture.max) ** 2;
+        }
+        return (e.position[0] - this.camPos[0]) ** 2 + (e.position[1] - this.camPos[1]) ** 2 + (e.position[2] - this.camPos[2]) ** 2;
+      };
       candidates.sort((a, b) => key(a) - key(b));
     }
+    const eye = this.camPos;
+    let quadsDrawn = 0, quadsSkipped = 0;
+    /** Front-facing ranges of one batch for a camera at `local` voxel coordinates. */
+    const faceDraw = (draw: EntityDraw, batch: MeshBatch, local: Vec3, min: ArrayLike<number>, max: ArrayLike<number>) => {
+      if (!draw.visible || !batch.faces) return;
+      const ranges = frontFaceRanges(batch.faces, local, min, max, (draw.ranges ??= []));
+      let drawn = 0;
+      for (let i = 1; i < ranges.length; i += 2) drawn += ranges[i];
+      quadsDrawn += drawn;
+      quadsSkipped += batch.quads - drawn;
+    };
     this.statsState.entitiesOverBudget = Math.max(0, candidates.length - MAX_ENTITIES);
     for (const e of candidates) {
       if (row >= MAX_ENTITIES) break;
@@ -1312,11 +1416,16 @@ export class RumbleV4Renderer {
         const base = row * ENTITY_FLOATS;
         f32.set(fixed.row, base);
         u32[base + 35] = e.geometry.heapOffset;
-        this.bins.insert(row, fixed.min, fixed.max);
+        // Interiors and props with a cull distance join the ray bins only near the view. The margin
+        // keeps the shadows and bounce light they throw into the picture from the edge of the frame.
+        const traced = fixed.detail.cullDistanceM === undefined || this.inView(viewProj, grow(fixed.min, -TRACE_MARGIN_M), grow(fixed.max, TRACE_MARGIN_M));
+        if (traced) this.bins.insert(row, fixed.min, fixed.max);
+        const local = transformPoint(fixed.row as unknown as Mat4, eye);
         for (const item of fixed.draws) {
           if (!item.batch.quads) continue;
           item.draw.tableIndex = row;
           item.draw.visible = this.inView(viewProj, item.min, item.max);
+          faceDraw(item.draw, item.batch, local, item.batch.cells!.min, item.batch.cells!.max);
           draws.push(item.draw);
         }
         row++;
@@ -1360,11 +1469,36 @@ export class RumbleV4Renderer {
       f32.set([...max, e.volume.voxelSizeM], base + 40);
       if ((e.flags & ENTITY_FLAG_CASTS) !== 0) this.bins.insert(row, min, max);
       const visible = this.inView(viewProj, min, max);
-      for (const batch of e.geometry.batches) {
-        if (batch.quads) draws.push({ meshId: batch.meshId, tableIndex: row, castsShadowMap: (e.flags & ENTITY_FLAG_CASTS) !== 0, visible });
+      const local = transformPoint(inv, eye);
+      const records = (e.draws ??= []);
+      const bricked = e.geometry.batches.length > 1 && e.geometry.batches[0].cells !== undefined;
+      if (bricked && (!e.brickModel || e.brickModel.some((value, i) => value !== model[i]))) {
+        e.brickModel = model;
+        e.brickBounds = brickBoundsOf(model, e.geometry.batches);
       }
+      e.geometry.batches.forEach((batch, n) => {
+        if (!batch.quads) return;
+        const draw = (records[n] ??= { meshId: batch.meshId, tableIndex: row, castsShadowMap: false, visible: false, ranges: [] });
+        draw.meshId = batch.meshId;
+        draw.tableIndex = row;
+        draw.castsShadowMap = (e.flags & ENTITY_FLAG_CASTS) !== 0;
+        if (bricked) {
+          draw.low = e.brickBounds!.subarray(n * 6, n * 6 + 3);
+          draw.high = e.brickBounds!.subarray(n * 6 + 3, n * 6 + 6);
+          draw.visible = visible && this.inView(viewProj, draw.low as unknown as Vec3, draw.high as unknown as Vec3);
+          faceDraw(draw, batch, local, batch.cells!.min, batch.cells!.max);
+        } else {
+          draw.low = min;
+          draw.high = max;
+          draw.visible = visible;
+          faceDraw(draw, batch, local, [0, 0, 0], [e.volume.sx, e.volume.sy, e.volume.sz]);
+        }
+        draws.push(draw);
+      });
       row++;
     }
+    this.statsState.entityQuadsDrawn = quadsDrawn;
+    this.statsState.entityQuadsSkipped = quadsSkipped;
     this.frame[FRAME.frameInfo + 1] = row;
     this.frame.set(this.bins.minimum, FRAME.entityMin);
     this.frame.set(this.bins.maximum, FRAME.entityMax);
@@ -1453,10 +1587,12 @@ export class RumbleV4Renderer {
 
   stats(): RendererStats {
     let fineVoxels = 0, fineQuads = 0;
+    const fineGeometry = new Set<SharedGeometry>();
     for (const id of this.architecture.values()) {
       const { geometry } = this.entities.get(id)!;
       fineVoxels += geometry.solidVoxels!;
       for (const batch of geometry.batches) fineQuads += batch.quads;
+      fineGeometry.add(geometry);
     }
     return {
       backend: this.backend.kind,
@@ -1492,6 +1628,11 @@ export class RumbleV4Renderer {
       fineVoxels,
       fineQuads,
       initialArchitectureMs: this.statsState.initialArchitectureMs,
+      fineTemplates: fineGeometry.size,
+      fineHeapBytes: [...fineGeometry].reduce((total, geometry) => total + geometry.heapBytes, 0),
+      fineCulled: this.statsState.fineCulled,
+      entityQuadsDrawn: this.statsState.entityQuadsDrawn,
+      entityQuadsSkipped: this.statsState.entityQuadsSkipped,
       entities: this.entities.size,
       entitiesOverBudget: this.statsState.entitiesOverBudget,
       debris: this.debris.length,
@@ -1513,10 +1654,22 @@ export class RumbleV4Renderer {
   }
 }
 
-/** World box of a range of fine cells. */
-function cellBounds({ origin, volume }: ArchitecturalDetail, cells: CellBox): [Vec3, Vec3] {
-  const at = (cell: Vec3) => cell.map((index, axis) => origin[axis] + index * volume.voxelSizeM) as Vec3;
-  return [at(cells.min), at(cells.max)];
+/** World boxes of a bricked entity's batches under one model matrix: low xyz, high xyz per batch. */
+function brickBoundsOf(model: Mat4, batches: readonly MeshBatch[]): Float32Array {
+  const bounds = new Float32Array(batches.length * 6);
+  batches.forEach((batch, n) => {
+    const { min, max } = batch.cells!;
+    const low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
+    for (let c = 0; c < 8; c++) {
+      const p = transformPoint(model, [c & 1 ? max[0] : min[0], c & 2 ? max[1] : min[1], c & 4 ? max[2] : min[2]]);
+      for (let axis = 0; axis < 3; axis++) {
+        low[axis] = Math.min(low[axis], p[axis]);
+        high[axis] = Math.max(high[axis], p[axis]);
+      }
+    }
+    bounds.set([...low, ...high], n * 6);
+  });
+  return bounds;
 }
 
 function normalizeQuat(q: Quat): Quat {

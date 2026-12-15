@@ -19,7 +19,7 @@ import { MAX_LEAF_CUBES } from './canopy';
 import { SURFACE_LAYERS, SURFACE_LEVELS, SURFACE_WIDTH } from './surface_maps';
 import { IrradianceCache } from './irradiance_cache';
 import { debrisCulling } from './debris_culling';
-import { WorldGeometry, sunHorizonShader } from './visibility';
+import { ENTITY_BOX_FLOATS, INDIRECT_WORDS, WorldGeometry, sunHorizonShader } from './visibility';
 import { WORDS_PER_QUAD, type WorldMeshCache } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
 import { FRAME_FLOATS, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
@@ -130,13 +130,24 @@ export class WebGpuBackend implements RenderBackend {
   private profileSubmission?: Promise<void>;
   private readonly pendingTimings = new Set<Promise<void>>();
   private group1Dirty = true;
+  /** The device takes a first instance in indirect draws, so entity ranges can be occlusion culled. */
+  private indirectRows = false;
+  private entityBoxes = new Float32Array(256 * ENTITY_BOX_FLOATS);
+  private entityArguments = new Uint32Array(256 * INDIRECT_WORDS);
+  /** Per range culled this frame: its mesh, in draw order. */
+  private readonly entityRangeMeshes: MeshBuffer[] = [];
 
   static async create(canvas: HTMLCanvasElement, settings: QualitySettings): Promise<WebGpuBackend | null> {
     if (!('gpu' in navigator) || !navigator.gpu) return null;
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
     if (!adapter) return null;
     const wantTimestamps = adapter.features.has('timestamp-query');
-    const requiredFeatures: GPUFeatureName[] = wantTimestamps ? ['timestamp-query'] : [];
+    // Entity ranges culled on the GPU are drawn indirectly with their table row as first instance.
+    const indirectRows = adapter.features.has('indirect-first-instance');
+    const requiredFeatures: GPUFeatureName[] = [
+      ...(wantTimestamps ? ['timestamp-query' as const] : []),
+      ...(indirectRows ? ['indirect-first-instance' as const] : []),
+    ];
     const device = await adapter.requestDevice({
       requiredFeatures,
       requiredLimits: {
@@ -152,6 +163,7 @@ export class WebGpuBackend implements RenderBackend {
     });
     device.pushErrorScope('validation');
     const backend = new WebGpuBackend(device, wantTimestamps, settings);
+    backend.indirectRows = indirectRows;
     const error = await device.popErrorScope();
     if (error) throw new Error(`WebGPU pipeline validation failed: ${error.message}`);
     // A canvas keeps the first kind of context it hands out, so claim it only once every pipeline
@@ -705,12 +717,48 @@ export class WebGpuBackend implements RenderBackend {
     this.device.queue.writeBuffer(this.wireBuffer, 0, src(vertices));
   }
 
-  private drawMesh(pass: GPURenderPassEncoder, mesh: MeshBuffer, firstInstance: number): void {
+  /** Draw a packed-quad mesh, or only its quad ranges [first, count, ...]. */
+  private drawMesh(pass: GPURenderPassEncoder, mesh: MeshBuffer, firstInstance: number, ranges?: readonly number[]): void {
     pass.setVertexBuffer(0, mesh.buffer);
-    for (let q = 0; q < mesh.quads; q += QUADS_PER_BATCH) {
-      const quads = Math.min(QUADS_PER_BATCH, mesh.quads - q);
-      pass.drawIndexed(quads * 6, 1, 0, q * 4, firstInstance);
+    if (!ranges) {
+      for (let q = 0; q < mesh.quads; q += QUADS_PER_BATCH) pass.drawIndexed(Math.min(QUADS_PER_BATCH, mesh.quads - q) * 6, 1, 0, q * 4, firstInstance);
+      return;
     }
+    for (let r = 0; r < ranges.length; r += 2) {
+      const end = Math.min(mesh.quads, ranges[r] + ranges[r + 1]);
+      for (let q = ranges[r]; q < end; q += QUADS_PER_BATCH) pass.drawIndexed(Math.min(QUADS_PER_BATCH, end - q) * 6, 1, 0, q * 4, firstInstance);
+    }
+  }
+
+  /** One box and one indexed indirect draw per visible entity range that has a world box. */
+  private writeEntityRanges(s: FrameSubmission): number {
+    let count = 0;
+    const add = (mesh: MeshBuffer, row: number, first: number, quads: number, low: ArrayLike<number>, high: ArrayLike<number>) => {
+      if (count * INDIRECT_WORDS >= this.entityArguments.length) {
+        const words = new Uint32Array(this.entityArguments.length * 2);
+        words.set(this.entityArguments);
+        this.entityArguments = words;
+        const boxes = new Float32Array(this.entityBoxes.length * 2);
+        boxes.set(this.entityBoxes);
+        this.entityBoxes = boxes;
+      }
+      this.entityArguments.set([quads * 6, 1, 0, first * 4, row], count * INDIRECT_WORDS);
+      this.entityBoxes.set([low[0], low[1], low[2], 1, high[0], high[1], high[2], 0], count * ENTITY_BOX_FLOATS);
+      this.entityRangeMeshes[count++] = mesh;
+    };
+    for (const draw of s.entityDraws) {
+      if (!draw.visible || !draw.low || !draw.high) continue;
+      const mesh = this.entityMeshes.get(draw.meshId);
+      if (!mesh) continue;
+      const ranges = draw.ranges ?? [0, mesh.quads];
+      for (let r = 0; r < ranges.length; r += 2) {
+        const end = Math.min(mesh.quads, ranges[r] + ranges[r + 1]);
+        for (let q = ranges[r]; q < end; q += QUADS_PER_BATCH) add(mesh, draw.tableIndex, q, Math.min(QUADS_PER_BATCH, end - q), draw.low, draw.high);
+      }
+    }
+    this.entityRangeMeshes.length = count;
+    if (count) this.geometry.writeEntities(this.entityBoxes, this.entityArguments, count);
+    return count;
   }
 
   render(s: FrameSubmission): void {
@@ -727,6 +775,8 @@ export class WebGpuBackend implements RenderBackend {
     }
     if (s.canopy?.length) d.queue.writeBuffer(this.leafBuffer, 0, src(s.canopy));
     this.meshes.writeInstances(s.meshInstances, s.meshInstanceCount);
+    // Before any pass is encoded: growing the cull buffers replaces the visibility bind group.
+    const culledRanges = this.geometry.validOccluders && this.indirectRows ? this.writeEntityRanges(s) : 0;
     let enc = d.createCommandEncoder({ label: 'rumble-v4-frame' });
     const passes: GPUCommandBuffer[] = [];
     const endPass = (pass: GPURenderPassEncoder | GPUComputePassEncoder) => {
@@ -845,6 +895,8 @@ export class WebGpuBackend implements RenderBackend {
     }
 
     endPass(this.geometry.dispatch(enc, this.group0, depthReady ? 'cameraCull' : 'frustumCull', timestamps('chunk-cull')));
+    // Entity ranges hidden behind this frame's world occluders keep zero instances.
+    if (culledRanges) endPass(this.geometry.dispatch(enc, this.group0, 'entityCull', timestamps('entity-cull')));
     this.geometry.validOccluders = true;
     // ---- G-buffer ----
     const gpass = enc.beginRenderPass({
@@ -864,10 +916,18 @@ export class WebGpuBackend implements RenderBackend {
     this.geometry.draw(gpass);
     gpass.setIndexBuffer(this.indexBuffer, 'uint32');
     gpass.setPipeline(this.pipelines.entity);
+    if (culledRanges) {
+      let bound: MeshBuffer | null = null;
+      for (let i = 0; i < culledRanges; i++) {
+        const mesh = this.entityRangeMeshes[i];
+        if (mesh !== bound) gpass.setVertexBuffer(0, (bound = mesh).buffer);
+        gpass.drawIndexedIndirect(this.geometry.entityArguments, i * INDIRECT_WORDS * 4);
+      }
+    }
     for (const draw of s.entityDraws) {
-      if (!draw.visible) continue;
+      if (!draw.visible || draw.ranges?.length === 0 || (culledRanges && draw.low)) continue;
       const mesh = this.entityMeshes.get(draw.meshId);
-      if (mesh) this.drawMesh(gpass, mesh, draw.tableIndex);
+      if (mesh) this.drawMesh(gpass, mesh, draw.tableIndex, draw.ranges);
     }
     if (s.debrisCount > 0) {
       gpass.setPipeline(this.pipelines.debris);

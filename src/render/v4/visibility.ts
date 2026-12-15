@@ -52,6 +52,9 @@ struct DrawArguments { indexCount: u32, instanceCount: atomic<u32> }
 @group(1) @binding(2) var<storage, read_write> draw: DrawArguments;
 @group(1) @binding(3) var<storage, read_write> hierarchy: array<f32>;
 @group(1) @binding(4) var occluders: texture_depth_2d;
+struct EntityBox { low: vec4<f32>, high: vec4<f32> }
+@group(1) @binding(5) var<storage, read> entityBoxes: array<EntityBox>;
+@group(1) @binding(6) var<storage, read_write> entityArguments: array<u32>;
 
 var<workgroup> minimumDepth: array<f32, 64>;
 
@@ -179,6 +182,21 @@ fn cameraCull(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_in
 fn frustumCull(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
   compact(id.x + id.y * 32768u, lane, false, false);
 }
+// Entity raster ranges (fine architecture bricks, props) behind this frame's world occluders draw
+// nothing. Each range owns one indexed indirect draw; an occluded one keeps zero instances.
+@compute @workgroup_size(64)
+fn entityCull(@builtin(global_invocation_id) id: vec3<u32>) {
+  let i = id.x;
+  if (i >= arrayLength(&entityBoxes)) { return; }
+  let box = entityBoxes[i];
+  if (box.low.w == 0.0) { return; }
+  let center = (box.low.xyz + box.high.xyz) * 0.5;
+  let radius = (box.high.xyz - box.low.xyz) * 0.5;
+  let m = frame.viewProj;
+  let clip = m * vec4<f32>(center, 1.0);
+  let span = abs(m[0]) * radius.x + abs(m[1]) * radius.y + abs(m[2]) * radius.z;
+  entityArguments[i * 5u + 1u] = select(1u, 0u, occluded(clip, span));
+}
 @compute @workgroup_size(32)
 fn sunCull(@builtin(workgroup_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
   compact(id.x + id.y * 32768u, lane, true, false);
@@ -195,7 +213,11 @@ function capacityFor(words: Uint32Array): number {
   return 2 ** Math.ceil(Math.log2(words.length / WORDS_PER_QUAD));
 }
 
-type VisibilityPass = 'reduceDepth' | 'cameraCull' | 'frustumCull' | 'sunCull';
+type VisibilityPass = 'reduceDepth' | 'cameraCull' | 'frustumCull' | 'sunCull' | 'entityCull';
+/** Floats per entity box: low xyz and a live flag, high xyz and padding. */
+export const ENTITY_BOX_FLOATS = 8;
+/** u32 words per indexed indirect draw. */
+export const INDIRECT_WORDS = 5;
 
 export class WorldGeometry {
   private readonly layout: GPUBindGroupLayout;
@@ -205,6 +227,11 @@ export class WorldGeometry {
   private indices!: GPUBuffer;
   private vertices!: GPUBuffer;
   private hierarchy!: GPUBuffer;
+  private entityBoxes!: GPUBuffer;
+  /** Indexed indirect arguments of the entity ranges culled this frame. */
+  entityArguments!: GPUBuffer;
+  private entityCapacity = 0;
+  private entityCount = 0;
   private depth?: GPUTexture;
   private bindings?: GPUBindGroup;
   private drawBindings!: GPUBindGroup;
@@ -224,16 +251,45 @@ export class WorldGeometry {
       { binding: 0, visibility: compute, buffer: { type: 'read-only-storage' } },
       ...[1, 2, 3].map((binding) => ({ binding, visibility: compute, buffer: { type: 'storage' as const } })),
       { binding: 4, visibility: compute, texture: { sampleType: 'depth' } },
+      { binding: 5, visibility: compute, buffer: { type: 'read-only-storage' } },
+      { binding: 6, visibility: compute, buffer: { type: 'storage' } },
     ] });
     const layout = device.createPipelineLayout({ bindGroupLayouts: [frameLayout, this.layout] });
     const module = device.createShaderModule({ label: 'visibility', code: visibilityShader });
     const pipeline = (entryPoint: VisibilityPass) => device.createComputePipeline({
       label: entryPoint, layout, compute: { module, entryPoint },
     });
-    this.pipelines = { reduceDepth: pipeline('reduceDepth'), frustumCull: pipeline('frustumCull'), cameraCull: pipeline('cameraCull'), sunCull: pipeline('sunCull') };
+    this.pipelines = {
+      reduceDepth: pipeline('reduceDepth'), frustumCull: pipeline('frustumCull'), cameraCull: pipeline('cameraCull'), sunCull: pipeline('sunCull'),
+      entityCull: pipeline('entityCull'),
+    };
+    this.reserveEntities(256);
     this.chunks = device.createBuffer({ size: Math.ceil(CHUNK_COUNT / 32768) * 32768 * CHUNK_WORDS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.argumentsBuffer = device.createBuffer({ size: 20, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(this.argumentsBuffer, 0, new Uint32Array([6 * 1024, 0, 0, 0, 0]));
+  }
+
+  private reserveEntities(count: number): void {
+    if (count <= this.entityCapacity) return;
+    this.entityCapacity = Math.max(count, this.entityCapacity * 2);
+    this.entityBoxes?.destroy();
+    this.entityArguments?.destroy();
+    this.entityBoxes = this.device.createBuffer({ size: this.entityCapacity * ENTITY_BOX_FLOATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.entityArguments = this.device.createBuffer({
+      size: this.entityCapacity * INDIRECT_WORDS * 4, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.bindings = undefined;
+  }
+
+  /** Upload this frame's entity ranges: world boxes and their indirect draws, all with one instance. */
+  writeEntities(boxes: Float32Array, drawArguments: Uint32Array, count: number): void {
+    this.reserveEntities(count);
+    // Stale boxes past `count` are dead: their live flag is cleared with the upload.
+    const live = Math.max(count, this.entityCount);
+    if (live > count) boxes.fill(0, count * ENTITY_BOX_FLOATS, live * ENTITY_BOX_FLOATS);
+    this.device.queue.writeBuffer(this.entityBoxes, 0, boxes.buffer, boxes.byteOffset, live * ENTITY_BOX_FLOATS * 4);
+    this.device.queue.writeBuffer(this.entityArguments, 0, drawArguments.buffer, drawArguments.byteOffset, count * INDIRECT_WORDS * 4);
+    this.entityCount = count;
   }
 
   resize(depth: GPUTexture): void {
@@ -333,8 +389,10 @@ export class WorldGeometry {
       { binding: 2, resource: { buffer: this.argumentsBuffer } },
       { binding: 3, resource: { buffer: this.hierarchy } },
       { binding: 4, resource: this.depth!.createView() },
+      { binding: 5, resource: { buffer: this.entityBoxes } },
+      { binding: 6, resource: { buffer: this.entityArguments } },
     ] });
-    if (stage !== 'reduceDepth') {
+    if (stage !== 'reduceDepth' && stage !== 'entityCull') {
       encoder.clearBuffer(this.argumentsBuffer, 4, 4);
       encoder.clearBuffer(this.indices, 0, 4);
     }
@@ -343,6 +401,7 @@ export class WorldGeometry {
     pass.setBindGroup(0, frame);
     pass.setBindGroup(1, this.bindings);
     if (stage === 'reduceDepth') pass.dispatchWorkgroups(Math.ceil(this.depth!.width / 32), Math.ceil(this.depth!.height / 32));
+    else if (stage === 'entityCull') pass.dispatchWorkgroups(Math.max(1, Math.ceil(this.entityCount / 64)));
     else if (this.count > 0) {
       // Use a second dispatch dimension for worlds exceeding 65,535 chunks.
       pass.dispatchWorkgroups(Math.min(this.count, 32768), Math.ceil(this.count / 32768));

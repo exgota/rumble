@@ -761,7 +761,8 @@ fn vsEntity(@location(0) packed: vec2<u32>, @builtin(instance_index) inst: u32) 
     var surface = face;
     if ((packed.y & 0x20000000u) != 0u) {
       let plane = vec3<f32>(select(1.0, -1.0, (packed.y & 0x40000000u) != 0u), 0.0, select(1.0, -1.0, (packed.y & 0x80000000u) != 0u));
-      let toEye = normalize(frame.camPos.xyz - wp);
+      // The plane is in the detail's local axes, so compare against the eye direction in that frame too.
+      let toEye = normalize((e.worldToLocal * vec4<f32>(frame.camPos.xyz - wp, 0.0)).xyz);
       surface = mix(face, plane * 0.70710678, smoothstep(0.0, 0.1, min(plane.x * toEye.x, plane.z * toEye.z)));
     }
     o.worldNormal = normalize((e.localToWorld * vec4<f32>(surface, 0.0)).xyz);

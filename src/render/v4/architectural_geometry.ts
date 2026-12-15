@@ -110,6 +110,46 @@ export function meshBrick(volume: VoxelVolume, box: CellBox): Uint32Array {
   return Math.abs(volume.voxelSizeM - FACADE_CELL_M) < 1e-9 ? markDiagonalRuns(volume, words) : words;
 }
 
+/**
+ * Greedy-mesh one brick of a prop volume in volume cell coordinates, with the corner-occupancy
+ * normals of `meshVolume`. Bricks of one volume together hold the faces `meshVolume` makes, split at
+ * brick seams, each with the same corner occlusion and normal.
+ */
+export function meshVolumeBrick(volume: VoxelVolume, box: CellBox): Uint32Array {
+  const { sx, sy, sz, data } = volume;
+  const [x0, y0, z0] = box.min;
+  const [x1, y1, z1] = box.max;
+  const nx = x1 - x0, ny = y1 - y0, nz = z1 - z0;
+  const px = nx + 2, py = ny + 2;
+  padded.fill(0, 0, px * py * (nz + 2));
+  const first = Math.max(0, x0 - 1);
+  const end = Math.min(sx, x1 + 1);
+  let solid = false;
+  for (let z = Math.max(0, z0 - 1); z < Math.min(sz, z1 + 1); z++)
+    for (let y = Math.max(0, y0 - 1); y < Math.min(sy, y1 + 1); y++) {
+      const source = sx * (y + sy * z);
+      padded.set(data.subarray(source + first, source + end), first - x0 + 1 + px * (y - y0 + 1 + py * (z - z0 + 1)));
+      if (!solid && y >= y0 && y < y1 && z >= z0 && z < z1)
+        for (let x = x0; x < x1 && !solid; x++) solid = data[source + x] !== 0;
+    }
+  writer.reset();
+  if (!solid) return writer.snapshot();
+  greedyMeshPadded(padded, nx, ny, nz, x0, y0, z0, writer);
+  const words = writer.snapshot();
+  // As in `meshVolume`: three signed seven-bit corner-occupancy components above material and AO.
+  for (let i = 0; i < words.length; i += 2) {
+    const vertex = words[i];
+    const x = (vertex & 1023) - x0, y = ((vertex >>> 10) & 511) - y0, z = ((vertex >>> 19) & 1023) - z0;
+    let gx = 0, gy = 0, gz = 0;
+    for (let k = 0; k <= 1; k++) for (let j = 0; j <= 1; j++) for (let u = 0; u <= 1; u++) {
+      if (!padded[x + u + px * (y + j + py * (z + k))]) continue;
+      gx += 1 - u * 2; gy += 1 - j * 2; gz += 1 - k * 2;
+    }
+    words[i + 1] |= ((gx & 127) << 10) | ((gy & 127) << 17) | ((gz & 127) << 24);
+  }
+  return words;
+}
+
 const solidCell = (volume: VoxelVolume, x: number, y: number, z: number): boolean =>
   x >= 0 && y >= 0 && z >= 0 && x < volume.sx && y < volume.sy && z < volume.sz &&
   volume.data[x + volume.sx * (y + volume.sy * z)] !== 0;
@@ -341,3 +381,60 @@ export const reachesBrick = (change: CellBox, brick: CellBox): boolean =>
     const margin = axis === 1 ? 0 : OUTLINE_REACH_CELLS;
     return change.min[axis] <= brick.max[axis] + margin && change.max[axis] >= brick.min[axis] - margin;
   });
+
+// ------------------------------------------------------------------------- face-direction ranges
+
+/**
+ * Order of the face directions in a sorted mesh: +X, +Z, +Y, -X, -Z, -Y (normal ids 0, 4, 2, 1, 5, 3).
+ * A camera above a mesh and beside it sees one X, one Z and the +Y family; in this order three of
+ * those four combinations are one contiguous range, so most meshes draw in one call.
+ */
+const FACE_ORDER = [0, 4, 2, 1, 5, 3] as const;
+const FACE_SLOT = [0, 3, 2, 5, 1, 4] as const;
+
+/**
+ * Quads of a packed voxel mesh grouped by the face direction in the top three bits of each quad's
+ * first word (normal id 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z), in `FACE_ORDER`. `faces[k]` is the
+ * first quad of the k-th direction in that order and `faces[6]` the quad count. Order within a
+ * direction is kept, so the mesh draws the same image.
+ */
+export function sortQuadsByFace(words: Uint32Array): { words: Uint32Array; faces: Uint32Array } {
+  const quads = words.length / 8;
+  const faces = new Uint32Array(7);
+  for (let quad = 0; quad < quads; quad++) faces[FACE_SLOT[words[quad * 8] >>> 29] + 1]++;
+  for (let k = 1; k < 7; k++) faces[k] += faces[k - 1];
+  let sorted = true;
+  for (let quad = 1; quad < quads && sorted; quad++) sorted = FACE_SLOT[words[quad * 8] >>> 29] >= FACE_SLOT[words[(quad - 1) * 8] >>> 29];
+  if (sorted) return { words, faces };
+  const next = faces.slice(0, 6);
+  const output = new Uint32Array(words.length);
+  for (let quad = 0; quad < quads; quad++) {
+    const target = next[FACE_SLOT[words[quad * 8] >>> 29]]++;
+    output.set(words.subarray(quad * 8, quad * 8 + 8), target * 8);
+  }
+  return { words: output, faces };
+}
+
+/**
+ * Quad ranges [first, count, ...] of a face-sorted mesh that can face a camera at `eye`, both in
+ * the mesh's own voxel coordinates. Every face of the mesh lies inside the cell box [min, max]: a
+ * +X face sits on a plane x >= min.x + 1 and faces the eye only when eye.x is beyond its plane, so a
+ * direction is dropped only when every one of its faces would be culled as a back face anyway.
+ */
+export function frontFaceRanges(faces: Uint32Array, eye: ArrayLike<number>, min: ArrayLike<number>, max: ArrayLike<number>, out: number[]): number[] {
+  out.length = 0;
+  const margin = 1e-3;
+  let first = -1;
+  for (let k = 0; k <= 6; k++) {
+    const d = k < 6 ? FACE_ORDER[k] : 0;
+    const axis = d >> 1;
+    const front = k < 6 && (d & 1 ? eye[axis] < max[axis] + margin : eye[axis] > min[axis] - margin);
+    if (front) {
+      if (first < 0 && faces[k + 1] > faces[k]) first = faces[k];
+      continue;
+    }
+    if (first >= 0 && faces[k] > first) out.push(first, faces[k] - first);
+    first = -1;
+  }
+  return out;
+}

@@ -24,7 +24,19 @@ export interface FrameSubmission {
   entityBins: Uint32Array;
   /** Raster draws: entity mesh id + its row in the entity table. `castsShadowMap` draws are redrawn
    * with the moving casters, `staticShadowMap` draws only when the static sun depth is. */
-  entityDraws: Array<{ meshId: number; tableIndex: number; castsShadowMap: boolean; visible: boolean; staticShadowMap?: boolean }>;
+  entityDraws: Array<{
+    meshId: number;
+    tableIndex: number;
+    castsShadowMap: boolean;
+    visible: boolean;
+    staticShadowMap?: boolean;
+    /** G-buffer quad ranges [first, count, ...] whose faces can look at the camera. Absent: every quad.
+     * Shadow passes always draw the whole mesh. */
+    ranges?: number[];
+    /** World box of the draw, for occlusion culling against the world's depth. Absent: never culled. */
+    low?: ArrayLike<number>;
+    high?: ArrayLike<number>;
+  }>;
   /** Region indices to rasterise in the G-buffer pass (frustum culled). */
   visibleRegions: number[];
   /** Region indices for the sun shadow map pass. */

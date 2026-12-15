@@ -19,13 +19,15 @@ import { temporalGlShader } from './temporal';
 import { BIN_DIMENSIONS, BIN_TEXTURE_HEIGHT } from './entity_bins';
 import { QUALITY_PRESETS } from './quality';
 import { GpuTimings } from './gpu_timing';
-import { CHUNK_COUNT, CHUNKS_X, CHUNKS_Y, CHUNKS_Z } from '../../voxel/world';
+import { CHUNK_COUNT, CHUNKS_X, CHUNKS_Y, CHUNKS_Z, WORLD_ORIGIN } from '../../voxel/world';
+import { VOXEL_SIZE_M } from '../../shared/v4_protocol';
 import { SLOT_MASK_OFFSET, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
-import { WORDS_PER_QUAD, regionOfChunk, type WorldMeshCache } from '../../voxel/mesher';
+import { WORDS_PER_QUAD, WorldMeshCache, regionOfChunk } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
 import { WebGl2Meshes } from './mesh_webgl2';
 import type { MeshTextureSource } from './mesh_webgpu';
-import { FRAME_FLOATS, HEAP_TEXTURE_WIDTH, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
+import { FRAME, FRAME_FLOATS, HEAP_TEXTURE_WIDTH, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
+import { frontFaceRanges, sortQuadsByFace } from './architectural_geometry';
 import { buildDistantDistrict } from './district';
 import { MAX_LEAF_CUBES } from './canopy';
 import { SURFACE_LAYERS, SURFACE_LEVELS, SURFACE_WIDTH } from './surface_maps';
@@ -106,6 +108,9 @@ interface MeshBuffer {
   quads: number;
   capacityBytes: number;
   words: Uint32Array;
+  /** A world region: the mesher's array it was uploaded from, and its face-direction starts. */
+  source?: Uint32Array;
+  faces?: Uint32Array;
 }
 
 interface Program {
@@ -186,6 +191,7 @@ export class WebGl2Backend implements RenderBackend {
   private wireVertexCount = 0;
   private readonly emptyVao: WebGLVertexArrayObject;
   private readonly regionMeshes = new Map<number, MeshBuffer>();
+  private readonly regionRanges: number[] = [];
   private readonly entityMeshes = new Map<number, MeshBuffer>();
   private readonly skylineTexture: WebGLTexture;
   private readonly chunkTableTexture: WebGLTexture;
@@ -607,8 +613,15 @@ export class WebGl2Backend implements RenderBackend {
     for (const region of regions) {
       // A rebuilt region gets a new array, so the same array is already resident.
       const words = meshes.regionMeshes[region];
-      if (words && this.regionMeshes.get(region)?.words === words) continue;
-      this.uploadMesh(this.regionMeshes, region, words);
+      if (words && this.regionMeshes.get(region)?.source === words) continue;
+      // Grouped by face direction, so the G-buffer draws only the directions that face the camera.
+      const sorted = words && sortQuadsByFace(words);
+      this.uploadMesh(this.regionMeshes, region, sorted?.words);
+      const uploaded = this.regionMeshes.get(region);
+      if (uploaded && sorted) {
+        uploaded.source = words;
+        uploaded.faces = sorted.faces;
+      }
     }
   }
 
@@ -818,14 +831,20 @@ export class WebGl2Backend implements RenderBackend {
     return program;
   }
 
-  /** Draw a packed-quad mesh in QUADS_PER_BATCH batches (base vertex emulated by attribute offset). */
-  private drawMesh(mesh: MeshBuffer): void {
+  /** Draw a packed-quad mesh in QUADS_PER_BATCH batches (base vertex emulated by attribute offset),
+   * or only its quad ranges [first, count, ...]. */
+  private drawMesh(mesh: MeshBuffer, ranges?: readonly number[]): void {
     const gl = this.gl;
     gl.bindBuffer(gl.ARRAY_BUFFER, mesh.buffer);
-    for (let q = 0; q < mesh.quads; q += QUADS_PER_BATCH) {
-      const quads = Math.min(QUADS_PER_BATCH, mesh.quads - q);
-      gl.vertexAttribIPointer(0, 2, gl.UNSIGNED_INT, 8, q * 4 * 8);
-      gl.drawElements(gl.TRIANGLES, quads * 6, gl.UNSIGNED_INT, 0);
+    const count = ranges ? ranges.length : 2;
+    for (let r = 0; r < count; r += 2) {
+      const first = ranges ? ranges[r] : 0;
+      const end = ranges ? Math.min(mesh.quads, first + ranges[r + 1]) : mesh.quads;
+      for (let q = first; q < end; q += QUADS_PER_BATCH) {
+        const quads = Math.min(QUADS_PER_BATCH, end - q);
+        gl.vertexAttribIPointer(0, 2, gl.UNSIGNED_INT, 8, q * 4 * 8);
+        gl.drawElements(gl.TRIANGLES, quads * 6, gl.UNSIGNED_INT, 0);
+      }
     }
   }
 
@@ -952,18 +971,23 @@ export class WebGl2Backend implements RenderBackend {
     gl.frontFace(gl.CCW);
     gl.bindVertexArray(this.voxelVao);
     this.use('world');
+    // Region quads are in world voxel units. Top faces are always drawn: fitted road caps slope.
+    const eye = [0, 1, 2].map((axis) => (s.frame[FRAME.camPos + axis] - WORLD_ORIGIN[axis]) / VOXEL_SIZE_M);
     for (const r of s.visibleRegions) {
       const mesh = this.regionMeshes.get(r);
-      if (mesh) this.drawMesh(mesh);
+      if (!mesh) continue;
+      const bounds = WorldMeshCache.regionBoundsVoxels(r);
+      const ranges = mesh.faces && frontFaceRanges(mesh.faces, eye, [bounds[0], -Infinity, bounds[2]], [bounds[3], bounds[4], bounds[5]], this.regionRanges);
+      if (!ranges || ranges.length) this.drawMesh(mesh, ranges);
     }
     if (s.entityDraws.length > 0) {
       const program = this.use('entity');
       for (const draw of s.entityDraws) {
-        if (!draw.visible) continue;
+        if (!draw.visible || draw.ranges?.length === 0) continue;
         const mesh = this.entityMeshes.get(draw.meshId);
         if (!mesh) continue;
         gl.uniform1i(program.entity, draw.tableIndex);
-        this.drawMesh(mesh);
+        this.drawMesh(mesh, draw.ranges);
       }
     }
     if (debrisCount > 0) {

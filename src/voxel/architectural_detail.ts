@@ -1,27 +1,198 @@
 /**
- * Architectural detail stored finer than the 20 cm world: upper Painted Ladies fronts and lamps.
+ * Architectural detail stored finer than the 20 cm world: house fronts, lamps, interiors and props.
  *
- * Each detail is a dense voxel volume aligned with the world axes. Cell (x, y, z) covers
- * `origin + (x, y, z) * s` up to `origin + (x + 1, y + 1, z + 1) * s`, where s is the volume's
- * `voxelSizeM`. Details are not part of the world's solid count, occupancy or support search.
+ * Each detail places a dense voxel volume on the world axes, turned a whole number of quarter turns
+ * about +Y. Placed cell (a, b, c) covers `origin + (a, b, c) * s` up to `origin + (a + 1, b + 1, c + 1) * s`,
+ * where s is the volume's `voxelSizeM` and `origin` is the minimum world corner of the placed volume.
+ * One quarter turn takes local +X to world -Z and local +Z to world +X, so a turned volume still
+ * lies exactly on its own cell lattice. Details are not part of the world's solid count, occupancy or
+ * support search.
+ *
+ * Many details may share one `VoxelVolume` (a template). An edit never writes into a volume that
+ * another detail uses or that is marked `shared`: the edited detail first receives its own copy
+ * (copy on write), and its siblings keep the original cells and the GPU copy of them.
  *
  * Support: a fine cell is anchored when the 20 cm voxel holding its centre, or one of that voxel's
  * six face neighbours, is solid. After an edit, face-connected pieces of a volume that no longer
  * reach an anchored cell are removed. Support does not pass from one volume to another.
  */
-import { VOXEL_SIZE_M, VoxelMat, type Vec3, type VoxelCarveBeamOp, type VoxelCarveSphereOp } from '../shared/v4_protocol';
+import { VOXEL_SIZE_M, VoxelMat, type Quat, type Vec3, type VoxelCarveBeamOp, type VoxelCarveSphereOp } from '../shared/v4_protocol';
 import { MATERIAL_TABLE_SIZE, VOXEL_FLAG_SCORCHED, VOXEL_MATERIAL_MASK, materialSpec } from './materials';
 import { fbm3, hash3 } from './noise';
 import { VoxelVolume } from './sculpt';
 import { CHUNKS_X, CHUNKS_Y, CHUNKS_Z, CHUNK_SHIFT, WORLD_ORIGIN, chunkIndexOf, type VoxelWorld } from './world';
 
+export type ArchitecturalKind = 'facade' | 'lamp' | 'interior' | 'district' | 'prop';
+export type QuarterTurns = 0 | 1 | 2 | 3;
+
 export interface ArchitecturalDetail {
-  kind: 'facade' | 'lamp';
-  /** Minimum world corner of the volume, metres. */
+  kind: ArchitecturalKind;
+  /** Minimum world corner of the placed (turned) volume, metres. */
   origin: Vec3;
-  /** Dense cells in world X, Y, Z order; `voxelSizeM` is the edge of one cell in metres. */
+  /** Dense cells in local X, Y, Z order; `voxelSizeM` is the edge of one cell in metres. */
   volume: VoxelVolume;
   houseId?: number;
+  /** Quarter turns about +Y. Omitted means 0. */
+  quarterTurns?: QuarterTurns;
+  /** Farthest camera distance, metres, at which the renderer draws or traces the volume. Omitted: always. */
+  cullDistanceM?: number;
+  /** The volume is a template: copy it before any edit even when this detail is its only user. */
+  shared?: boolean;
+}
+
+/** Where the cells of a detail's volume lie on its world-aligned placed grid. */
+export interface ArchitecturalPlacement {
+  turns: QuarterTurns;
+  /** Placed cell counts along world X, Y and Z. */
+  dims: [number, number, number];
+  /** Local data index of placed cell (a, b, c) is `base + a * strides[0] + b * strides[1] + c * strides[2]`. */
+  base: number;
+  strides: [number, number, number];
+}
+
+export function placementOf(detail: ArchitecturalDetail): ArchitecturalPlacement {
+  const { sx, sy, sz } = detail.volume;
+  const layer = sx * sy;
+  switch (detail.quarterTurns ?? 0) {
+    case 1:
+      return { turns: 1, dims: [sz, sy, sx], base: sx - 1, strides: [layer, sx, -1] };
+    case 2:
+      return { turns: 2, dims: [sx, sy, sz], base: sx - 1 + layer * (sz - 1), strides: [-1, sx, -layer] };
+    case 3:
+      return { turns: 3, dims: [sz, sy, sx], base: layer * (sz - 1), strides: [-layer, sx, 1] };
+    default:
+      return { turns: 0, dims: [sx, sy, sz], base: 0, strides: [1, sx, layer] };
+  }
+}
+
+/** Placed cell of local cell (x, y, z). */
+export function placedCell(detail: ArchitecturalDetail, x: number, y: number, z: number): [number, number, number] {
+  const { sx, sz } = detail.volume;
+  switch (detail.quarterTurns ?? 0) {
+    case 1:
+      return [z, y, sx - 1 - x];
+    case 2:
+      return [sx - 1 - x, y, sz - 1 - z];
+    case 3:
+      return [sz - 1 - z, y, x];
+    default:
+      return [x, y, z];
+  }
+}
+
+/** Local cell of placed cell (a, b, c). */
+export function localCell(detail: ArchitecturalDetail, a: number, b: number, c: number): [number, number, number] {
+  const { sx, sz } = detail.volume;
+  switch (detail.quarterTurns ?? 0) {
+    case 1:
+      return [sx - 1 - c, b, a];
+    case 2:
+      return [sx - 1 - a, b, sz - 1 - c];
+    case 3:
+      return [c, b, sz - 1 - a];
+    default:
+      return [a, b, c];
+  }
+}
+
+/** Placed cell of a local data index. */
+function placedCellOfIndex(detail: ArchitecturalDetail, index: number): [number, number, number] {
+  const { sx, sy } = detail.volume;
+  return placedCell(detail, index % sx, Math.floor(index / sx) % sy, Math.floor(index / (sx * sy)));
+}
+
+/** World centre of the cell at a local data index. */
+export function cellCentre(detail: ArchitecturalDetail, index: number): Vec3 {
+  const size = detail.volume.voxelSizeM;
+  const [a, b, c] = placedCellOfIndex(detail, index);
+  return [detail.origin[0] + (a + 0.5) * size, detail.origin[1] + (b + 0.5) * size, detail.origin[2] + (c + 0.5) * size];
+}
+
+/** World box [min, max] of a detail's placed volume. */
+export function detailBounds(detail: ArchitecturalDetail): [Vec3, Vec3] {
+  const { dims } = placementOf(detail);
+  const size = detail.volume.voxelSizeM;
+  const { origin } = detail;
+  return [[...origin], [origin[0] + dims[0] * size, origin[1] + dims[1] * size, origin[2] + dims[2] * size]];
+}
+
+/** World box of local cells [min, max), as the placed cells they turn into. */
+export function localBoxBounds(detail: ArchitecturalDetail, min: Vec3, max: Vec3): [Vec3, Vec3] {
+  const first = placedCell(detail, min[0], min[1], min[2]);
+  const last = placedCell(detail, max[0] - 1, max[1] - 1, max[2] - 1);
+  const size = detail.volume.voxelSizeM;
+  const low = [0, 0, 0] as Vec3, high = [0, 0, 0] as Vec3;
+  for (let axis = 0; axis < 3; axis++) {
+    low[axis] = detail.origin[axis] + Math.min(first[axis], last[axis]) * size;
+    high[axis] = detail.origin[axis] + (Math.max(first[axis], last[axis]) + 1) * size;
+  }
+  return [low, high];
+}
+
+/** Rotation of the placed volume about +Y. */
+export function quarterTurnRotation(turns: QuarterTurns): Quat {
+  const half = (turns * Math.PI) / 4;
+  return turns === 0 ? [0, 0, 0, 1] : turns === 2 ? [0, 1, 0, 0] : [0, Math.sin(half), 0, Math.cos(half)];
+}
+
+/**
+ * Column-major matrix from local voxel coordinates (0..sx, 0..sy, 0..sz) to world metres. The
+ * entries are exactly 0 or +-voxelSizeM, so turned cells land on the same lattice as unturned ones.
+ */
+export function placementMatrix(detail: ArchitecturalDetail): Float32Array {
+  const { sx, sz, voxelSizeM: s } = detail.volume;
+  const [ox, oy, oz] = detail.origin;
+  const m = new Float32Array(16);
+  m[5] = s;
+  m[15] = 1;
+  m[13] = oy;
+  switch (detail.quarterTurns ?? 0) {
+    case 1: // local x -> world -z, local z -> world +x
+      m[2] = -s; m[8] = s; m[12] = ox; m[14] = oz + sx * s;
+      break;
+    case 2:
+      m[0] = -s; m[10] = -s; m[12] = ox + sx * s; m[14] = oz + sz * s;
+      break;
+    case 3: // local x -> world +z, local z -> world -x
+      m[2] = s; m[8] = -s; m[12] = ox + sz * s; m[14] = oz;
+      break;
+    default:
+      m[0] = s; m[10] = s; m[12] = ox; m[14] = oz;
+  }
+  return m;
+}
+
+// ------------------------------------------------------------------------------ copy on write
+
+/** How many details place each volume. */
+export function countVolumeReferences(details: readonly ArchitecturalDetail[]): Map<VoxelVolume, number> {
+  const counts = new Map<VoxelVolume, number>();
+  for (const detail of details) counts.set(detail.volume, (counts.get(detail.volume) ?? 0) + 1);
+  return counts;
+}
+
+/** Copies made by copy on write since the page loaded, for diagnostics and tests. */
+export const copyOnWriteStatistics = { copies: 0, bytes: 0 };
+
+/**
+ * The volume a detail may edit: its own when nothing else uses it, otherwise a fresh copy that
+ * replaces `detail.volume`. Call before writing any cell. `references` is updated when given.
+ */
+export function exclusiveVolume(world: VoxelWorld, detail: ArchitecturalDetail, references?: Map<VoxelVolume, number>): VoxelVolume {
+  const original = detail.volume;
+  const users = references ? (references.get(original) ?? 0) : world.architecturalDetails.reduce((n, other) => n + (other.volume === original ? 1 : 0), 0);
+  if (!detail.shared && users <= 1) return original;
+  const copy = new VoxelVolume(original.sx, original.sy, original.sz, original.voxelSizeM);
+  copy.data.set(original.data);
+  detail.volume = copy;
+  delete detail.shared;
+  if (references) {
+    references.set(original, users - 1);
+    references.set(copy, 1);
+  }
+  copyOnWriteStatistics.copies++;
+  copyOnWriteStatistics.bytes += copy.data.length;
+  return copy;
 }
 
 export interface ArchitecturalCarveResult {
@@ -70,14 +241,13 @@ function materialResistance(material: number, strength: number, exposeStuds: boo
   return resist;
 }
 
-/** Cell range [x0, x1) x [y0, y1) x [z0, z1). */
+/** Placed cell range [a0, a1) x [b0, b1) x [c0, c1). */
 type CellRange = [number, number, number, number, number, number];
 
-/** Cells whose centres lie inside a world box, or null when the box misses the volume. */
-function cellRange(detail: ArchitecturalDetail, min: Vec3, max: Vec3): CellRange | null {
+/** Placed cells whose centres lie inside a world box, or null when the box misses the volume. */
+function cellRange(detail: ArchitecturalDetail, dims: readonly number[], min: Vec3, max: Vec3): CellRange | null {
   const { origin, volume } = detail;
   const size = volume.voxelSizeM;
-  const dims = [volume.sx, volume.sy, volume.sz];
   const range: CellRange = [0, 0, 0, 0, 0, 0];
   for (let axis = 0; axis < 3; axis++) {
     const first = Math.max(0, Math.ceil((min[axis] - origin[axis]) / size - 0.5));
@@ -89,12 +259,18 @@ function cellRange(detail: ArchitecturalDetail, min: Vec3, max: Vec3): CellRange
   return range;
 }
 
+/**
+ * The cells an op removes or scorches, found without writing: the volume may be a template that
+ * other details still show. `editDetails` writes them after copy on write.
+ */
 interface CellEdit {
+  /** Placed cells the op could reach. */
   range: CellRange;
-  /** Indices of the cells removed by the edit itself. */
+  /** Local data indices of the cells removed by the edit itself. */
   removed: number[];
   materials: number[];
-  scorched: boolean;
+  /** Local data indices of cells newly scorched. */
+  scorched: number[];
 }
 
 function carveSphereCells(detail: ArchitecturalDetail, op: VoxelCarveSphereOp): CellEdit | null {
@@ -103,17 +279,19 @@ function carveSphereCells(detail: ArchitecturalDetail, op: VoxelCarveSphereOp): 
   // The reach of `carveSphere`: a whole number of world voxels beyond the widest crater or scorch.
   const reach = Math.ceil(Math.max(radius * 1.7, scorch) / VOXEL_SIZE_M + 1) * VOXEL_SIZE_M;
   const [cx, cy, cz] = op.center;
-  const range = cellRange(detail, [cx - reach, cy - reach, cz - reach], [cx + reach, cy + reach, cz + reach]);
+  const placement = placementOf(detail);
+  const range = cellRange(detail, placement.dims, [cx - reach, cy - reach, cz - reach], [cx + reach, cy + reach, cz + reach]);
   if (!range) return null;
   const [x0, x1, y0, y1, z0, z1] = range;
   const { volume, origin } = detail;
-  const { data, sx, sy } = volume;
+  const { data } = volume;
+  const { base, strides: [sa, sb, sc] } = placement;
   const size = volume.voxelSizeM;
   const seed = op.seed ?? 0;
   const exposeStuds = op.exposeStuds ?? true;
   const noiseScale = 0.42 / Math.max(1, radius / VOXEL_SIZE_M / 6);
   const grainSpan = Math.min(0.28 * radius, GRAIN_LIMIT_M);
-  const edit: CellEdit = { range, removed: [], materials: [], scorched: false };
+  const edit: CellEdit = { range, removed: [], materials: [], scorched: [] };
   const resistances = new Float64Array(MATERIAL_TABLE_SIZE);
 
   const lattice = (axis: number, cell: number): number => Math.floor((origin[axis] + (cell + 0.5) * size) / NOISE_CELL_M);
@@ -141,8 +319,9 @@ function carveSphereCells(detail: ArchitecturalDetail, op: VoxelCarveSphereOp): 
       const half = Math.sqrt(span);
       const first = Math.max(x0, Math.ceil((cx - half - origin[0]) / size - 0.5));
       const end = Math.min(x1, Math.floor((cx + half - origin[0]) / size - 0.5) + 1);
+      const row = base + y * sb + z * sc;
       for (let x = first; x < end; x++) {
-        const index = x + sx * (y + sy * z);
+        const index = row + x * sa;
         const value = data[index];
         if (value === 0) continue;
         const px = origin[0] + (x + 0.5) * size;
@@ -159,14 +338,10 @@ function carveSphereCells(detail: ArchitecturalDetail, op: VoxelCarveSphereOp): 
             if (scorched || distance >= scorch * (1 + jag * 0.5)) continue;
             const timber = exposeStuds && (material === VoxelMat.WoodStud || material === VoxelMat.WoodPlank);
             const chance = timber ? (distance > radius * 0.9 ? 0.55 : 0.16) : 0.85;
-            if (grainHash(material, px, py, pz, seed + 7) < chance) {
-              data[index] = value | VOXEL_FLAG_SCORCHED;
-              edit.scorched = true;
-            }
+            if (grainHash(material, px, py, pz, seed + 7) < chance) edit.scorched.push(index);
             continue;
           }
         }
-        data[index] = 0;
         edit.removed.push(index);
         edit.materials.push(material);
       }
@@ -181,11 +356,12 @@ function carveBeamCells(detail: ArchitecturalDetail, op: VoxelCarveBeamOp): Cell
   const reach = radius * 2 + BEAM_SCORCH_M;
   const { volume, origin } = detail;
   const size = volume.voxelSizeM;
+  const placement = placementOf(detail);
+  const { dims, base, strides: [sa, sb, sc] } = placement;
   const [ax, ay, az] = op.start;
   const ex = op.end[0] - ax, ey = op.end[1] - ay, ez = op.end[2] - az;
   // Clip the axis to the volume grown by the reach, so a long beam visits only nearby cells.
   let near = 0, far = 1;
-  const dims = [volume.sx, volume.sy, volume.sz];
   for (let axis = 0; axis < 3; axis++) {
     const start = op.start[axis], delta = op.end[axis] - start;
     const low = origin[axis] - reach, high = origin[axis] + dims[axis] * size + reach;
@@ -205,19 +381,20 @@ function carveBeamCells(detail: ArchitecturalDetail, op: VoxelCarveBeamOp): Cell
     min[axis] = Math.min(a, b) - reach;
     max[axis] = Math.max(a, b) + reach;
   }
-  const range = cellRange(detail, min, max);
+  const range = cellRange(detail, dims, min, max);
   if (!range) return null;
   const [x0, x1, y0, y1, z0, z1] = range;
-  const { data, sx, sy } = volume;
+  const { data } = volume;
   const length2 = ex * ex + ey * ey + ez * ez || 1;
-  const edit: CellEdit = { range, removed: [], materials: [], scorched: false };
+  const edit: CellEdit = { range, removed: [], materials: [], scorched: [] };
   const resistances = new Float64Array(MATERIAL_TABLE_SIZE);
   for (let z = z0; z < z1; z++) {
     const pz = origin[2] + (z + 0.5) * size;
     for (let y = y0; y < y1; y++) {
       const py = origin[1] + (y + 0.5) * size;
+      const row = base + y * sb + z * sc;
       for (let x = x0; x < x1; x++) {
-        const index = x + sx * (y + sy * z);
+        const index = row + x * sa;
         const value = data[index];
         if (value === 0) continue;
         const px = origin[0] + (x + 0.5) * size;
@@ -229,13 +406,9 @@ function carveBeamCells(detail: ArchitecturalDetail, op: VoxelCarveBeamOp): Cell
         let effective = radius * 0.75 * resist;
         if (!(distance < effective)) effective = radius * (1 + (grainHash(material, px, py, pz, 991) - 0.5) * 0.5) * resist;
         if (distance < effective) {
-          data[index] = 0;
           edit.removed.push(index);
           edit.materials.push(material);
-        } else if (distance < effective + BEAM_SCORCH_M && !(value & VOXEL_FLAG_SCORCHED)) {
-          data[index] = value | VOXEL_FLAG_SCORCHED;
-          edit.scorched = true;
-        }
+        } else if (distance < effective + BEAM_SCORCH_M && !(value & VOXEL_FLAG_SCORCHED)) edit.scorched.push(index);
       }
     }
   }
@@ -244,18 +417,26 @@ function carveBeamCells(detail: ArchitecturalDetail, op: VoxelCarveBeamOp): Cell
 
 // ---------------------------------------------------------------------------------- support
 
-/** The 20 cm voxels under one volume, and which of them can hold fine cells. */
+/** The 20 cm voxels under one placed volume, and which of them can hold fine cells. */
 interface SupportState {
   base: [number, number, number];
   dims: [number, number, number];
-  /** Fine cell along an axis to world voxel offset from `base`. */
+  /** Placed cell along a world axis to world voxel offset from `base`. */
   offsets: [Int32Array, Int32Array, Int32Array];
-  /** World voxel offset to the first fine cell in it, with one trailing end entry. */
+  /** World voxel offset to the first placed cell in it, with one trailing end entry. */
   firsts: [Int32Array, Int32Array, Int32Array];
+  /**
+   * Local cell along each local axis to its world voxel offset, already multiplied by the stride of
+   * the world axis it turns into, so an anchor slot is `local[0][x] + local[1][y] + local[2][z]`.
+   */
+  local: [Int32Array, Int32Array, Int32Array];
   anchors: Uint8Array;
   chunks: number[];
   /** Sum of the covering chunk versions when `anchors` was read. */
   signature: number;
+  /** The placement the state was built for. A changed turn or origin needs a new state. */
+  turns: QuarterTurns;
+  origin: Vec3;
 }
 
 const supportStates = new WeakMap<ArchitecturalDetail, SupportState>();
@@ -286,11 +467,12 @@ function readAnchors(world: VoxelWorld, { base, dims }: SupportState): Uint8Arra
 function createSupportState(world: VoxelWorld, detail: ArchitecturalDetail): SupportState {
   const { volume, origin } = detail;
   const size = volume.voxelSizeM;
+  const placement = placementOf(detail);
   const base: [number, number, number] = [0, 0, 0];
   const dims: [number, number, number] = [0, 0, 0];
   const offsets = [] as unknown as SupportState['offsets'];
   const firsts = [] as unknown as SupportState['firsts'];
-  [volume.sx, volume.sy, volume.sz].forEach((count, axis) => {
+  placement.dims.forEach((count, axis) => {
     const voxelOf = (cell: number): number => Math.floor((origin[axis] + (cell + 0.5) * size - WORLD_ORIGIN[axis]) / VOXEL_SIZE_M);
     base[axis] = voxelOf(0);
     dims[axis] = voxelOf(count - 1) - base[axis] + 1;
@@ -302,6 +484,18 @@ function createSupportState(world: VoxelWorld, detail: ArchitecturalDetail): Sup
     }
     for (let n = dims[axis] - 1; n >= 0; n--) firsts[axis][n] = Math.min(firsts[axis][n], firsts[axis][n + 1]);
   });
+  const weights = [1, dims[0], dims[0] * dims[1]];
+  const counts = [volume.sx, volume.sy, volume.sz];
+  const local = counts.map((count, localAxis) => {
+    const axis = axisOfLocal(placement.turns, localAxis);
+    const table = new Int32Array(count);
+    const at: [number, number, number] = [0, 0, 0];
+    for (let cell = 0; cell < count; cell++) {
+      at[localAxis] = cell;
+      table[cell] = offsets[axis][placedCell(detail, at[0], at[1], at[2])[axis]] * weights[axis];
+    }
+    return table;
+  }) as SupportState['local'];
   const chunks: number[] = [];
   const limits = [CHUNKS_X, CHUNKS_Y, CHUNKS_Z];
   const span = [0, 1, 2].map((axis) => [
@@ -311,9 +505,17 @@ function createSupportState(world: VoxelWorld, detail: ArchitecturalDetail): Sup
   for (let cz = span[2][0]; cz <= span[2][1]; cz++)
     for (let cy = span[1][0]; cy <= span[1][1]; cy++)
       for (let cx = span[0][0]; cx <= span[0][1]; cx++) chunks.push(chunkIndexOf(cx, cy, cz));
-  const state: SupportState = { base, dims, offsets, firsts, anchors: new Uint8Array(0), chunks, signature: signatureOf(world, chunks) };
+  const state: SupportState = {
+    base, dims, offsets, firsts, local, anchors: new Uint8Array(0), chunks, signature: signatureOf(world, chunks),
+    turns: placement.turns, origin: [...origin],
+  };
   state.anchors = readAnchors(world, state);
   return state;
+}
+
+/** The world axis a local axis turns into. */
+function axisOfLocal(turns: QuarterTurns, localAxis: number): number {
+  return localAxis === 1 || turns % 2 === 0 ? localAxis : 2 - localAxis;
 }
 
 /* Walk buffers, reused between edits. Every walk takes a new serial, so stamps are never cleared. */
@@ -328,17 +530,21 @@ const grown = (buffer: Int32Array, length: number): Int32Array<ArrayBuffer> => {
   return next;
 };
 
-/** Remove every piece reachable from `seeds` that holds no anchored cell; `visit` sees each cell. */
+/**
+ * Remove every piece reachable from `seeds` that holds no anchored cell; `visit` sees each cell.
+ * `writable` returns the cells to clear, copied first when the volume is shared.
+ */
 function removeUnsupported(
   detail: ArchitecturalDetail,
   state: SupportState,
   seeds: readonly number[],
   visit: (index: number, material: number) => void,
+  writable: () => Uint8Array = () => detail.volume.data,
 ): void {
-  const { data, sx, sy, sz } = detail.volume;
+  let { data } = detail.volume;
+  const { sx, sy, sz } = detail.volume;
   const layer = sx * sy;
-  const [ox, oy, oz] = state.offsets;
-  const [ni, nj] = state.dims;
+  const [lx, ly, lz] = state.local;
   if (stamps.length < data.length) stamps = new Int32Array(data.length);
   if (serial > 0x40000000) {
     stamps.fill(0);
@@ -366,7 +572,7 @@ function removeUnsupported(
     while (top > 0 && !supported) {
       const index = stack[--top];
       const x = index % sx, y = Math.floor(index / sx) % sy, z = Math.floor(index / layer);
-      if (state.anchors[ox[x] + ni * (oy[y] + nj * oz[z])]) {
+      if (state.anchors[lx[x] + ly[y] + lz[z]]) {
         supported = true;
         break;
       }
@@ -379,6 +585,7 @@ function removeUnsupported(
       if (y > 0) push(index - sx);
     }
     if (supported) continue;
+    data = writable();
     for (let n = 0; n < length; n++) {
       const index = trail[n];
       visit(index, data[index] & VOXEL_MATERIAL_MASK);
@@ -387,14 +594,23 @@ function removeUnsupported(
   }
 }
 
-/** Solid cells that an edit may have cut loose. */
+function supportStateOf(world: VoxelWorld, detail: ArchitecturalDetail): [SupportState, boolean] {
+  const state = supportStates.get(detail);
+  const { origin } = detail;
+  if (state && state.turns === (detail.quarterTurns ?? 0) && state.origin.every((value, axis) => value === origin[axis])) return [state, false];
+  const created = createSupportState(world, detail);
+  supportStates.set(detail, created);
+  return [created, true];
+}
+
+/** Solid cells that an edit may have cut loose. Call after the edit's cells were written. */
 function supportSeeds(world: VoxelWorld, detail: ArchitecturalDetail, edit: CellEdit | null): [SupportState, number[]] {
   const { data, sx, sy, sz } = detail.volume;
   const layer = sx * sy;
+  const { base: first, strides: [sa, sb, sc] } = placementOf(detail);
   const seeds: number[] = [];
-  let state = supportStates.get(detail);
-  if (!state) {
-    supportStates.set(detail, (state = createSupportState(world, detail)));
+  const [state, created] = supportStateOf(world, detail);
+  if (created) {
     // Without an earlier reading, check every unanchored cell the edit could reach.
     if (edit) {
       const [x0, x1, y0, y1, z0, z1] = edit.range;
@@ -403,7 +619,7 @@ function supportSeeds(world: VoxelWorld, detail: ArchitecturalDetail, edit: Cell
       for (let z = z0; z < z1; z++)
         for (let y = y0; y < y1; y++)
           for (let x = x0; x < x1; x++) {
-            const index = x + sx * (y + sy * z);
+            const index = first + x * sa + y * sb + z * sc;
             if (data[index] && !state.anchors[ox[x] + ni * (oy[y] + nj * oz[z])]) seeds.push(index);
           }
     }
@@ -418,7 +634,10 @@ function supportSeeds(world: VoxelWorld, detail: ArchitecturalDetail, edit: Cell
         const i = n % ni, j = Math.floor(n / ni) % nj, k = Math.floor(n / (ni * nj));
         for (let z = fz[k]; z < fz[k + 1]; z++)
           for (let y = fy[j]; y < fy[j + 1]; y++)
-            for (let x = fx[i]; x < fx[i + 1]; x++) if (data[x + sx * (y + sy * z)]) seeds.push(x + sx * (y + sy * z));
+            for (let x = fx[i]; x < fx[i + 1]; x++) {
+              const index = first + x * sa + y * sb + z * sc;
+              if (data[index]) seeds.push(index);
+            }
       }
       state.anchors = anchors;
       state.signature = signature;
@@ -443,26 +662,29 @@ function editDetails(world: VoxelWorld, op: VoxelCarveSphereOp | VoxelCarveBeamO
   let removed = 0;
   /** Removed material not yet represented by a sample. The first removed cell is always sampled. */
   let unsampled = SAMPLE_VOLUME_M3;
+  let references: Map<VoxelVolume, number> | null = null;
+  const writable = (detail: ArchitecturalDetail): Uint8Array =>
+    exclusiveVolume(world, detail, (references ??= countVolumeReferences(world.architecturalDetails))).data;
   for (const detail of world.architecturalDetails) {
     const edit = !op ? null : op.kind === 'sphere' ? carveSphereCells(detail, op) : carveBeamCells(detail, op);
-    const { volume, origin } = detail;
-    const size = volume.voxelSizeM;
+    const size = detail.volume.voxelSizeM;
     const before = removed;
     const record = (index: number, material: number): void => {
       removed++;
       unsampled += size ** 3;
       if (unsampled < SAMPLE_VOLUME_M3) return;
       unsampled %= SAMPLE_VOLUME_M3;
-      const x = index % volume.sx, y = Math.floor(index / volume.sx) % volume.sy, z = Math.floor(index / (volume.sx * volume.sy));
-      samples.push({
-        position: [origin[0] + (x + 0.5) * size, origin[1] + (y + 0.5) * size, origin[2] + (z + 0.5) * size],
-        material: material as VoxelMat,
-      });
+      samples.push({ position: cellCentre(detail, index), material: material as VoxelMat });
     };
-    edit?.removed.forEach((index, n) => record(index, edit.materials[n]));
+    if (edit && (edit.removed.length || edit.scorched.length)) {
+      const data = writable(detail);
+      for (const index of edit.scorched) data[index] |= VOXEL_FLAG_SCORCHED;
+      for (const index of edit.removed) data[index] = 0;
+      edit.removed.forEach((index, n) => record(index, edit.materials[n]));
+    }
     const [state, seeds] = supportSeeds(world, detail, edit);
-    if (seeds.length) removeUnsupported(detail, state, seeds, record);
-    if (removed > before || edit?.scorched) changed.push(detail);
+    if (seeds.length) removeUnsupported(detail, state, seeds, record, () => writable(detail));
+    if (removed > before || edit?.scorched.length) changed.push(detail);
   }
   if (samples.length > SAMPLE_LIMIT) {
     const stride = Math.ceil(samples.length / SAMPLE_LIMIT);
@@ -473,7 +695,8 @@ function editDetails(world: VoxelWorld, op: VoxelCarveSphereOp | VoxelCarveBeamO
 
 /**
  * Carve the fine details with the op the 20 cm world was just carved with, then drop the pieces left
- * without support. Call after `carveSphere` / `carveBeam`, so lost support is seen.
+ * without support. Call after `carveSphere` / `carveBeam`, so lost support is seen. A detail whose
+ * volume is shared gets its own copy before its first changed cell.
  */
 export function carveArchitecturalDetails(world: VoxelWorld, op: VoxelCarveSphereOp | VoxelCarveBeamOp): ArchitecturalCarveResult {
   return editDetails(world, op);
@@ -502,14 +725,17 @@ export function countUnsupportedCells(world: VoxelWorld, detail: ArchitecturalDe
   return count;
 }
 
-/** The solid fine cell holding a world point, if any. */
+/** The solid fine cell holding a world point, if any. `cell` is in the volume's local axes. */
 export function sampleArchitecturalDetails(world: VoxelWorld, position: Vec3): ArchitecturalSample | null {
   for (const detail of world.architecturalDetails) {
     const { volume, origin } = detail;
     const size = volume.voxelSizeM;
-    const x = Math.floor((position[0] - origin[0]) / size);
-    const y = Math.floor((position[1] - origin[1]) / size);
-    const z = Math.floor((position[2] - origin[2]) / size);
+    const { dims } = placementOf(detail);
+    const a = Math.floor((position[0] - origin[0]) / size);
+    const b = Math.floor((position[1] - origin[1]) / size);
+    const c = Math.floor((position[2] - origin[2]) / size);
+    if (a < 0 || b < 0 || c < 0 || a >= dims[0] || b >= dims[1] || c >= dims[2]) continue;
+    const [x, y, z] = localCell(detail, a, b, c);
     const value = volume.getVoxel(x, y, z);
     if (value)
       return { detail, cell: [x, y, z], material: (value & VOXEL_MATERIAL_MASK) as VoxelMat, scorched: (value & VOXEL_FLAG_SCORCHED) !== 0 };

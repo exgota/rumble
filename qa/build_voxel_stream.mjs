@@ -14,7 +14,7 @@ const module = await build({
     contents: `
       export { buildCybercabAsset, buildCableCarAsset } from './src/voxel/assets';
       export { buildSanFranciscoVoxelWorld } from './src/voxel/city';
-      export { CITY_FORMAT, MESH_FORMAT, decodeMeshes, decodeSpawn } from './src/voxel/city_stream';
+      export { CITY_FORMAT, MESH_FORMAT, decodeMeshes, decodeSpawn, encodeArchitecturalDetails } from './src/voxel/city_stream';
       export { carveArchitecturalDetails, countUnsupportedCells, sampleArchitecturalDetails } from './src/voxel/architectural_detail';
       export { VOXEL_SIZE_M } from './src/shared/v4_protocol';
       export { VoxelOccupancyGrid, SLOT_WORDS } from './src/voxel/occupancy';
@@ -27,7 +27,7 @@ const module = await build({
 });
 const {
   buildCybercabAsset, buildCableCarAsset, buildSanFranciscoVoxelWorld, VoxelOccupancyGrid, WorldMeshCache, chunkCoordsOf, WORLD_ORIGIN,
-  CITY_FORMAT, MESH_FORMAT, decodeMeshes, decodeSpawn, SLOT_WORDS,
+  CITY_FORMAT, MESH_FORMAT, decodeMeshes, decodeSpawn, encodeArchitecturalDetails, SLOT_WORDS,
   CHUNKS_X, CHUNKS_Y, GRID_X, GRID_Y, GRID_Z,
   carveArchitecturalDetails, countUnsupportedCells, sampleArchitecturalDetails, VOXEL_SIZE_M,
 } = await import('data:text/javascript;base64,' + Buffer.from(module.outputFiles[0].contents).toString('base64'));
@@ -103,27 +103,17 @@ function encodeMeshes(chunks) {
 
 const assets = { cab: buildCybercabAsset(), silver: buildCybercabAsset('silver'), cableCar: buildCableCarAsset() };
 const assetData = Buffer.concat(Object.values(assets).map((asset) => buffer(asset.volume.data)));
-// Fine facade and lamp volumes travel in the first packet: the fronts they replace are gone from the world.
-const detailRuns = [];
-const details = world.architecturalDetails.map(({ kind, origin, houseId, volume }) => {
-  const { data } = volume;
-  const first = detailRuns.length;
-  for (let i = 0; i < data.length;) {
-    const start = i;
-    const material = data[i];
-    do i++; while (i - start < 256 && i < data.length && data[i] === material);
-    detailRuns.push(material | ((i - start - 1) << 8));
-  }
-  return { kind, origin, houseId, grid: [volume.sx, volume.sy, volume.sz, volume.voxelSizeM], runs: detailRuns.length - first };
-});
+// Fine volumes travel in the first packet: the fronts they replace are gone from the world. Equal
+// volumes are stored once as a template and placed by reference.
+const { details, templates, runs: detailRuns } = encodeArchitecturalDetails(world.architecturalDetails);
 const metadata = Buffer.from(JSON.stringify({
   assets: Object.entries(assets).map(([key, { name, volume, pivot }]) => ({
     key, name, pivot, grid: [volume.sx, volume.sy, volume.sz, volume.voxelSizeM],
   })),
-  details, layout, revision: world.revision, road: { ...world.road, heights: Array.from(world.road.heights) },
+  details, templates, layout, revision: world.revision, road: { ...world.road, heights: Array.from(world.road.heights) },
 }, (key, value) => key === 'exposedSideNormal' && value === undefined ? null : value));
 const city = sections(CITY_FORMAT, metadata, new Uint32Array(entries), new Uint16Array(runs),
-  occupancy.pool.subarray(0, occupancy.highWater * SLOT_WORDS), encodeMeshes(spawn), assetData, new Uint16Array(detailRuns));
+  occupancy.pool.subarray(0, occupancy.highWater * SLOT_WORDS), encodeMeshes(spawn), assetData, detailRuns);
 const blocks = encodeMeshes(remaining);
 const packets = { spawn: gzipSync(city, { level: 9 }), blocks: gzipSync(blocks, { level: 9 }) };
 
@@ -164,7 +154,8 @@ assert.equal(restored.world.architecturalDetails.length, world.architecturalDeta
 world.architecturalDetails.forEach((detail, n) => {
   const loaded = restored.world.architecturalDetails[n];
   const { volume } = detail;
-  assert.deepEqual([loaded.kind, loaded.houseId, loaded.origin], [detail.kind, detail.houseId, detail.origin], 'detail ' + n);
+  assert.deepEqual([loaded.kind, loaded.houseId, loaded.origin, loaded.quarterTurns, loaded.cullDistanceM],
+    [detail.kind, detail.houseId, detail.origin, detail.quarterTurns || undefined, detail.cullDistanceM], 'detail ' + n);
   assert.deepEqual([loaded.volume.sx, loaded.volume.sy, loaded.volume.sz, loaded.volume.voxelSizeM],
     [volume.sx, volume.sy, volume.sz, volume.voxelSizeM], 'detail grid ' + n);
   assert.equal(Buffer.compare(buffer(loaded.volume.data), buffer(volume.data)), 0, 'detail voxels ' + n);

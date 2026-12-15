@@ -15,12 +15,22 @@ interface StreetAssets {
   cableCar: HeroVoxelAsset;
 }
 
+/** One placed fine volume. `template` indexes `Metadata.templates`; older streams give `grid` and `runs` inline. */
+export type DetailDescription = Pick<ArchitecturalDetail, 'kind' | 'origin' | 'houseId' | 'quarterTurns' | 'cullDistanceM' | 'shared'> &
+  ({ template: number } | { grid: [number, number, number, number]; runs: number });
+/** The cells of one distinct fine volume: `runs` run-length words follow those of the template before it. */
+export interface TemplateDescription {
+  grid: [number, number, number, number];
+  runs: number;
+}
+
 interface Metadata {
   assets: Array<{ key: keyof StreetAssets; name: string; pivot: [number, number, number]; grid: [number, number, number, number] }>;
   revision: number;
   layout: SanFranciscoCityLayout;
   road: { first: number; end: number; slots: number[]; heights: number[] };
-  details: Array<Pick<ArchitecturalDetail, 'kind' | 'origin' | 'houseId'> & { grid: [number, number, number, number]; runs: number }>;
+  details: DetailDescription[];
+  templates?: TemplateDescription[];
 }
 
 export interface CityStream {
@@ -91,10 +101,78 @@ export function decodeMeshes(bytes: Uint8Array, road: VoxelWorld['road']): Map<n
   return meshes;
 }
 
-/** Fine volumes, run-length coded like chunks: `material | (count - 1) << 8` in x, y, z order. */
-function decodeDetails(descriptions: Metadata['details'], runs: Uint16Array): ArchitecturalDetail[] {
+/** FNV-1a over a volume's grid and cells, to find equal templates without comparing every pair. */
+function volumeHash(volume: VoxelVolume): number {
+  let hash = 0x811c9dc5;
+  for (const value of [volume.sx, volume.sy, volume.sz, Math.round(volume.voxelSizeM * 1e6)]) hash = Math.imul(hash ^ value, 0x01000193);
+  const { data } = volume;
+  for (let i = 0; i < data.length; i++) hash = Math.imul(hash ^ data[i], 0x01000193);
+  return hash >>> 0;
+}
+
+const sameVolume = (a: VoxelVolume, b: VoxelVolume): boolean =>
+  a.sx === b.sx && a.sy === b.sy && a.sz === b.sz && a.voxelSizeM === b.voxelSizeM && a.data.every((value, i) => value === b.data[i]);
+
+function appendRuns(runs: number[], data: Uint8Array): number {
+  const first = runs.length;
+  for (let i = 0; i < data.length; ) {
+    const start = i;
+    const material = data[i];
+    do i++;
+    while (i - start < 256 && i < data.length && data[i] === material);
+    runs.push(material | ((i - start - 1) << 8));
+  }
+  return runs.length - first;
+}
+
+/**
+ * Fine volumes as distinct templates plus placements. Details that share a volume, or whose volumes
+ * hold the same cells, reference one template, so a stream with hundreds of placed modules carries
+ * each module's cells once. Cells are run-length coded like chunks: `material | (count - 1) << 8`
+ * in x, y, z order.
+ */
+export function encodeArchitecturalDetails(details: readonly ArchitecturalDetail[]): {
+  details: DetailDescription[];
+  templates: TemplateDescription[];
+  runs: Uint16Array;
+} {
+  const templates: TemplateDescription[] = [];
+  const runs: number[] = [];
+  const byVolume = new Map<VoxelVolume, number>();
+  const byHash = new Map<number, Array<{ volume: VoxelVolume; index: number }>>();
+  const descriptions = details.map(({ kind, origin, houseId, quarterTurns, cullDistanceM, shared, volume }) => {
+    let template = byVolume.get(volume);
+    if (template === undefined) {
+      const hash = volumeHash(volume);
+      const candidates = byHash.get(hash) ?? [];
+      template = candidates.find((candidate) => sameVolume(candidate.volume, volume))?.index;
+      if (template === undefined) {
+        template = templates.length;
+        templates.push({ grid: [volume.sx, volume.sy, volume.sz, volume.voxelSizeM], runs: appendRuns(runs, volume.data) });
+        candidates.push({ volume, index: template });
+        byHash.set(hash, candidates);
+      }
+      byVolume.set(volume, template);
+    }
+    const description: DetailDescription = { kind, origin, template };
+    if (houseId !== undefined) description.houseId = houseId;
+    if (quarterTurns) description.quarterTurns = quarterTurns;
+    if (cullDistanceM !== undefined) description.cullDistanceM = cullDistanceM;
+    if (shared) description.shared = true;
+    return description;
+  });
+  return { details: descriptions, templates, runs: Uint16Array.from(runs) };
+}
+
+/** Placed fine volumes. Details that name one template share one `VoxelVolume`; copy on write
+ * (`exclusiveVolume`) separates a detail from its template before its cells are edited. */
+export function decodeArchitecturalDetails(
+  descriptions: readonly DetailDescription[],
+  templates: readonly TemplateDescription[] | undefined,
+  runs: Uint16Array,
+): ArchitecturalDetail[] {
   let cursor = 0;
-  const details = descriptions.map(({ kind, origin, houseId, grid: [x, y, z, size], runs: runCount }) => {
+  const read = ([x, y, z, size]: TemplateDescription['grid'], runCount: number): VoxelVolume => {
     const end = cursor + runCount;
     if (end > runs.length || x < 1 || y < 1 || z < 1 || !(size > 0)) throw new Error('Invalid architectural detail');
     const volume = new VoxelVolume(x, y, z, size);
@@ -105,15 +183,44 @@ function decodeDetails(descriptions: Metadata['details'], runs: Uint16Array): Ar
       cell += count;
     }
     if (cell !== volume.data.length) throw new Error('Incomplete architectural detail runs');
-    return houseId === undefined ? { kind, origin, volume } : { kind, origin, volume, houseId };
+    return volume;
+  };
+  const volumes = (templates ?? []).map(({ grid, runs: runCount }) => read(grid, runCount));
+  // Older streams store every detail's cells inline. Equal run sequences still become one volume.
+  const inline = new Map<string, VoxelVolume>();
+  const details = descriptions.map((description) => {
+    let volume: VoxelVolume;
+    if ('template' in description) {
+      volume = volumes[description.template];
+      if (!volume) throw new Error('Unknown architectural detail template');
+    } else {
+      const start = cursor;
+      const decoded = read(description.grid, description.runs);
+      const key = description.grid.join(',') + ':' + hashRuns(runs, start, cursor);
+      volume = inline.get(key) ?? decoded;
+      if (volume !== decoded && !sameVolume(volume, decoded)) volume = decoded;
+      inline.set(key, volume);
+    }
+    const detail: ArchitecturalDetail = { kind: description.kind, origin: description.origin, volume };
+    if (description.houseId !== undefined) detail.houseId = description.houseId;
+    if (description.quarterTurns) detail.quarterTurns = description.quarterTurns;
+    if (description.cullDistanceM !== undefined) detail.cullDistanceM = description.cullDistanceM;
+    if (description.shared) detail.shared = true;
+    return detail;
   });
   if (cursor !== runs.length) throw new Error('Unexpected architectural detail runs');
   return details;
 }
 
+function hashRuns(runs: Uint16Array, start: number, end: number): string {
+  let hash = 0x811c9dc5;
+  for (let i = start; i < end; i++) hash = Math.imul(hash ^ runs[i], 0x01000193);
+  return `${end - start}:${hash >>> 0}`;
+}
+
 export function decodeSpawn(bytes: Uint8Array) {
   const [json, recordBytes, materialBytes, occupancyBytes, meshBytes, assetBytes, detailBytes] = sections(bytes, CITY_FORMAT, 7);
-  const { layout, revision, road, assets: descriptions, details } = JSON.parse(new TextDecoder().decode(json)) as Metadata;
+  const { layout, revision, road, assets: descriptions, details, templates } = JSON.parse(new TextDecoder().decode(json)) as Metadata;
   // JSON omits optional properties set to undefined by the generator.
   for (const house of layout.houses) if (house.exposedSideNormal === null) house.exposedSideNormal = undefined;
   const records = words(recordBytes);
@@ -128,7 +235,7 @@ export function decodeSpawn(bytes: Uint8Array) {
   }
   if (first !== runs.length || world.solidVoxelCount !== layout.solidVoxelCount) throw new Error('Inconsistent city voxel count');
   world.revision = revision;
-  world.architecturalDetails = decodeDetails(details, new Uint16Array(detailBytes.buffer, detailBytes.byteOffset, detailBytes.length / 2));
+  world.architecturalDetails = decodeArchitecturalDetails(details, templates, new Uint16Array(detailBytes.buffer, detailBytes.byteOffset, detailBytes.length / 2));
   primeArchitecturalDetails(world);
   const occupancy = VoxelOccupancyGrid.restore(records, words(occupancyBytes));
   let offset = 0;

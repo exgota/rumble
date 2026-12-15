@@ -225,7 +225,8 @@ void main() {
     vec3 surface = face;
     if ((aPacked.y & 0x20000000u) != 0u) {
       vec3 plane = vec3((aPacked.y & 0x40000000u) != 0u ? -1.0 : 1.0, 0.0, (aPacked.y & 0x80000000u) != 0u ? -1.0 : 1.0);
-      vec3 toEye = normalize(frame.camPos.xyz - wp);
+      // The plane is in the detail's local axes, so compare against the eye direction in that frame too.
+      vec3 toEye = normalize((entityMat(uEntity, 0) * vec4(frame.camPos.xyz - wp, 0.0)).xyz);
       surface = mix(face, plane * 0.70710678, smoothstep(0.0, 0.1, min(plane.x * toEye.x, plane.z * toEye.z)));
     }
     vWorldNormal = normalize((localToWorld * vec4(surface, 0.0)).xyz);
