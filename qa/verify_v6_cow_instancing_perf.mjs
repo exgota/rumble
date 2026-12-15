@@ -548,6 +548,8 @@ async function liveInstancing(page, key) {
       const y = lattice(streetElevationAt(x + 1, z + 1), 1);
       added.push({ kind, origin: [x, y, z], volume: templates[n % templateCount], quarterTurns: Math.floor(n / templateCount) % 4, cullDistanceM, shared: true });
     }
+    // The city's own details keep their volumes unless the blast below reaches one of them too.
+    const resident = world.architecturalDetails.map((detail) => [detail, detail.volume]);
     world.architecturalDetails.push(...added);
     const addStart = performance.now();
     renderer.syncArchitecturalDetails();
@@ -573,6 +575,10 @@ async function liveInstancing(page, key) {
     const id = renderer.architecture.get(target);
     const entity = renderer.entities.get(id);
     const untouched = added.filter((detail, n) => detail !== target && detail.volume === templates[n % templateCount] && detail.shared).length;
+    // City details inside the blast copy on write as well; each must own a fresh copy of its template.
+    const cityCopied = resident.filter(([detail, volume]) => detail.volume !== volume);
+    // A copy adds a template to the heap only while its old template still has other users.
+    const stillShared = cityCopied.filter(([, volume]) => world.architecturalDetails.some((other) => other.volume === volume));
     return {
       baseMs, loadMs, blastMs, addMs, passMs: { base: profiles[0], loaded: profiles[1], blasted: profiles[2] },
       before: { fineVolumes: baseStats.fineVolumes, fineTemplates: baseStats.fineTemplates, fineHeapBytes: baseStats.fineHeapBytes, entities: baseStats.entities },
@@ -585,6 +591,9 @@ async function liveInstancing(page, key) {
       targetBytes: template.data.length,
       targetDistance: distance(target),
       fineRemoved: blast.fineRemoved, copies: copyOnWriteStatistics.copies - copies,
+      cityCopies: cityCopied.length, cityCopiesAdded: stillShared.length,
+      cityCopiedBytes: stillShared.reduce((sum, [detail]) => sum + detail.volume.data.length, 0),
+      cityCopiesOwned: cityCopied.every(([detail]) => !detail.shared),
       copied: target.volume !== template && !target.shared, untouched,
       templatesUnchanged: templates.every((volume, n) => fnv(volume.data) === snapshots[n]),
       meshUpdated: Boolean(entity) && entity.volume === target.volume && entity.geometry !== renderer.geometry.get(template) &&
@@ -598,10 +607,13 @@ async function liveInstancing(page, key) {
     result.loaded.fineVolumes - result.before.fineVolumes === INSTANCE_COUNT && result.loaded.fineTemplates - result.before.fineTemplates === TEMPLATE_COUNT &&
       result.loaded.fineHeapBytes - result.before.fineHeapBytes === result.templateBytes,
     `${result.templateBytes} B of templates; ${result.loaded.fineCulled} culled by distance, ${result.loaded.entitiesOverBudget} over the entity budget`);
+  // The blast may also reach a city facade beside the instance; that detail copies on its own.
   check(`${key}: blasting the nearest instance copies only it, re-meshes it on the GPU and leaves 199 on untouched templates`,
-    result.fineRemoved > 0 && result.copies === 1 && result.copied && result.untouched === 199 && result.templatesUnchanged && result.meshUpdated &&
-      result.after.fineTemplates === result.loaded.fineTemplates + 1 && result.after.fineHeapBytes === result.loaded.fineHeapBytes + result.targetBytes,
-    `${result.fineRemoved} cells removed ${result.targetDistance.toFixed(1)} m away, ${result.copies} copy`);
+    result.fineRemoved > 0 && result.copies === 1 + result.cityCopies && result.cityCopiesOwned && result.copied && result.untouched === 199 &&
+      result.templatesUnchanged && result.meshUpdated &&
+      result.after.fineTemplates === result.loaded.fineTemplates + 1 + result.cityCopiesAdded &&
+      result.after.fineHeapBytes === result.loaded.fineHeapBytes + result.targetBytes + result.cityCopiedBytes,
+    `${result.fineRemoved} cells removed ${result.targetDistance.toFixed(1)} m away, ${result.copies} copies (${result.cityCopies} of city details)`);
   check(`${key}: GPU frame time with 200 instances ${result.loadMs?.toFixed(2)} ms (without ${result.baseMs?.toFixed(2)} ms, after blast ${result.blastMs?.toFixed(2)} ms)`,
     Number.isFinite(result.loadMs) && result.loadMs < result.baseMs * 1.25 + 1);
   return result;

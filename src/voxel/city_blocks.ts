@@ -2,13 +2,11 @@ import {
   CityBuilder,
   concrete,
   air,
-  brass,
   brick,
   clay,
   cream,
   glass,
   iron,
-  light,
   mint,
   oak,
   ochre,
@@ -25,10 +23,26 @@ import {
 } from './city_construction';
 import { crate, lounge, rug, table } from './city_furniture';
 import { snap, street, type Parcel } from './city_survey';
+import {
+  FACE_SIDES,
+  GATE_EAVE_M,
+  GATE_ROOFS,
+  TANK,
+  alongFace,
+  commercialFacades,
+  faceBox,
+  faceLayout,
+  gateArcade,
+  gateColonnade,
+  gateRoof,
+  gateRoofCore,
+  lanternStrings,
+  waterTank,
+} from './fine_nob_chinatown';
 
 /** Recessed, divided lights between regularly spaced masonry piers. */
 export function masonry(b: CityBuilder, lot: Parcel, wall: number, finish: number) {
-  const { x, z, east, south, base, roof, floors, purpose } = lot;
+  const { x, z, east, south, base, roof, floors } = lot;
   for (const parallel of [false, true]) {
     const start = parallel ? z : x,
       end = parallel ? south : east;
@@ -44,7 +58,6 @@ export function masonry(b: CityBuilder, lot: Parcel, wall: number, finish: numbe
       face(start, base, -0.4, end, roof, 0, wall);
       for (let level = 0; level < floors; level++) {
         const y = base + level * 4;
-        const shop = level === 0 && purpose === 'shop';
         face(start, y + 3.4, -0.4, end, y + 3.8, 0.2, finish);
         for (let i = 0; i < count; i++) {
           const center = snap(start + ((i + 0.5) * (end - start)) / count),
@@ -57,19 +70,13 @@ export function masonry(b: CityBuilder, lot: Parcel, wall: number, finish: numbe
               face(center - 1.2, y - 0.4 - step * 0.2, step * 0.4, center + 1.2, y - 0.2 * step, step * 0.4 + 0.4, stone);
             }
           } else {
-            const sill = y + (shop ? 0.4 : 1);
+            const sill = y + 1;
             face(center - half, sill, -0.4, center + half, y + 3, 0, air);
             face(center - half, sill, -0.4, center + half, y + 3, -0.2, (level + i) % 3 === 0 ? warm : glass);
             face(center - 0.2, sill, -0.4, center, y + 3, 0, finish);
             face(center - half, y + 2.4, -0.4, center + half, y + 2.6, 0, finish);
             face(center - half - 0.2, sill - 0.2, -0.2, center + half + 0.2, sill, 0.2, trim);
             face(center - half - 0.2, y + 3, -0.2, center + half + 0.2, y + 3.2, 0.2, finish);
-          }
-          if (shop && !parallel && side === 1) {
-            const color = lot.id % 2 ? red : mint;
-            for (let step = 0; step < 4; step++)
-              face(center - half - 0.4, y + 3 - step * 0.2, step * 0.4, center + half + 0.4, y + 3.4 - step * 0.2, step * 0.4 + 0.4, color);
-            for (let stripe = center - half - 0.4; stripe < center + half + 0.4; stripe += 0.4) face(stripe, y + 2.4, 1.4, stripe + 0.2, y + 2.8, 1.6, cream);
           }
         }
       }
@@ -80,6 +87,37 @@ export function masonry(b: CityBuilder, lot: Parcel, wall: number, finish: numbe
   }
 }
 
+/**
+ * The 20 cm structure behind the fine facades of a Nob Hill or Chinatown commercial lot: the inner
+ * wall layer, glazed where the fine sashes go and open at the doors, with stone steps down to the
+ * street. `clearFacadeLayer` empties the outer layer for the templates once the lot is built.
+ */
+function facadeShell(b: CityBuilder, lot: Parcel, wall: number) {
+  const { base, roof, floors, purpose } = lot;
+  for (const side of FACE_SIDES) {
+    const layout = faceLayout(lot, side);
+    const face = (u0: number, y0: number, u1: number, y1: number, o0: number, o1: number, m: number) =>
+      b.box(...faceBox(lot, side, u0, y0, u1, y1, o0, o1), m);
+    face(0, base, layout.length, roof + 0.8, -0.4, -0.2, wall);
+    for (let level = 0; level < floors; level++) {
+      const y = base + level * 4;
+      const shop = level === 0 && purpose !== 'gallery';
+      layout.bays.forEach(({ centre, half }, i) => {
+        if (level === 0 && i === layout.entry) {
+          face(centre - 1.2, y, centre + 1.2, y + 2.8, -0.6, 0.2, air);
+          const outer = side === 'north' || side === 'south' ? alongFace(lot, side, centre) : side === 'east' ? lot.east : lot.x;
+          for (let step = 0; step < Math.round(5 * (base - street(outer))); step++)
+            face(centre - 1.2, y - 0.4 - step * 0.2, centre + 1.2, y - 0.2 * step, step * 0.4, step * 0.4 + 0.4, stone);
+        } else face(centre - half, y + (shop ? 0.4 : 1), centre + half, y + 3, -0.4, -0.2, (level + i) % 3 === 0 ? warm : glass);
+      });
+    }
+  }
+}
+
+function clearFacadeLayer(b: CityBuilder, lot: Parcel) {
+  for (const side of FACE_SIDES) b.box(...faceBox(lot, side, 0, lot.base, faceLayout(lot, side).length, lot.roof + 1, -0.2, 0), air);
+}
+
 export function block(b: CityBuilder, lot: Parcel) {
   const { x, z, east, south, id, base, floors, roof, purpose } = lot;
   const market = purpose === 'shop',
@@ -88,21 +126,23 @@ export function block(b: CityBuilder, lot: Parcel) {
   const finish = market ? red : purpose === 'fish' ? mint : walnut;
   const wide = east - x > 10,
     deep = south - z >= 10;
+  // Nob Hill and Chinatown lots wear fine facades; the SoMa and waterfront lots keep 20 cm masonry.
+  const fine = cafe || purpose === 'gallery';
   for (let level = 0; level <= floors; level++) b.floor(lot, level, level === floors ? concrete : oak);
-  masonry(b, lot, wall, finish);
+  if (fine) facadeShell(b, lot, wall);
+  else masonry(b, lot, wall, finish);
   for (let level = 0; level < floors; level++) {
     const y = base + level * 4;
     if (deep) b.stairs(x + 0.8, y, z + 1.8, market ? steel : oak);
     if (market && level > 0) {
       const end = east + 0.8;
+      // Deck, door and flight stay coarse for footing; railings and brackets are fine (`drawFireEscape`).
       b.box(east, y - 0.2, z + 0.4, end + 0.8, y, z + 6.6, iron);
-      b.railing(end + 0.8, z + 0.4, end + 0.8, z + 6.6, y, steel);
       b.box(east - 0.6, y, z + 1, east + 0.2, y + 2.6, z + 2.8, air);
       for (let step = 0; step < 20; step++) {
         const top = y - step * 0.2;
         b.box(east, top - 0.4, z + 2 + step * 0.4, east + 1.4, top, z + 2.4 + step * 0.4, steel);
       }
-      b.beam([end + 0.6, y + 1, z + 2], [end + 0.6, y - 3, z + 10], 0.2, iron);
     }
     if (cafe && level === 0) {
       const counter = deep ? south - 3 : z + 1.6;
@@ -140,83 +180,54 @@ export function block(b: CityBuilder, lot: Parcel) {
   }
   b.box(east - 3, roof, z + 1, east - 1, roof + 1, z + 2.6, slate);
   for (let i = 0; i < 4; i++) b.box(east - 2.8 + i * 0.4, roof + 1, z + 1.2, east - 2.6 + i * 0.4, roof + 1.2, z + 2.4, iron);
-}
-
-export function tank(b: CityBuilder) {
-  for (const x of [30, 34])
-    for (const z of [49, 53]) {
-      b.post(x, 18.2, z, 21, 0.4, walnut);
-      b.beam([x, 18.4, z], [64 - x, 20.6, z], 0.2, oak);
-      b.beam([x, 18.4, z], [x, 20.6, 102 - z], 0.2, oak);
-    }
-  b.box(29.6, 20.8, 48.6, 34.4, 21, 53.4, walnut);
-  for (let i = -11; i < 11; i++)
-    for (let j = -11; j < 11; j++) {
-      const radius = Math.hypot(i + 0.5, j + 0.5);
-      if (radius > 11) continue;
-      const a = 32 + i * 0.2,
-        c = 51 + j * 0.2;
-      if (radius >= 9) {
-        b.box(a, 21, c, a + 0.2, 24, c + 0.2, (i + j) % 3 ? oak : walnut);
-        for (const y of [21.2, 22.6, 23.8]) b.box(a, y, c, a + 0.2, y + 0.2, c + 0.2, iron);
-      }
-      const y = snap(24.2 - radius * 0.02);
-      b.box(a, y - 0.4, c, a + 0.2, y, c + 0.2, tile);
-    }
-}
-
-export function lanterns(b: CityBuilder, x: number, z: number, east: number, south: number, y: number) {
-  const count = Math.max(2, Math.round(Math.hypot(east - x, south - z) / 2.4));
-  let previous: [number, number, number] = [x, y, z];
-  for (let i = 1; i <= count; i++) {
-    const t = i / count,
-      a = x + t * (east - x),
-      c = z + t * (south - z),
-      h = y - 0.8 * Math.sin(t * Math.PI);
-    b.beam(previous, [a, h, c], 0.2, iron);
-    previous = [a, h, c];
-    if (i === count) continue;
-    b.post(a, h - 1.4, c, h, 0.2, brass);
-    b.post(a, h - 1.2, c, h - 0.2, 0.6, red);
-    b.post(a, h - 1, c, h - 0.4, 0.8, red);
-    b.post(a, h - 1.2, c, h - 1, 0.4, light);
-    b.post(a, h - 1.6, c, h - 1.2, 0.2, red);
+  if (fine) {
+    clearFacadeLayer(b, lot);
+    // Each fire-escape deck bears on an iron ledger let into the cleared layer, back to the inner wall.
+    if (market) for (let level = 1; level < floors; level++) b.box(east - 0.2, base + level * 4 - 0.2, z + 0.4, east, base + level * 4, z + 6.6, iron);
+    commercialFacades(b, lot, wall);
   }
+}
+
+/** The 20 cm core of the bakery's water tank: tower posts, deck, a solid tank and a roof disc. */
+export function tank(b: CityBuilder) {
+  for (const x of [30, 34]) for (const z of [49, 53]) b.post(x, 18.2, z, 21, 0.4, walnut);
+  b.box(29.6, 20.8, 48.6, 34.4, 21, 53.4, walnut);
+  for (let i = -12; i < 12; i++)
+    for (let j = -12; j < 12; j++) {
+      const radius = Math.hypot(i + 0.5, j + 0.5) * 0.2;
+      const a = TANK.x + i * 0.2,
+        c = TANK.z + j * 0.2;
+      if (radius < TANK.core) b.box(a, TANK.floor, c, a + 0.2, TANK.top, c + 0.2, oak);
+      if (radius < 2.3) b.box(a, TANK.top, c, a + 0.2, TANK.top + 0.2, c + 0.2, tile);
+    }
+  waterTank(b);
 }
 
 export function gate(b: CityBuilder, lot: Parcel) {
   b.floor(lot, 0, stone);
-  for (const [a, c, e, d] of [
-    [80, 24, 112, 28],
-    [80, 42, 112, 46],
-    [80, 28, 86, 42],
-    [106, 28, 112, 42],
-    [100, 38, 106, 42],
-  ]) {
+  for (const rect of GATE_ROOFS) {
+    const [a, c, e, d] = rect;
     for (const y of [9.2, 13.2]) {
       b.box(a, y - 0.4, c, e, y, d, walnut);
       b.box(a, y - 0.6, c, e, y - 0.4, d, red);
     }
+    // Outer posts stay 60 cm in the hall walls; the court rows of the long halls are 20 cm cores
+    // under the fine colonnade (`gateColonnade`).
+    const long = e - a > d - c;
     for (let i = a + 0.4; i < e; i += 3.8)
       for (const j of [c + 0.4, d - 0.4]) {
-        b.post(i, 5.2, j, 13.2, 0.6, red);
-        for (const y of [8.2, 12.2]) {
-          b.post(i, y, j, y + 0.4, 1, brass);
-          b.post(i, y + 0.4, j, y + 0.6, 1.6, mint);
-        }
+        const court = long && (c < 30 ? j > c + 1 : j < d - 1);
+        if (!court) b.post(i, 5.2, j, 13.2, 0.6, red);
+        else if (c < 30) b.box(i, 5.2, 27.6, i + 0.2, 13.2, 27.8, red);
+        else b.box(i, 5.2, 42.2, i + 0.2, 13.2, 42.4, red);
       }
-    // Kicked corners, jade tile courses and a raised, brass-capped ridge.
-    const horizontal = e - a > d - c;
-    for (let i = -4; i < Math.round((e - a) * 5) + 4; i++)
-      for (let j = -4; j < Math.round((d - c) * 5) + 4; j++) {
-        const h = horizontal ? j : i,
-          width = (horizontal ? d - c : e - a) * 5;
-        const along = horizontal ? i : j,
-          run = (horizontal ? e - a : d - c) * 5;
-        const ridge = 1 - Math.abs(h + 0.5 - width / 2) / (width / 2 + 4);
-        const kick = Math.max(0, 5 - Math.min(along, run - along)) ** 2 * 0.012;
-        const top = snap(Math.min(16.2, 13.6 + ridge * (horizontal ? 1.6 : 1.2) + kick));
-        b.box(a + i * 0.2, top - 0.4, c + j * 0.2, a + i * 0.2 + 0.2, top, c + j * 0.2 + 0.2, ridge > 0.94 ? brass : along % 5 === 0 ? slate : mint);
+    // The 20 cm core of the swept roof; the jade tiles, ridge and dougong are fine (`gateRoof`).
+    for (let i = 0; i < Math.round((e - a + 2 * GATE_EAVE_M) * 5); i++)
+      for (let j = 0; j < Math.round((d - c + 2 * GATE_EAVE_M) * 5); j++) {
+        const x = a - GATE_EAVE_M + i * 0.2,
+          z = c - GATE_EAVE_M + j * 0.2;
+        const top = gateRoofCore(rect, x, z);
+        if (Number.isFinite(top)) b.box(x, top - 0.4, z, x + 0.2, top, z + 0.2, mint);
       }
   }
   for (const side of [80, 111.6]) {
@@ -231,27 +242,23 @@ export function gate(b: CityBuilder, lot: Parcel) {
       b.box(i + 0.8, 10, end, i + 1, 12, end + 0.4, red);
       if (i !== 93 && i !== 97) b.box(i, 6.2, end, i + 2, 8, end + 0.4, smoked);
     }
-    b.arch(96, 5.2, end + 0.2, 3, 2.2, false, 1.2, red);
+    // The portal under the arcade; its lintel, brackets and name board are fine (`gateArcade`).
+    b.box(93, 5.2, end - 0.4, 99, 8.6, end + 0.8, air);
   }
   b.stairs(80.6, 5.2, 24.8, oak);
   b.stairs(108, 5.2, 39.4, oak, true);
-  // Gallery brackets, vermilion columns and twin lantern rows shade the tea stalls.
+  // Arcades along both ends: 20 cm column cores and pent-roof cores under fine columns, tiles,
+  // dougong, lanterns and the portal (`gateArcade`), the south drawn and the north turned to it.
   for (const edge of [23.6, 46.4]) {
-    const outside = edge < 30 ? -1 : 1;
-    for (const x of [81, 85, 89, 92, 100, 103, 107, 111]) {
-      b.post(x, 5.2, edge, 13.4, 0.6, red);
-      for (const y of [5.2, 8, 12]) b.post(x, y, edge, y + 0.4, 0.8, brass);
-      b.beam([x, 7.6, edge], [x, 8.8, edge + outside * 1.2], 0.4, red);
-    }
-    for (const y of [9.2, 13.2]) {
-      b.box(79.6, y - 0.4, edge - 1, 112.4, y, edge + 1, red);
-      b.box(79.6, y, edge - 1, 112.4, y + 0.2, edge + 1, mint);
-    }
-    for (const x of [81, 100]) lanterns(b, x, edge + outside * 0.8, x + 11, edge + outside * 0.8, 9);
+    const south = edge > 30;
+    for (const x of [81, 85, 89, 92, 100, 103, 107, 111]) b.box(south ? x : x - 0.2, 5.2, south ? 46.4 : 23.4, south ? x + 0.2 : x, 13.2, south ? 46.6 : 23.6, red);
+    b.box(79.6, 8.8, edge - 1, 112.4, 9, edge + 1, red);
+    gateArcade(b, south ? 'south' : 'north');
   }
+  for (const side of ['south', 'north'] as const) gateColonnade(b, side);
+  for (const rect of GATE_ROOFS) gateRoof(b, rect);
   for (const z of [28, 42]) {
     b.railing(86, z, 106, z, 9.2, red);
-    lanterns(b, 80, z, 112, z, 9);
     for (const x of [89, 102]) table(b, x, 5.2, z === 28 ? 26 : 44, 3.2, false);
   }
   for (const x of [86, 106]) b.railing(x, 28, x, 42, 9.2, red);
@@ -259,8 +266,9 @@ export function gate(b: CityBuilder, lot: Parcel) {
   b.box(100, 5.2, 40, 105, 6.2, 41.2, walnut);
   b.box(99.8, 6.2, 39.8, 105.2, 6.4, 41.4, stone);
   for (const x of [101, 102, 103, 104]) b.post(x, 6.4, 40.4, 6.8, 0.6, oak);
-  for (const z of [14, 20, 34, 39]) lanterns(b, z < 28 ? 145 : 148, z, z < 28 ? 150 : 152, z, 12);
-  for (const z of [16, 22, 34, 40]) lanterns(b, 161, z, 167, z, 11);
-  for (const x of [137, 144, 170, 176, 182]) lanterns(b, x, 27.6, x, 32.4, 11);
-  for (const z of [33, 36, 39, 42]) lanterns(b, 162, z, 166, z, 10);
+  // Lantern strings over the lantern alley and across the street between the shop rows, wall to wall
+  // below the lower roof of each pair. The other alleys carry wall lanterns on their facades.
+  lanternStrings(b, [[161.8, 36.1, 166.2, 36.1, 9.2], [161.8, 39.1, 166.2, 39.1, 10.2], [161.8, 42.1, 166.2, 42.1, 9.2]]);
+  lanternStrings(b, [[137.1, 27.8, 137.1, 32.2, 11], [144.1, 27.8, 144.1, 32.2, 11]]);
+  lanternStrings(b, [[170.1, 27.8, 170.1, 32.2, 10.2], [176.1, 27.8, 176.1, 32.2, 10.2], [182.1, 27.8, 182.1, 32.2, 10.2]]);
 }
