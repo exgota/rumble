@@ -12,6 +12,7 @@ import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT } from '../../voxel/world';
 import { COLUMN_COUNT, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
 import { NOISE_SIDE, volumeNoise } from './volume_noise';
+import { asphaltShader, STREET_TEXELS } from './asphalt';
 import { Atmosphere } from './atmosphere';
 import { IrradianceCache } from './irradiance_cache';
 import { debrisCulling } from './debris_culling';
@@ -21,7 +22,7 @@ import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend 
 import { FRAME_FLOATS, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
 import { compositeShader, directShader, gbufferShader, indirectShader, postShader, shadowMapShader } from './wgsl';
 
-const QUADS_PER_BATCH = 1 << 18;
+const QUADS_PER_BATCH = 1 << 14;
 /** TS 5.9 typed-array generics vs @webgpu/types: all our views are backed by plain ArrayBuffers. */
 const src = (view: ArrayBufferView | ArrayBuffer): ArrayBufferView<ArrayBuffer> => view as unknown as ArrayBufferView<ArrayBuffer>;
 const QUERY_COUNT = 96; // 48 begin/end pairs, including conditional passes
@@ -82,6 +83,9 @@ export class WebGpuBackend implements RenderBackend {
   private readonly geometry: WorldGeometry;
   readonly irradiance: IrradianceCache;
   private readonly atmosphere: Atmosphere;
+  private readonly streetMask: GPUTexture;
+  private streetGroup!: GPUBindGroup;
+  private streetReady = false;
   private readonly turbulence: GPUTexture;
   private readonly noiseSampler: GPUSampler;
   private readonly entityMeshes = new Map<number, MeshBuffer>();
@@ -174,8 +178,8 @@ export class WebGpuBackend implements RenderBackend {
     this.indexBuffer = d.createBuffer({ size: indices.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
     d.queue.writeBuffer(this.indexBuffer, 0, src(indices));
     const shadowSize = [SHADOW_MAP_SIZE, SHADOW_MAP_SIZE] as const;
-    this.staticShadow = d.createTexture({ size: shadowSize, format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
-    this.shadowMap = d.createTexture({ size: shadowSize, format: 'depth32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    this.staticShadow = d.createTexture({ size: shadowSize, format: 'depth16unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    this.shadowMap = d.createTexture({ size: shadowSize, format: 'depth16unorm', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     this.linearSampler = d.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
     this.shadowSampler = d.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' });
     this.placeholder = d.createTexture({ size: [1, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING });
@@ -183,12 +187,13 @@ export class WebGpuBackend implements RenderBackend {
       this.querySet = d.createQuerySet({ type: 'timestamp', count: QUERY_COUNT });
       this.queryResolve = d.createBuffer({ size: QUERY_COUNT * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     }
+    this.streetMask = d.createTexture({ size: [STREET_TEXELS, STREET_TEXELS], format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING });
     this.turbulence = d.createTexture({ size: [NOISE_SIDE, NOISE_SIDE, NOISE_SIDE], dimension: '3d', format: 'rg8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
     d.queue.writeTexture({ texture: this.turbulence }, volumeNoise(), { bytesPerRow: NOISE_SIDE * 2, rowsPerImage: NOISE_SIDE }, [NOISE_SIDE, NOISE_SIDE, NOISE_SIDE]);
     this.noiseSampler = d.createSampler({ minFilter: 'linear', magFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', addressModeW: 'repeat' });
     this.atmosphere = new Atmosphere(d, this.frameBuffer, this.linearSampler, this.shadowMap, this.shadowSampler);
     this.createLayoutsAndPipelines();
-    this.geometry = new WorldGeometry(d, this.bgl.g0);
+    this.geometry = new WorldGeometry(d, this.bgl.g0, this.bgl.world, this.indexBuffer);
     this.irradiance = new IrradianceCache(d);
   }
 
@@ -202,11 +207,15 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 1, visibility: VFC, buffer: { type: 'uniform' } },
         { binding: 2, visibility: FC, texture: { sampleType: 'float' } },
         { binding: 3, visibility: FC, sampler: { type: 'filtering' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       ],
     });
     this.bgl.g1 = d.createBindGroupLayout({
-      entries: [0, 1, 2, 3, 4, 5, 6].map((binding) => ({ binding, visibility: VFC, buffer: { type: 'read-only-storage' as const } })),
+      entries: [0, 1, 2, 3, 4, 5, 6].map((binding) => ({ binding, visibility: binding === 2 ? VFC : FC, buffer: { type: 'read-only-storage' as const } })),
     });
+    this.bgl.world = d.createBindGroupLayout({ entries: [1, 2].map((binding) => ({
+      binding, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' },
+    })) });
     this.bgl.debris = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }] });
     const tex = (binding: number, sampleType: GPUTextureSampleType = 'unfilterable-float'): GPUBindGroupLayoutEntry => ({
       binding,
@@ -229,7 +238,7 @@ export class WebGpuBackend implements RenderBackend {
         tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }],
     });
     this.bgl.reflectResolve = d.createBindGroupLayout({
-      entries: [tex(0, 'depth'), tex(1), tex(2), tex(3), tex(4), tex(5), store(6, 'rgba16float'), tex(7)],
+      entries: [tex(0, 'depth'), tex(1), tex(2), tex(3), tex(4), tex(5), store(6, 'rgba8unorm'), tex(7)],
     });
     this.bgl.composite = d.createBindGroupLayout({
       entries: [
@@ -251,10 +260,11 @@ export class WebGpuBackend implements RenderBackend {
       entries: [tex(0), tex(1, 'float'), tex(2, 'depth'), tex(3), { binding: 4, visibility: FC, sampler: { type: 'filtering' } }],
     });
     this.bgl.post = d.createBindGroupLayout({
-      entries: [tex(0, 'float'), tex(1, 'float'), { binding: 2, visibility: FC, sampler: { type: 'filtering' } }],
+      entries: [tex(0, 'float'), tex(1, 'float'), { binding: 2, visibility: FC, sampler: { type: 'filtering' } }, tex(3, 'float')],
     });
     const layout = (...groups: GPUBindGroupLayout[]) => d.createPipelineLayout({ bindGroupLayouts: groups });
     const base = layout(this.bgl.g0, this.bgl.g1);
+    const worldLayout = layout(this.bgl.g0, this.bgl.g1, this.bgl.world);
     const debrisLayout = layout(this.bgl.g0, this.bgl.g1, this.bgl.debris);
 
     const gbuf = d.createShaderModule({ code: gbufferShader(), label: 'gbuffer' });
@@ -281,7 +291,7 @@ export class WebGpuBackend implements RenderBackend {
         primitive: { topology: 'triangle-list', cullMode: cull, frontFace: 'ccw' },
         depthStencil: depthState,
       });
-    this.pipelines.world = makeG('g-world', 'vsWorld', 'fsVoxel', [voxelVertex], 'back');
+    this.pipelines.world = makeG('g-world', 'vsWorld', 'fsVoxel', [], 'back', worldLayout);
     this.pipelines.entity = makeG('g-entity', 'vsEntity', 'fsVoxel', [voxelVertex], 'back');
     this.pipelines.debris = makeG('g-debris', 'vsDebris', 'fsVoxel', [], 'back', debrisLayout);
     this.pipelines.water = makeG('g-water', 'vsWater', 'fsWater', [], 'none');
@@ -292,25 +302,29 @@ export class WebGpuBackend implements RenderBackend {
       [{ arrayStride: 32, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }, { shaderLocation: 1, offset: 16, format: 'float32x4' }] }],
       'none',
     );
-    const shadowDepth: GPUDepthStencilState = { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 };
+    const shadowDepth: GPUDepthStencilState = { format: 'depth16unorm', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 };
     this.pipelines.occluders = d.createRenderPipeline({
-      label: 'occluder-depth', layout: base,
-      vertex: { module: shadow, entryPoint: 'vsDepthWorld', buffers: [voxelVertex] },
+      label: 'occluder-depth', layout: worldLayout,
+      vertex: { module: shadow, entryPoint: 'vsDepthWorld' },
       primitive: { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: depthState,
     });
     this.pipelines.clearSun = d.createRenderPipeline({
       label: 'clear-sun-rectangle', layout: base,
       vertex: { module: shadow, entryPoint: 'vsClearSun' },
-      depthStencil: { format: 'depth32float', depthCompare: 'always', depthWriteEnabled: true },
+      depthStencil: { format: 'depth16unorm', depthCompare: 'always', depthWriteEnabled: true },
     });
     this.pipelines.shadowWorld = d.createRenderPipeline({
       label: 'shadow-world',
-      layout: base,
-      vertex: { module: shadow, entryPoint: 'vsShadowWorld', buffers: [voxelVertex] },
+      layout: worldLayout,
+      vertex: { module: shadow, entryPoint: 'vsShadowWorld' },
       primitive: { topology: 'triangle-list', cullMode: 'back' },
       depthStencil: shadowDepth,
     });
+    this.computes.asphalt = d.createComputePipeline({
+      label: 'asphalt', layout: 'auto', compute: { module: d.createShaderModule({ label: 'asphalt', code: asphaltShader }), entryPoint: 'main' },
+    });
+    this.streetGroup = d.createBindGroup({ layout: this.computes.asphalt.getBindGroupLayout(0), entries: [{ binding: 4, resource: this.streetMask.createView() }] });
     this.computes.debrisCull = d.createComputePipeline({
       label: 'debris-cull', layout: 'auto', compute: { module: d.createShaderModule({ code: debrisCulling }), entryPoint: 'cull' },
     });
@@ -351,7 +365,7 @@ export class WebGpuBackend implements RenderBackend {
       label: 'temporal-resolve',
       layout: layout(this.bgl.g0, this.bgl.g1, this.bgl.temporal),
       vertex: { module: temporal, entryPoint: 'vsFull' },
-      fragment: { module: temporal, entryPoint: 'resolve', targets: [{ format: 'rgba16float' }] },
+      fragment: { module: temporal, entryPoint: 'resolve', targets: [{ format: 'rgba8unorm' }] },
       primitive: { topology: 'triangle-list' },
     });
     const postLayout = layout(this.bgl.g0, this.bgl.g1, this.bgl.post);
@@ -377,6 +391,7 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 1, resource: { buffer: this.paletteBuffer } },
         { binding: 2, resource: this.atmosphere.sky.createView() },
         { binding: 3, resource: this.linearSampler },
+        { binding: 4, resource: this.streetMask.createView() },
       ],
     });
     this.debrisGroup = d.createBindGroup({ layout: this.bgl.debris, entries: [{ binding: 0, resource: { buffer: this.debrisBuffer } }] });
@@ -408,7 +423,7 @@ export class WebGpuBackend implements RenderBackend {
     if (this.targets) {
       const t = this.targets;
       if (!history) for (const tex of t.history) tex.destroy();
-      for (const tex of [t.albedo, t.normal, t.material, t.motion, t.depth, t.sunVis, ...t.gi, ...t.refl, t.reflectionTiles, t.hitRadiance, t.hitDirection, ...t.dist, t.hdr, ...t.bloom]) tex.destroy();
+      for (const tex of [t.albedo, t.normal, t.material, t.motion, t.depth, t.sunVis, ...t.gi, ...t.refl, t.reflectionTiles, t.hitDirection, ...t.dist, t.hdr, ...t.bloom]) tex.destroy();
     }
     const RA = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
     const ST = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
@@ -416,22 +431,27 @@ export class WebGpuBackend implements RenderBackend {
     const hw = w >> 1;
     const hh = h >> 1;
     const bloom: GPUTexture[] = [];
-    for (let i = 1; i <= this.settings.bloomLevels; i++) bloom.push(mk([Math.max(1, w >> i), Math.max(1, h >> i)], 'rgba16float', RA));
+    for (let i = 1; i <= this.settings.bloomLevels; i++) {
+      const usage = i === 1 ? RA | GPUTextureUsage.STORAGE_BINDING : RA;
+      bloom.push(mk([Math.max(1, w >> i), Math.max(1, h >> i)], 'rgba16float', usage));
+    }
     this.targets = {
       width: w,
       height: h,
       outputWidth, outputHeight,
       motion: mk([w, h], 'rgba16float', RA),
-      history: history ?? [mk([outputWidth, outputHeight], 'rgba16float', RA), mk([outputWidth, outputHeight], 'rgba16float', RA)],
+      history: history ?? [mk([outputWidth, outputHeight], 'rgba8unorm', RA), mk([outputWidth, outputHeight], 'rgba8unorm', RA)],
       albedo: mk([w, h], 'rgba8unorm', RA),
       normal: mk([w, h], 'rgba16float', RA),
       material: mk([w, h], 'rgba8unorm', RA),
       depth: mk([w, h], 'depth32float', RA),
       sunVis: mk([w, h], 'r32float', ST),
       gi: [mk([hw, hh], 'rgba16float', ST), mk([hw, hh], 'rgba16float', ST)],
-      refl: [mk([w, h], 'rgba16float', ST), mk([w, h], 'rgba16float', ST)],
+      refl: [mk([w, h], 'rgba8unorm', ST), mk([w, h], 'rgba8unorm', ST)],
       reflectionTiles: mk([Math.ceil(w / 8), Math.ceil(h / 8)], 'r32uint', ST),
-      hitRadiance: mk([hw, hh], 'rgba16float', ST),
+      // Ray hit radiance dies at reflectResolve, before bloom starts. One
+      // texture serves both. Each attachment that is stored has a later reader.
+      hitRadiance: bloom[0],
       hitDirection: mk([hw, hh], 'rgba16float', ST),
       dist: [mk([hw, hh], 'r32float', ST), mk([hw, hh], 'r32float', ST)],
       hdr: mk([w, h], 'rgba16float', RA),
@@ -508,21 +528,22 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 4, resource: this.linearSampler },
       ],
     })) as [GPUBindGroup, GPUBindGroup];
-    const postGroup = (src: GPUTexture, bloomSrc: GPUTexture) =>
+    const postGroup = (src: GPUTexture, bloomSrc: GPUTexture, wide = this.placeholder) =>
       d.createBindGroup({
         layout: this.bgl.post,
         entries: [
           { binding: 0, resource: v(src) },
           { binding: 1, resource: v(bloomSrc) },
           { binding: 2, resource: this.linearSampler },
+          { binding: 3, resource: v(wide) },
         ],
       });
     // bloom[0] = threshold(hdr); bloom[i] = down(bloom[i-1]); then up-add bloom[i] -> bloom[i-1]
     const bloomGroups = [postGroup(t.hdr, this.placeholder)];
     for (let i = 1; i < this.settings.bloomLevels; i++) bloomGroups.push(postGroup(t.bloom[i - 1], this.placeholder));
-    for (let i = this.settings.bloomLevels - 1; i >= 1; i--) bloomGroups.push(postGroup(t.bloom[i], this.placeholder));
+    for (let i = this.settings.bloomLevels - 1; i >= 2; i--) bloomGroups.push(postGroup(t.bloom[i], this.placeholder));
     this.passGroups = { direct, indirect, reflectClassify, reflectTrace, reflectResolve, composite, temporal, bloom: bloomGroups,
-      post: [postGroup(t.history[0], t.bloom[0]), postGroup(t.history[1], t.bloom[0])] };
+      post: [postGroup(t.history[0], t.bloom[0], t.bloom[1]), postGroup(t.history[1], t.bloom[0], t.bloom[1])] };
   }
 
   uploadPalette(palette: Float32Array): void {
@@ -656,6 +677,14 @@ export class WebGpuBackend implements RenderBackend {
       names.push(name);
       return { querySet, beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1 };
     };
+    if (!this.streetReady) {
+      const street = enc.beginComputePass({ label: 'asphalt', timestampWrites: timestamps('asphalt') });
+      street.setPipeline(this.computes.asphalt);
+      street.setBindGroup(0, this.streetGroup);
+      street.dispatchWorkgroups(STREET_TEXELS / 8, STREET_TEXELS / 8);
+      endPass(street);
+      this.streetReady = true;
+    }
     if (s.debrisCount > 0) {
       const debris = enc.beginComputePass({ label: 'debris-cull', timestampWrites: timestamps('debris-cull') });
       debris.setPipeline(this.computes.debrisCull);
@@ -820,7 +849,7 @@ export class WebGpuBackend implements RenderBackend {
     fullscreenPass('temporal-resolve', t.history[p], this.pipelines.temporal, this.passGroups.temporal[p], 'clear');
     fullscreenPass('bloom-threshold', t.bloom[0], this.pipelines.threshold, this.passGroups.bloom[g++], 'clear');
     for (let i = 1; i < this.settings.bloomLevels; i++) fullscreenPass(`bloom-down-${i}`, t.bloom[i], this.pipelines.down, this.passGroups.bloom[g++], 'clear');
-    for (let i = this.settings.bloomLevels - 1; i >= 1; i--) fullscreenPass(`bloom-up-${i}`, t.bloom[i - 1], this.pipelines.up, this.passGroups.bloom[g++], 'load');
+    for (let i = this.settings.bloomLevels - 1; i >= 2; i--) fullscreenPass(`bloom-up-${i}`, t.bloom[i - 1], this.pipelines.up, this.passGroups.bloom[g++], 'load');
 
     // ---- post to swapchain ----
     const isolate = this.timings.isolate;

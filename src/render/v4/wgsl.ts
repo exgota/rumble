@@ -71,7 +71,23 @@ const PI: f32 = 3.14159265;
 @group(1) @binding(6) var<storage, read> irradiance: array<vec4<u32>>;
 `;
 
+// Perceptual encoding of positive HDR signals in filterable RGBA8 history.
+// Log depth retains roughly constant relative precision over the whole street.
+export const HISTORY_CODEC = /* wgsl */ `
+fn encodeLight(rgb: vec3<f32>) -> vec3<f32> {
+  let c = max(rgb, vec3<f32>(0.0));
+  return sqrt(c / (1.0 + c));
+}
+fn decodeLight(encoded: vec3<f32>) -> vec3<f32> {
+  let square = clamp(encoded * encoded, vec3<f32>(0.0), vec3<f32>(0.994));
+  return square / (1.0 - square);
+}
+fn encodeDepth(meters: f32) -> f32 { return log2(1.0 + meters * 20.0) / 21.0; }
+fn decodeDepth(encoded: f32) -> f32 { return (exp2(encoded * 21.0) - 1.0) * 0.05; }
+`;
+
 export const COMMON_FN = /* wgsl */ `
+${HISTORY_CODEC}
 fn pcg(v: u32) -> u32 {
   let state = v * 747796405u + 2891336453u;
   let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -379,10 +395,42 @@ fn reconstructWorld(px: vec2<f32>, depth: f32) -> vec3<f32> {
 }
 `;
 
+const WORLD_VERTEX = /* wgsl */ `
+struct Face { corner: u32, details: u32, offsets: u32 }
+@group(2) @binding(1) var<storage, read> worldFaces: array<Face>;
+@group(2) @binding(2) var<storage, read> visibleFaces: array<u32>;
+
+// Reuse the same 1,024-quad index range per instance. Padding in the
+// final range collapses to a degenerate triangle, never to a stale face.
+fn unpackFace(vertex: u32, instance: u32) -> vec2<u32> {
+  let index = instance * 1024u + (vertex >> 2u);
+  if (index >= visibleFaces[0]) { return vec2<u32>(0u); }
+  let vi = vertex & 3u;
+  let face = worldFaces[visibleFaces[index + 1u]];
+  let normal = face.corner >> 29u;
+  let axis = normal / 2u;
+  let u = (face.details >> 16u) & 31u;
+  let v = (face.details >> 21u) & 31u;
+  let firstU = ((u ^ v) >> 4u) == (normal & 1u);
+  let strides = array<i32, 3>(1, 1024, 524288);
+  let du = i32((u & 15u) + 1u) * select(1, -1, u >= 16u) * strides[(axis + 1u) % 3u];
+  let dv = i32((v & 15u) + 1u) * select(1, -1, v >= 16u) * strides[(axis + 2u) % 3u];
+  let span = select(0, du, vi == 2u || vi == select(3u, 1u, firstU)) +
+             select(0, dv, vi == 2u || vi == select(1u, 3u, firstU));
+  let ao = (face.details >> (8u + vi * 2u)) & 3u;
+  let grade = (face.details >> 26u) * 5u;
+  let offset = extractBits(bitcast<i32>(face.offsets), vi * 8u, 8u);
+  let details = (face.details & 255u) | (ao << 8u) | (grade << 10u) | (u32(offset) << 20u);
+  return vec2<u32>(face.corner + u32(span), details);
+}
+`;
+
 export function gbufferShader(): string {
   return /* wgsl */ `
 ${FRAME_STRUCT}
 ${COMMON_FN}
+${WORLD_VERTEX}
+@group(0) @binding(4) var street: texture_2d<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4<f32>,
@@ -408,7 +456,8 @@ fn decodeCorner(w0: u32) -> vec3<f32> {
 }
 
 @vertex
-fn vsWorld(@location(0) packed: vec2<u32>) -> VsOut {
+fn vsWorld(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> VsOut {
+  let packed = unpackFace(vi, inst);
   var o: VsOut;
   let c = decodeCorner(packed.x);
   let wp = ORIGIN + c * VOXEL + vec3<f32>(0.0, f32(bitcast<i32>(packed.y) >> 20u) * 0.001, 0.0);
@@ -524,14 +573,19 @@ fn fsVoxel(i: VsOut) -> GOut {
   let asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u);
   var bevel = mix(0.8, 1.0, smoothstep(0.0, 0.075, edge));
   if (i.kind == 2u) { bevel = mix(0.86, 1.0, smoothstep(0.0, 0.1, edge)); }
+  var road = vec4<f32>(0.0);
+  if (worldVoxel && axis == 1u && (flags & 16u) != 0u) {
+    road = textureSampleLevel(street, skySampler, (i.worldPos.xz - ORIGIN.xz) / (GRID.xz * VOXEL), 0.0);
+  }
   if (asphaltTop) {
     // Continuous asphalt on the road plane: aggregate grain + patch repairs in world space hide the
     // 0.2 m grid (the city stamps dry/wet asphalt per voxel; the shader owns wetness instead).
     let wp = i.worldPos;
-    let patchNoise = fbm3(vec3<f32>(wp.x * 0.45, 3.1, wp.z * 0.45));
-    let grain = hashf(hash3i(vec3<i32>(floor(wp * 40.0))));
-    albedo = palette[3u].rgb * (0.78 + 0.4 * patchNoise) * (0.9 + 0.2 * grain);
-    bevel = mix(0.94, 1.0, smoothstep(0.0, 0.05, edge));
+    let grain = hashf(hash3i(vec3<i32>(floor(wp * 65.0))));
+    let seams = abs(fract(wp.xz * vec2<f32>(0.57, 0.36) + road.ba * 0.043) - 0.5);
+    let joint = smoothstep(0.0015, 0.009, min(seams.x, seams.y));
+    albedo = palette[3u].rgb * (0.80 + 0.88 * road.r + 0.43 * road.b) * (0.56 + 0.88 * grain);
+    bevel = mix(0.58, 1.0, joint);
   } else {
     // per-voxel colour jitter (the micro-voxel signature)
     albedo *= (0.87 + 0.24 * h1) * vec3<f32>(1.0 + (h2 - 0.5) * 0.06, 1.0, 1.0 - (h2 - 0.5) * 0.05);
@@ -559,8 +613,7 @@ fn fsVoxel(i: VsOut) -> GOut {
   if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Damp street (visdev 1): the whole asphalt plane carries a glossy film, standing-water puddles
     // sit in the low fbm basins with smooth sub-voxel edges; lane paint only wets inside puddles.
-    let n = fbm3(vec3<f32>(i.worldPos.x * 0.42, 0.0, i.worldPos.z * 0.22));
-    let puddle = smoothstep(0.43, 0.65, n);
+    let puddle = smoothstep(0.40, 0.65, road.g + (road.b - 0.5) * 0.12);
     wet = select(puddle * 0.85, mix(0.10, 1.0, puddle), asphaltTop);
   } else if (wetFlag) { wet = 1.0; }
   if (m == 4u && axis == 1u && worldVoxel) {
@@ -597,7 +650,8 @@ fn fsVoxel(i: VsOut) -> GOut {
   if (cinder) { emisOut = 1.6; }
   let kindFlag = select(0.0, 16.0, i.kind != 0u) + select(0.0, 32.0, i.kind == 2u);
   o.albedo = vec4<f32>(sqrt(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0))), i.ao);
-  o.normal = vec4<f32>(normalize(i.worldNormal), emisOut + kindFlag);
+  let ripple = select(vec2<f32>(0.0), (road.ba - 0.5) * 0.026, asphaltTop);
+  o.normal = vec4<f32>(normalize(i.worldNormal + vec3<f32>(ripple.x, 0.0, ripple.y)), emisOut + kindFlag);
   o.material = vec4<f32>(f32(select(m, 33u, cinder)) / 255.0, rough, metal, wet);
   // Static geometry is reconstructed from depth in the temporal pass. A row is
   // tied to the entity, not the table index, so visibility changes cannot swap velocities.
@@ -685,19 +739,22 @@ fn fsWire(i: VsOut) -> GOut {
 export function shadowMapShader(): string {
   return /* wgsl */ `
 ${FRAME_STRUCT}
+${WORLD_VERTEX}
 @vertex
 fn vsClearSun(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
   let corners = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
   return vec4<f32>(corners[i], 1.0, 1.0);
 }
 @vertex
-fn vsDepthWorld(@location(0) packed: vec2<u32>) -> @builtin(position) vec4<f32> {
+fn vsDepthWorld(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4<f32> {
+  let packed = unpackFace(vi, inst);
   let c = vec3<f32>(f32(packed.x & 1023u), f32((packed.x >> 10u) & 511u), f32((packed.x >> 19u) & 1023u));
   let wp = ORIGIN + c * VOXEL + vec3<f32>(0.0, f32(bitcast<i32>(packed.y) >> 20u) * 0.001, 0.0);
   return frame.viewProj * vec4<f32>(wp, 1.0);
 }
 @vertex
-fn vsShadowWorld(@location(0) packed: vec2<u32>) -> @builtin(position) vec4<f32> {
+fn vsShadowWorld(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4<f32> {
+  let packed = unpackFace(vi, inst);
   let c = vec3<f32>(f32(packed.x & 1023u), f32((packed.x >> 10u) & 511u), f32((packed.x >> 19u) & 1023u));
   let wp = ORIGIN + c * VOXEL + vec3<f32>(0.0, f32(bitcast<i32>(packed.y) >> 20u) * 0.001, 0.0);
   return frame.sunViewProj * vec4<f32>(wp, 1.0);
@@ -1134,10 +1191,11 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     var c = albedo * kd * (sunE * ndl * sunVis + gi * aoTerm);
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
     if (rough < 0.35 || wet > 0.25) {
-      let refl = textureLoad(reflTex, p, 0).rgb;
+      let refl = decodeLight(textureLoad(reflTex, p, 0).rgb);
       let asphalt = mat == 1u || mat == 2u;
-      let coverage = select(1.0, mix(0.16, 0.86, wet), asphalt);
-      c += refl * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
+      let coverage = select(1.0, mix(0.22, 0.76, wet), asphalt);
+      let broad = select(0.0, 0.36 - wet * 0.24, asphalt);
+      c += mix(refl, openShade, broad) * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
     } else if (metal > 0.5) {
       // Broad metallic lobes integrate the diffuse hemisphere. Sparse mirror
       // samples add noise without recovering detail at this roughness.
@@ -1185,6 +1243,8 @@ export function postShader(): string {
 ${FRAME_STRUCT}
 ${FULLSCREEN_VS}
 @group(2) @binding(0) var hdrTex: texture_2d<f32>;
+${HISTORY_CODEC}
+@group(2) @binding(3) var wideBloom: texture_2d<f32>;
 @group(2) @binding(1) var bloomTex: texture_2d<f32>;
 @group(2) @binding(2) var linearSampler: sampler;
 
@@ -1242,8 +1302,10 @@ fn fsPost(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
   let p = vec2<i32>(fc.xy);
   let res = frame.outputSize.xy;
   let uv = fc.xy / res;
-  var c = textureLoad(hdrTex, p, 0).rgb * frame.sunColor.w;
-  let bloom = textureSampleLevel(bloomTex, linearSampler, uv, 0.0).rgb;
+  var c = decodeLight(textureLoad(hdrTex, p, 0).rgb) * frame.sunColor.w;
+  // The last upsample is consumed here, without a half-resolution load/add/store.
+  let bloom = textureSampleLevel(bloomTex, linearSampler, uv, 0.0).rgb +
+    textureSampleLevel(wideBloom, linearSampler, uv, 0.0).rgb;
   let vd = length((uv - 0.5) * vec2<f32>(res.x / res.y, 1.0));
   c = displayMap((c + bloom * 0.045) * (1.0 - frame.grade.w * smoothstep(0.45, 1.25, vd)));
   let dither = (fract(52.9829189 * fract(dot(fc.xy, vec2<f32>(0.06711056, 0.00583715)))) - 0.5) / 255.0;

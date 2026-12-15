@@ -3,7 +3,38 @@ import { WORDS_PER_QUAD, type WorldMeshCache } from '../../voxel/mesher';
 import { FRAME_STRUCT } from './wgsl';
 
 const CHUNK_WORDS = 8;
-const QUAD_BYTES = WORDS_PER_QUAD * 4;
+const PACKED_WORDS = 3;
+const QUAD_BYTES = PACKED_WORDS * 4;
+
+function signedSpan(delta: number): number {
+  return (Math.abs(delta) - 1) | (delta < 0 ? 16 : 0);
+}
+
+/** One 12-byte face. Signed spans retain the AO-dependent diagonal, and four
+ * signed offset bytes retain the sub-voxel road surface at all corners. */
+function packFaces(words: Uint32Array, output: Uint32Array, first: number): void {
+  let offset = first * PACKED_WORDS;
+  for (let i = 0; i < words.length; i += WORDS_PER_QUAD) {
+    const start = words[i], end = words[i + 4];
+    const axis = start >>> 30;
+    const dx = (end & 1023) - (start & 1023);
+    const dy = ((end >> 10) & 511) - ((start >> 10) & 511);
+    const dz = ((end >> 19) & 1023) - ((start >> 19) & 1023);
+    const u = signedSpan(axis === 0 ? dy : axis === 1 ? dz : dx);
+    const v = signedSpan(axis === 0 ? dz : axis === 1 ? dx : dy);
+    const grade = Math.round(((words[i + 1] >>> 10) & 1023) / 5);
+    let attributes = (words[i + 1] & 255) | (u << 16) | (v << 21) | (grade << 26);
+    let offsets = 0;
+    for (let j = 0; j < 4; j++) {
+      const value = words[i + j * 2 + 1];
+      attributes |= ((value >> 8) & 3) << (8 + 2 * j);
+      offsets |= ((value >> 20) & 255) << (8 * j);
+    }
+    output[offset++] = start;
+    output[offset++] = attributes;
+    output[offset++] = offsets;
+  }
+}
 
 // The previous visible set provides occluders, never an occlusion decision.
 // Re-rasterize them at the *current* jittered camera. A hole in that set can
@@ -16,8 +47,9 @@ struct Chunk {
   faces: array<u32, 6>,
 }
 @group(1) @binding(0) var<storage, read> chunks: array<Chunk>;
-@group(1) @binding(1) var<storage, read_write> indices: array<u32>;
-@group(1) @binding(2) var<storage, read_write> indexCount: atomic<u32>;
+@group(1) @binding(1) var<storage, read_write> indices: array<atomic<u32>>;
+struct DrawArguments { indexCount: u32, instanceCount: atomic<u32> }
+@group(1) @binding(2) var<storage, read_write> draw: DrawArguments;
 @group(1) @binding(3) var<storage, read_write> hierarchy: array<f32>;
 @group(1) @binding(4) var occluders: texture_depth_2d;
 
@@ -117,7 +149,10 @@ fn compact(id: u32, lane: u32, sun: bool, useDepth: bool) {
       if ((faces & (1u << i)) != 0u) { count += chunk.faces[i]; }
     }
     surviving = select(0u, faces, count > 0u);
-    if (count > 0u) { destination = atomicAdd(&indexCount, count * 6u); }
+    if (count > 0u) {
+      destination = atomicAdd(&indices[0], count);
+      atomicMax(&draw.instanceCount, (destination + count + 1023u) >> 10u);
+    }
   }
   workgroupBarrier();
   if (surviving == 0u) { return; }
@@ -127,12 +162,9 @@ fn compact(id: u32, lane: u32, sun: bool, useDepth: bool) {
     let count = chunk.faces[i];
     if ((surviving & (1u << i)) != 0u) {
       for (var q = lane; q < count; q += 32u) {
-        let v = (first + q) * 4u;
-        let k = offset + q * 6u;
-        indices[k] = v; indices[k + 1u] = v + 1u; indices[k + 2u] = v + 2u;
-        indices[k + 3u] = v; indices[k + 4u] = v + 2u; indices[k + 5u] = v + 3u;
+        atomicStore(&indices[offset + q + 1u], first + q);
       }
-      offset += count * 6u;
+      offset += count;
     }
     first += count;
   }
@@ -174,6 +206,7 @@ export class WorldGeometry {
   private hierarchy!: GPUBuffer;
   private depth?: GPUTexture;
   private bindings?: GPUBindGroup;
+  private drawBindings!: GPUBindGroup;
   private readonly rows = new Uint32Array(CHUNK_COUNT * CHUNK_WORDS);
   private readonly allocations = new Map<number, Allocation>();
   private readonly free = new Map<number, number[]>();
@@ -183,7 +216,7 @@ export class WorldGeometry {
   private count = 0;
   validOccluders = false;
 
-  constructor(private readonly device: GPUDevice, frameLayout: GPUBindGroupLayout) {
+  constructor(private readonly device: GPUDevice, frameLayout: GPUBindGroupLayout, private readonly drawLayout: GPUBindGroupLayout, private readonly quadIndices: GPUBuffer) {
     const compute = GPUShaderStage.COMPUTE;
     this.layout = device.createBindGroupLayout({ entries: [
       { binding: 0, visibility: compute, buffer: { type: 'read-only-storage' } },
@@ -198,7 +231,7 @@ export class WorldGeometry {
     this.pipelines = { reduceDepth: pipeline('reduceDepth'), frustumCull: pipeline('frustumCull'), cameraCull: pipeline('cameraCull'), sunCull: pipeline('sunCull') };
     this.chunks = device.createBuffer({ size: Math.ceil(CHUNK_COUNT / 32768) * 32768 * CHUNK_WORDS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.argumentsBuffer = device.createBuffer({ size: 20, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(this.argumentsBuffer, 0, new Uint32Array([0, 1, 0, 0, 0]));
+    device.queue.writeBuffer(this.argumentsBuffer, 0, new Uint32Array([6 * 1024, 0, 0, 0, 0]));
   }
 
   resize(depth: GPUTexture): void {
@@ -226,18 +259,22 @@ export class WorldGeometry {
     const previousCount = this.count;
     this.next = this.count = 0;
     for (const [id, words] of meshes.chunkMeshes) {
-      const allocation = { first: this.next, capacity: capacityFor(words), row: this.count++ };
+      const allocation = { first: this.next, capacity: words.length / WORDS_PER_QUAD, row: this.count++ };
       this.next += allocation.capacity;
       this.allocations.set(id, allocation);
       this.writeRecord(id, allocation, words);
     }
     this.vertexCapacity = Math.max(1, Math.ceil(this.next * 1.12));
     this.indexCapacity = Math.max(1, Math.ceil(meshes.totalQuads * 1.20));
-    this.vertices = this.device.createBuffer({ size: this.vertexCapacity * QUAD_BYTES, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
+    this.vertices = this.device.createBuffer({ size: this.vertexCapacity * QUAD_BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST, mappedAtCreation: true });
     const buffer = new Uint32Array(this.vertices.getMappedRange());
-    for (const [id, allocation] of this.allocations) buffer.set(meshes.chunkMeshes.get(id)!, allocation.first * WORDS_PER_QUAD);
+    for (const [id, allocation] of this.allocations) packFaces(meshes.chunkMeshes.get(id)!, buffer, allocation.first);
     this.vertices.unmap();
-    this.indices = this.device.createBuffer({ size: this.indexCapacity * 24, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDEX });
+    this.indices = this.device.createBuffer({ size: (this.indexCapacity + 1) * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.drawBindings = this.device.createBindGroup({ layout: this.drawLayout, entries: [
+      { binding: 1, resource: { buffer: this.vertices } },
+      { binding: 2, resource: { buffer: this.indices } },
+    ] });
     if (previousCount > this.count) this.rows.fill(0, this.count * CHUNK_WORDS, previousCount * CHUNK_WORDS);
     const updated = Math.max(this.count, previousCount);
     if (updated) this.device.queue.writeBuffer(this.chunks, 0, this.rows, 0, updated * CHUNK_WORDS);
@@ -271,7 +308,9 @@ export class WorldGeometry {
       }
       if (!allocation) continue;
       if (words) {
-        queue.writeBuffer(this.vertices, allocation.first * QUAD_BYTES, words as Uint32Array<ArrayBuffer>);
+        const packed = new Uint32Array(words.length / WORDS_PER_QUAD * PACKED_WORDS);
+        packFaces(words, packed, 0);
+        queue.writeBuffer(this.vertices, allocation.first * QUAD_BYTES, packed);
         this.writeRecord(id, allocation, words);
       }
       const offset = allocation.row * CHUNK_WORDS;
@@ -288,7 +327,10 @@ export class WorldGeometry {
       { binding: 3, resource: { buffer: this.hierarchy } },
       { binding: 4, resource: this.depth!.createView() },
     ] });
-    if (stage !== 'reduceDepth') encoder.clearBuffer(this.argumentsBuffer, 0, 4);
+    if (stage !== 'reduceDepth') {
+      encoder.clearBuffer(this.argumentsBuffer, 4, 4);
+      encoder.clearBuffer(this.indices, 0, 4);
+    }
     const pass = encoder.beginComputePass({ label: stage, timestampWrites });
     pass.setPipeline(this.pipelines[stage]);
     pass.setBindGroup(0, frame);
@@ -302,8 +344,8 @@ export class WorldGeometry {
   }
 
   draw(pass: GPURenderPassEncoder): void {
-    pass.setVertexBuffer(0, this.vertices);
-    pass.setIndexBuffer(this.indices, 'uint32');
+    pass.setBindGroup(2, this.drawBindings);
+    pass.setIndexBuffer(this.quadIndices, 'uint32');
     pass.drawIndexedIndirect(this.argumentsBuffer, 0);
   }
 }

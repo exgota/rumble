@@ -1,12 +1,13 @@
-import { FRAME_STRUCT, FULLSCREEN_VS } from './wgsl';
+import { FRAME_STRUCT, FULLSCREEN_VS, HISTORY_CODEC } from './wgsl';
 import { GLSL_COMMON, GLSL_FRAME, glslHeader, type GlslOptions } from './glsl_common';
 
-// The history grid never jitters. Its alpha stores positive view depth (metres).
+// The history grid never jitters. Its alpha stores view depth (logarithmic on WebGPU).
 // All input taps are internal pixels. All history taps are output pixels.
 export function temporalShader(): string {
   return /* wgsl */ `
 ${FRAME_STRUCT}
 ${FULLSCREEN_VS}
+${HISTORY_CODEC}
 @group(2) @binding(0) var current: texture_2d<f32>;
 @group(2) @binding(1) var history: texture_2d<f32>;
 @group(2) @binding(2) var depth: texture_depth_2d;
@@ -84,26 +85,28 @@ fn resolve(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     }
   }
   filtered /= total;
+  // Stochastic rounding avoids locking an 8-bit history to the same code value.
+  let dither = (fract(52.9829189 * fract(dot(fc.xy, vec2<f32>(0.06711, 0.005837))) + frame.frameInfo.x * 0.618034) - 0.5) / 255.0;
   let valid = frame.ambient.w > 1.0 && expected > 0.0 &&
     all(previousUv >= vec2<f32>(0.0)) && all(previousUv < vec2<f32>(1.0));
-  if (!valid) { return vec4<f32>(filtered, distance); }
+  if (!valid) { return vec4<f32>(encodeLight(filtered) + dither, encodeDepth(distance)); }
   let previousPixel = vec2<i32>(previousUv * frame.outputSize.xy);
   let stored = textureLoad(history, previousPixel, 0);
   let speed = length((previousUv - uv) * frame.outputSize.xy);
-  let mismatch = abs(stored.a - expected) > max(0.04, expected * 0.04);
+  let mismatch = abs(decodeDepth(stored.a) - expected) > max(0.045, expected * 0.052);
   // Jitter alternates foreground/background coverage on subpixel wires. A
   // stationary edge is not a disocclusion. Retain both samples in this case.
-  if (mismatch && speed > 0.35) { return vec4<f32>(filtered, distance); }
+  if (mismatch && speed > 0.35) { return vec4<f32>(encodeLight(filtered) + dither, encodeDepth(distance)); }
   var past = stored.rgb;
   if (speed > 0.02) { past = sampleHistory(previousUv); }
   let mean = firstMoment / 9.0;
   let deviation = sqrt(max(vec3<f32>(0.0), secondMoment / 9.0 - mean * mean));
   let radius = deviation * mix(2.1, 1.15, smoothstep(0.1, 4.0, speed)) + 0.006;
-  let clipped = fromYCoCg(clamp(toYCoCg(past), mean - radius, mean + radius));
+  let clipped = fromYCoCg(clamp(toYCoCg(decodeLight(past)), mean - radius, mean + radius));
   let reactive = textureLoad(current, p, 0).a;
   let confidence = exp2(-dot(offset, offset) * (5.0 + 10.0 * upscale));
   let currentWeight = mix(0.036 - 0.022 * upscale + 0.123 * confidence, 0.36, smoothstep(0.2, 20.0, speed));
-  return vec4<f32>(max(mix(clipped, filtered, mix(currentWeight, 0.90, reactive)), vec3<f32>(0.0)), distance);
+  return vec4<f32>(encodeLight(mix(clipped, filtered, mix(currentWeight, 0.90, reactive))) + dither, encodeDepth(distance));
 }
 `;
 }

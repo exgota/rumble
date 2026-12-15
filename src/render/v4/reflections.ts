@@ -108,7 +108,7 @@ ${surface}
 @group(2) @binding(3) var radiance: texture_2d<f32>;
 @group(2) @binding(4) var directionPdf: texture_2d<f32>;
 @group(2) @binding(5) var history: texture_2d<f32>;
-@group(2) @binding(6) var resolved: texture_storage_2d<rgba16float, write>;
+@group(2) @binding(6) var resolved: texture_storage_2d<rgba8unorm, write>;
 @group(2) @binding(7) var motion: texture_2d<f32>;
 
 fn pointAt(pixel: vec2<i32>, z: f32) -> vec3<f32> {
@@ -182,12 +182,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (frame.ambient.w > 1.0 && previous.w > 0.0 && all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
     let prior = textureLoad(history, vec2<i32>(uv * frame.resolution.xy), 0);
     let expected = length(virtualPoint - frame.prevCamPos.xyz);
-    if (prior.a > 0.0 && abs(prior.a - expected) < 0.52 * expected + 0.32) {
+    if (prior.a > 0.0 && abs(decodeDepth(prior.a) - expected) < 0.52 * expected + 0.32) {
       let extent = 1.85 * sqrt(max(vec3<f32>(0.0), square - light * light)) + 0.18;
-      light = mix(light, clamp(prior.rgb, light - extent, light + extent), 0.87);
+      light = mix(light, clamp(decodeLight(prior.rgb), light - extent, light + extent), 0.87);
     }
   }
-  textureStore(resolved, p, vec4<f32>(light, min(60000.0, length(virtualPoint - frame.camPos.xyz))));
+  textureStore(resolved, p, vec4<f32>(encodeLight(light), encodeDepth(length(virtualPoint - frame.camPos.xyz))));
 }
 `;
 }

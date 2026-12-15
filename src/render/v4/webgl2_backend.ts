@@ -14,6 +14,7 @@
  * the shaders convert (see glsl_common.ts).
  */
 import { NOISE_SIDE, volumeNoise } from './volume_noise';
+import { asphaltGlShader, STREET_TEXELS } from './asphalt';
 import { temporalGlShader } from './temporal';
 import { BIN_DIMENSIONS, BIN_TEXTURE_HEIGHT } from './entity_bins';
 import { QUALITY_PRESETS } from './quality';
@@ -60,6 +61,7 @@ const SAMPLER_UNITS: Record<string, number> = {
   uPool: 2,
   uEntities: 3,
   uHeap: 4,
+  uStreet: 6,
   uDepth: 5,
   uNormal: 6,
   uMaterial: 7,
@@ -131,6 +133,7 @@ interface Targets {
 }
 
 type ProgramName =
+  | 'asphalt'
   | 'world'
   | 'entity'
   | 'debris'
@@ -178,6 +181,8 @@ export class WebGl2Backend implements RenderBackend {
   private readonly entityTexture: WebGLTexture;
   private heapTexture: WebGLTexture;
   private heapRows = 1;
+  private readonly street: WebGLTexture;
+  private readonly streetFbo: WebGLFramebuffer;
   private readonly turbulence: WebGLTexture;
   private readonly staticShadow: WebGLTexture;
   private readonly staticShadowFbo: WebGLFramebuffer;
@@ -284,6 +289,8 @@ export class WebGl2Backend implements RenderBackend {
     this.entityTexture = this.texture2d(gl.RGBA32UI, ENTITY_TEXELS, MAX_ENTITIES, gl.NEAREST);
     this.heapTexture = this.texture2d(gl.R32UI, HEAP_TEXTURE_WIDTH, 1, gl.NEAREST);
 
+    this.street = this.texture2d(gl.RGBA8, STREET_TEXELS, STREET_TEXELS, gl.LINEAR);
+    this.streetFbo = this.framebuffer('asphalt', [this.street], null);
     this.turbulence = gl.createTexture()!;
     this.bindScratch(gl.TEXTURE_3D, this.turbulence);
     gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RG8, NOISE_SIDE, NOISE_SIDE, NOISE_SIDE);
@@ -362,6 +369,7 @@ export class WebGl2Backend implements RenderBackend {
     const o = this.options;
     const fullscreen = fullscreenVertexShader(o);
     const sources: Record<ProgramName, [string, string]> = {
+      asphalt: [fullscreen, asphaltGlShader(o)],
       world: [gbufferVertexShader(o, 'world'), gbufferFragmentShader(o, 'voxel')],
       entity: [gbufferVertexShader(o, 'entity'), gbufferFragmentShader(o, 'voxel')],
       debris: [gbufferVertexShader(o, 'debris'), gbufferFragmentShader(o, 'voxel')],
@@ -848,7 +856,14 @@ export class WebGl2Backend implements RenderBackend {
     // on its own did not split the clock. Only the diagnostic replay yields to a
     // fence between queries. The live path uses one non-nested frame query.
     // ---- G-buffer ----
+    if (this.framesRendered === 0) {
+      beginPass('asphalt');
+      gl.bindVertexArray(this.emptyVao);
+      this.fullscreen(this.streetFbo, STREET_TEXELS, STREET_TEXELS, 'asphalt');
+      if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+    }
     beginPass('gbuffer');
+    this.bindTexture(SAMPLER_UNITS.uStreet, gl.TEXTURE_2D, this.street);
     gl.bindFramebuffer(gl.FRAMEBUFFER, t.gbufferFbo);
     gl.viewport(0, 0, t.width, t.height);
     gl.disable(gl.BLEND);
@@ -1057,6 +1072,8 @@ export class WebGl2Backend implements RenderBackend {
     this.entityMeshes.clear();
     for (const program of Object.values(this.programs)) gl.deleteProgram(program.program);
     for (const texture of [this.skylineTexture, this.chunkTableTexture, this.subBrickTexture, this.poolTexture, this.entityBinTexture, this.entityTexture, this.heapTexture, this.turbulence, this.staticShadow, this.shadowMap]) gl.deleteTexture(texture);
+    gl.deleteFramebuffer(this.streetFbo);
+    gl.deleteTexture(this.street);
     gl.deleteFramebuffer(this.staticShadowFbo);
     gl.deleteFramebuffer(this.shadowFbo);
     for (const buffer of [this.frameUbo, this.paletteUbo, this.indexBuffer, this.debrisBuffer, this.wireBuffer]) if (buffer) gl.deleteBuffer(buffer);

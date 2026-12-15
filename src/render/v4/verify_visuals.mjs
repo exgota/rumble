@@ -18,6 +18,8 @@
 //   --settle <n>            override settle frame count
 //   --perf-frames <n>       frames for perf measurement (default 240; 0 skips)
 //   --motion                also capture a 2 s descent and Control to Golden to Control weather sweep
+//   --measure-memory        count explicitly created WebGPU buffers and textures
+//   --source-root <path>    serve an archived revision for a controlled comparison
 //   --verify-mesh           compare all final live meshes and occupancy against a full synchronous rebuild
 //   --generate-city         compare against the procedural city instead of the bundled stream
 //   --quality <name>        desktop-ultra | laptop-high | mobile-webgl2
@@ -47,6 +49,8 @@ function parseArgs(argv) {
     else if (a === '--settle') o.settle = Number(next());
     else if (a === '--perf-frames') o.perfFrames = Number(next());
     else if (a === '--profile-frames') o.profile = Number(next());
+    else if (a === '--measure-memory') o.memory = true;
+    else if (a === '--source-root') o.source = path.resolve(next());
     else if (a === '--verify-mesh') o.verifyMesh = true;
     else if (a === '--generate-city') o.generate = true;
     else if (a === '--quality') o.quality = next();
@@ -68,7 +72,8 @@ mkdirSync(opts.out, { recursive: true });
 // Cross-origin isolation (COOP + COEP) lifts Chromium's coarse 100 us performance.now() clamp, so
 // sub-millisecond chunk-rebuild and occupancy-update timings are measured, not quantised.
 const server = await createServer({
-  root: repoRoot,
+  root: opts.source ?? repoRoot,
+  cacheDir: path.join(repoRoot, 'node_modules/.vite/voxel-proof'),
   logLevel: 'error',
   server: {
     port: 0, hmr: false, watch: null,
@@ -100,6 +105,44 @@ const browser = await chromium.launch({
 });
 const context = await browser.newContext({ viewport: { width: opts.width, height: opts.height }, deviceScaleFactor: 1 });
 const page = await context.newPage();
+if (opts.memory) await page.addInitScript(() => {
+  // Track explicit API allocations, not driver padding, compositor surfaces,
+  // implicit pipeline caches, deferred reclamation, or physical residency.
+  const allocations = new WeakMap();
+  const totals = { buffers: 0, textures: 0, peak: 0, active: 0, formats: {} };
+  window.__voxelAllocations = totals;
+  const bytesPerPixel = { rgba8unorm: 4, bgra8unorm: 4, rgba16float: 8, rg16float: 4, r32float: 4, r32uint: 4,
+    depth32float: 4, depth16unorm: 2, rg8unorm: 2, r8unorm: 1, rgb10a2unorm: 4, rgba8uint: 4, rg32uint: 8 };
+  if (!window.GPUDevice) return;
+  for (const [method, category, type] of [['createTexture', 'textures', GPUTexture], ['createBuffer', 'buffers', GPUBuffer]]) {
+    const create = GPUDevice.prototype[method];
+    const destroy = type.prototype.destroy;
+    GPUDevice.prototype[method] = function (descriptor) {
+      const resource = create.call(this, descriptor);
+      const format = resource.format ?? 'buffer';
+      let bytes = resource.size;
+      if (category === 'textures') {
+        if (!bytesPerPixel[format] || resource.mipLevelCount !== 1) throw new Error('Unhandled allocation format ' + format);
+        bytes = resource.width * resource.height * resource.depthOrArrayLayers * resource.sampleCount * bytesPerPixel[format];
+      }
+      allocations.set(resource, { format, bytes });
+      totals[category] += bytes;
+      totals.formats[format] = (totals.formats[format] ?? 0) + bytes;
+      totals.active += bytes;
+      totals.peak = Math.max(totals.active, totals.peak);
+      return resource;
+    };
+    type.prototype.destroy = function () {
+      destroy.call(this);
+      const item = allocations.get(this);
+      if (!item) return;
+      totals[category] -= item.bytes;
+      totals.formats[item.format] -= item.bytes;
+      totals.active -= item.bytes;
+      allocations.delete(this);
+    };
+  }
+});
 const consoleErrors = [];
 page.on('console', (m) => {
   if (m.type() === 'error' || m.type() === 'warning') consoleErrors.push(`${m.type()}: ${m.text()}`);
@@ -170,6 +213,8 @@ if (opts.perfFrames > 0) {
   log('perf', JSON.stringify(perf), 'gpuBound', JSON.stringify({ ...gpuBound, passes: undefined, samples: undefined, scales: undefined }));
 }
 const finalStats = await page.evaluate(() => window.__rumbleV4.stats());
+const gpuAllocations = await page.evaluate(() => window.__voxelAllocations);
+if (gpuAllocations) log('WebGPU allocations', gpuAllocations);
 // Deliberately outside timed frames. Compare the actual live world after edits
 // against fresh meshing and occupancy generation, including the edges of holes.
 const meshVerification = opts.verifyMesh ? await page.evaluate(async () => {
@@ -267,7 +312,7 @@ const renderBoard = (tiles, header, footer, tileWidth) => sheetPage.evaluate(asy
   g.fillText(footer, 24, c.height - 20);
   return c.toDataURL('image/jpeg', 0.9).split(',')[1];
 }, { tiles, header, footer, tileWidth });
-const jpgBase64 = await renderBoard(tiles, `RUMBLE v4   /   ${meta.backend}   /   ${finalStats.internalSize.join(' × ')} to ${finalStats.outputSize.join(' × ')}`, footer, 1280);
+const jpgBase64 = await renderBoard(tiles, `RUMBLE v4   /   ${meta.backend}   /   ${(finalStats.internalSize ?? [opts.width, opts.height]).join(' × ')} to ${(finalStats.outputSize ?? [opts.width, opts.height]).join(' × ')}`, footer, 1280);
 for (const [mode, sequence] of Object.entries(sequences)) {
   const frames = sequence.frames.map((file, i) => ({
     n: i * 15,
@@ -286,6 +331,7 @@ const metrics = {
   url,
   chromium: browser.version(),
   gpu: gpuInfo,
+  gpuAllocations,
   backend: meta.backend,
   backendDescription: finalStats.backendDescription,
   bootMs,

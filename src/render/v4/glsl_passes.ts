@@ -53,6 +53,7 @@ layout(location = 0) out vec4 oAlbedo;
 layout(location = 1) out vec4 oNormal;
 layout(location = 2) out vec4 oMaterial;
 layout(location = 3) out vec4 oMotion;
+uniform highp sampler2D uStreet;
 `;
 
 const DECODE_CORNER = /* glsl */ `
@@ -254,14 +255,19 @@ void main() {
   bool asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u);
   float bevel = mix(0.8, 1.0, smoothstep(0.0, 0.075, edge));
   if (vKind == 2u) bevel = mix(0.86, 1.0, smoothstep(0.0, 0.1, edge));
+  vec4 road = vec4(0.0);
+  if (worldVoxel && axis == 1u && (flags & 16u) != 0u) {
+    road = textureLod(uStreet, (vWorldPos.xz - ORIGIN.xz) / (GRID.xz * VOXEL), 0.0);
+  }
   if (asphaltTop) {
     // Continuous asphalt on the road plane: aggregate grain + patch repairs in world space hide the
     // 0.2 m grid (the shader owns wetness instead of the per-voxel dry/wet stamp).
     vec3 wp = vWorldPos;
-    float patchNoise = fbm3(vec3(wp.x * 0.45, 3.1, wp.z * 0.45));
-    float grain = hashf(hash3i(ivec3(floor(wp * 40.0))));
-    albedo = palette.entries[3].rgb * (0.78 + 0.4 * patchNoise) * (0.9 + 0.2 * grain);
-    bevel = mix(0.94, 1.0, smoothstep(0.0, 0.05, edge));
+    float grain = hashf(hash3i(ivec3(floor(wp * 65.0))));
+    vec2 seams = abs(fract(wp.xz * vec2(0.57, 0.36) + road.ba * 0.043) - 0.5);
+    float joint = smoothstep(0.0015, 0.009, min(seams.x, seams.y));
+    albedo = palette.entries[3].rgb * (0.80 + 0.88 * road.r + 0.43 * road.b) * (0.56 + 0.88 * grain);
+    bevel = mix(0.58, 1.0, joint);
   } else {
     // per-voxel colour jitter (the micro-voxel signature)
     albedo *= (0.87 + 0.24 * h1) * vec3(1.0 + (h2 - 0.5) * 0.06, 1.0, 1.0 - (h2 - 0.5) * 0.05);
@@ -292,8 +298,7 @@ void main() {
   if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Damp street: the whole asphalt plane carries a glossy film, standing-water puddles sit in the
     // low fbm basins with smooth sub-voxel edges; lane paint only wets inside puddles.
-    float n = fbm3(vec3(vWorldPos.x * 0.42, 0.0, vWorldPos.z * 0.22));
-    float puddle = smoothstep(0.43, 0.65, n);
+    float puddle = smoothstep(0.40, 0.65, road.g + (road.b - 0.5) * 0.12);
     wet = asphaltTop ? mix(0.1, 1.0, puddle) : puddle * 0.85;
   } else if (wetFlag) {
     wet = 1.0;
@@ -331,7 +336,8 @@ void main() {
   float emisOut = cinder ? 1.6 : emissive;
   float kindFlag = (vKind != 0u ? 16.0 : 0.0) + (vKind == 2u ? 32.0 : 0.0);
   oAlbedo = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), vAo);
-  oNormal = vec4(normalize(vWorldNormal), emisOut + kindFlag);
+  vec2 ripple = asphaltTop ? (road.ba - 0.5) * 0.026 : vec2(0.0);
+  oNormal = vec4(normalize(vWorldNormal + vec3(ripple.x, 0.0, ripple.y)), emisOut + kindFlag);
   oMaterial = vec4(float(cinder ? 33 : mi) / 255.0, rough, metal, wet);
   oMotion = vec4(0.0);
   if (!worldVoxel) {
@@ -790,8 +796,9 @@ void main() {
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
     if (rough < 0.35 || wet > 0.25) {
       vec3 refl = upsample(uRefl, p, ndcZ, n, false);
-      float coverage = mat == 1 || mat == 2 ? mix(0.16, 0.86, wet) : 1.0;
-      c += refl * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
+      float coverage = mat == 1 || mat == 2 ? mix(0.22, 0.76, wet) : 1.0;
+      float broad = mat == 1 || mat == 2 ? 0.36 - wet * 0.24 : 0.0;
+      c += mix(refl, openShade, broad) * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
     } else if (metal > 0.5) {
       c += F * (gi * 0.65 + openShade * 0.35) * aoTerm;
     } else {
