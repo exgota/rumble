@@ -294,6 +294,8 @@ export class RumbleV4Renderer {
     initialArchitectureMs: 0,
   };
   private readonly viewmodelIds = new Set<number>();
+  /** Viewmodel entity ids in the order their parts were given to setViewmodelParts. */
+  private viewmodelParts: number[] = [];
 
   private constructor(canvas: HTMLCanvasElement, backend: RenderBackend, options: RumbleV4RendererOptions) {
     this.canvas = canvas;
@@ -761,13 +763,35 @@ export class RumbleV4Renderer {
   /** First-person viewmodel: camera-space offset (x right, y up, z back) and rotation. */
   setViewmodel(volume: VoxelVolume | null, pivot: Vec3 = [0, 0, 0], cameraOffset: Vec3 = [0.3, -0.28, -0.62],
     cameraRotation: Quat = [0, 0, 0, 1]): void {
+    this.setViewmodelParts(volume ? [{ volume, pivot }] : null);
+    this.setViewmodelPose(cameraOffset, cameraRotation);
+  }
+
+  /**
+   * A first-person viewmodel made of several rigid parts (body, breech, magazine, drum...). Each
+   * part is its own entity, posed in camera space by setViewmodelPartPoses in the same order.
+   */
+  setViewmodelParts(parts: ReadonlyArray<{ volume: VoxelVolume; pivot: Vec3 }> | null): void {
     for (const id of this.viewmodelIds) this.removeEntity(id);
-    if (!volume) return;
-    const id = this.addVoxelEntity(volume, { pivot, viewmodel: true });
-    const e = this.entities.get(id)!;
-    e.viewOffset = cameraOffset;
-    e.viewRotation = cameraRotation;
-    this.viewmodelIds.add(id);
+    this.viewmodelParts = [];
+    for (const part of parts ?? []) {
+      const id = this.addVoxelEntity(part.volume, { pivot: part.pivot, viewmodel: true });
+      this.entities.get(id)!.viewOffset = [0.3, -0.28, -0.62];
+      this.viewmodelIds.add(id);
+      this.viewmodelParts.push(id);
+    }
+  }
+
+  /** Pose every viewmodel part (camera-space offset and rotation) and show or hide it. */
+  setViewmodelPartPoses(poses: ReadonlyArray<{ offset: Vec3; rotation: Quat; visible: boolean }>): void {
+    poses.forEach((pose, index) => {
+      const id = this.viewmodelParts[index];
+      const e = id === undefined ? undefined : this.entities.get(id);
+      if (!e) return;
+      e.viewOffset = pose.offset;
+      e.viewRotation = pose.rotation;
+      this.setEntityVisible(id, pose.visible);
+    });
   }
 
   /** Move the viewmodel already set, for recoil and reload, without meshing it again. */
