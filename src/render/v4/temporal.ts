@@ -65,6 +65,7 @@ fn resolve(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     expected = min(60000.0, previous.w / max(1e-8, world.w));
   }
 
+  let upscale = clamp(frame.outputSize.x * frame.resolution.z - 1.0, 0.0, 1.0);
   var firstMoment = vec3<f32>(0.0);
   var secondMoment = vec3<f32>(0.0);
   var filtered = vec3<f32>(0.0);
@@ -77,7 +78,7 @@ fn resolve(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
       firstMoment += c;
       secondMoment += c * c;
       let delta = vec2<f32>(tap) - offset;
-      let weight = max(0.0, 1.0 - dot(delta, delta) * 1.16);
+      let weight = max(0.0, 1.0 - dot(delta, delta) * (1.16 + 0.68 * upscale));
       filtered += value * weight * weight;
       total += weight * weight;
     }
@@ -100,8 +101,8 @@ fn resolve(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
   let radius = deviation * mix(2.1, 1.15, smoothstep(0.1, 4.0, speed)) + 0.006;
   let clipped = fromYCoCg(clamp(toYCoCg(past), mean - radius, mean + radius));
   let reactive = textureLoad(current, p, 0).a;
-  let confidence = exp2(-dot(offset, offset) * 5.0);
-  let currentWeight = mix(0.04 + 0.13 * confidence, 0.36, smoothstep(0.2, 20.0, speed));
+  let confidence = exp2(-dot(offset, offset) * (5.0 + 10.0 * upscale));
+  let currentWeight = mix(0.036 - 0.022 * upscale + 0.123 * confidence, 0.36, smoothstep(0.2, 20.0, speed));
   return vec4<f32>(max(mix(clipped, filtered, mix(currentWeight, 0.90, reactive)), vec3<f32>(0.0)), distance);
 }
 `;

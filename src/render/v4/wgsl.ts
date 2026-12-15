@@ -751,7 +751,7 @@ fn feedbackIrradiance(p: vec3<f32>) -> vec4<f32> {
   let pc = frame.prevViewProj * vec4<f32>(p, 1.0);
   if (pc.w <= 0.0 || frame.ambient.w <= 1.0) { return vec4<f32>(0.0); }
   let puv = vec2<f32>(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);
-  let pq = vec2<i32>(floor(puv * vec2<f32>(halfRes)));
+  let pq = vec2<i32>(floor(puv * vec2<f32>(halfRes) + 0.25));
   if (any(pq < vec2<i32>(0)) || any(pq >= halfRes)) { return vec4<f32>(0.0); }
   let pd = textureLoad(distPrev, pq, 0).r;
   let expected = length(p - frame.prevCamPos.xyz);
@@ -836,7 +836,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var histRefl = vec4<f32>(0.0);
   if (prevClip.w > 0.0) {
     let puv = vec2<f32>(prevClip.x / prevClip.w * 0.5 + 0.5, 0.5 - prevClip.y / prevClip.w * 0.5);
-    let pq = vec2<i32>(floor(puv * vec2<f32>(half)));
+    // The low-res sample sits at 2q + 0.5, half a full-res pixel left/up of the cell center.
+    let pq = vec2<i32>(floor(puv * vec2<f32>(half) + 0.25));
     if (all(pq >= vec2<i32>(0)) && all(pq < vec2<i32>(half))) {
       let pd = textureLoad(distPrev, pq, 0).r;
       let expected = length(wp - frame.prevCamPos.xyz);
@@ -907,7 +908,7 @@ fn upsample(tex: texture_2d<f32>, p: vec2<i32>, depthC: f32, nC: vec3<f32>, wide
       let zq = 1.0 / max(dq, 1e-7);
       let wd = exp(-abs(zq - zc) / (zc * 0.02 + 0.02) );
       let wn = pow(max(dot(nq, nC), 0.0), 16.0);
-      let off = vec2<f32>(q * 2) + 1.0 - vec2<f32>(p);
+      let off = vec2<f32>(q * 2 - p);
       let ws = exp(-dot(off, off) / select(6.0, 14.0, wide));
       let w = wd * wn * ws * min(s.a, 8.0) + 1e-6 * wd;
       sum += s.rgb * w;

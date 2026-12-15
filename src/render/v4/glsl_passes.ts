@@ -481,7 +481,7 @@ void main() {
   vec4 histRefl = vec4(0.0);
   if (prevClip.w > 0.0) {
     vec2 puv = prevClip.xy / prevClip.w * 0.5 + 0.5;
-    ivec2 pq = ivec2(floor(puv * vec2(halfRes)));
+    ivec2 pq = ivec2(floor(puv * vec2(halfRes) + 0.25));
     if (all(greaterThanEqual(pq, ivec2(0))) && all(lessThan(pq, halfRes))) {
       float pd = texelFetch(uDistPrev, pq, 0).r;
       float expected = length(wp - frame.prevCamPos.xyz);
@@ -531,7 +531,7 @@ vec3 upsample(highp sampler2D tex, ivec2 p, float depthC, vec3 nC, bool wide) {
       float zq = 1.0 / max(dq, 1e-7);
       float wd = exp(-abs(zq - zc) / (zc * 0.02 + 0.02));
       float wn = pow(max(dot(nq, nC), 0.0), 16.0);
-      vec2 off = vec2(q * 2) + 1.0 - vec2(p);
+      vec2 off = vec2(q * 2 - p);
       float ws = exp(-dot(off, off) / (wide ? 14.0 : 6.0));
       float w = wd * wn * ws * min(s.a, 8.0) + 1e-6 * wd;
       sum += s.rgb * w;
