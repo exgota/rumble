@@ -15,6 +15,7 @@ import { NOISE_SIDE, volumeNoise } from './volume_noise';
 import { asphaltShader, STREET_TEXELS } from './asphalt';
 import { Atmosphere } from './atmosphere';
 import { buildDistantDistrict } from './district';
+import { MAX_LEAF_CUBES } from './canopy';
 import { SURFACE_LAYERS, SURFACE_LEVELS, SURFACE_WIDTH } from './surface_maps';
 import { IrradianceCache } from './irradiance_cache';
 import { debrisCulling } from './debris_culling';
@@ -84,6 +85,7 @@ export class WebGpuBackend implements RenderBackend {
   private indexBuffer: GPUBuffer;
   private wireBuffer: GPUBuffer | null = null;
   private readonly district: GPUBuffer;
+  private readonly leafBuffer: GPUBuffer;
   private wireVertexCount = 0;
   private readonly geometry: WorldGeometry;
   readonly irradiance: IrradianceCache;
@@ -172,6 +174,7 @@ export class WebGpuBackend implements RenderBackend {
     this.district = d.createBuffer({ size: district.byteLength, usage: GPUBufferUsage.VERTEX, mappedAtCreation: true });
     new Float32Array(this.district.getMappedRange()).set(district);
     this.district.unmap();
+    this.leafBuffer = d.createBuffer({ size: MAX_LEAF_CUBES * 16, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     this.skylineBuffer = d.createBuffer({ size: COLUMN_COUNT * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.chunkTableBuffer = d.createBuffer({ size: CHUNK_COUNT * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.poolBuffer = d.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -313,6 +316,8 @@ export class WebGpuBackend implements RenderBackend {
     this.pipelines.entity = makeG('g-entity', 'vsEntity', 'fsVoxel', [voxelVertex], 'back');
     this.pipelines.debris = makeG('g-debris', 'vsDebris', 'fsVoxel', [], 'back', debrisLayout);
     this.pipelines.water = makeG('g-water', 'vsWater', 'fsWater', [], 'none');
+    this.pipelines.canopy = makeG('g-canopy', 'vsLeaf', 'fsVoxel',
+      [{ arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }] }], 'back');
     this.pipelines.district = makeG('g-district', 'vsDistrict', 'fsDistrict',
       [{ arrayStride: 32, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }, { shaderLocation: 1, offset: 16, format: 'float32x4' }] }], 'back');
     this.pipelines.wire = makeG(
@@ -698,6 +703,7 @@ export class WebGpuBackend implements RenderBackend {
       d.queue.writeBuffer(this.debrisArguments, 0, this.debrisDraw);
       d.queue.writeBuffer(this.debrisInput, 0, src(s.debris), 0, s.debrisCount * DEBRIS_FLOATS);
     }
+    if (s.canopy?.length) d.queue.writeBuffer(this.leafBuffer, 0, src(s.canopy));
     let enc = d.createCommandEncoder({ label: 'rumble-v4-frame' });
     const passes: GPUCommandBuffer[] = [];
     const endPass = (pass: GPURenderPassEncoder | GPUComputePassEncoder) => {
@@ -827,6 +833,11 @@ export class WebGpuBackend implements RenderBackend {
       gpass.setPipeline(this.pipelines.debris);
       gpass.setBindGroup(2, this.debrisGroup);
       gpass.drawIndirect(this.debrisArguments, 0);
+    }
+    if (s.leafCubes) {
+      gpass.setPipeline(this.pipelines.canopy);
+      gpass.setVertexBuffer(0, this.leafBuffer);
+      gpass.draw(18, s.leafCubes);
     }
     gpass.setPipeline(this.pipelines.water);
     gpass.draw(6);

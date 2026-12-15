@@ -25,6 +25,7 @@ import { WORDS_PER_QUAD, regionOfChunk, type WorldMeshCache } from '../../voxel/
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
 import { FRAME_FLOATS, HEAP_TEXTURE_WIDTH, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
 import { buildDistantDistrict } from './district';
+import { MAX_LEAF_CUBES } from './canopy';
 import { SURFACE_LAYERS, SURFACE_LEVELS, SURFACE_WIDTH } from './surface_maps';
 import { POOL_SLOTS_PER_ROW, POOL_SLOTS_SHIFT, SUB_BRICKS_X, SUB_BRICKS_Y, SUB_BRICKS_Z, type GlslOptions } from './glsl_common';
 import {
@@ -142,6 +143,7 @@ type ProgramName =
   | 'debris'
   | 'water'
   | 'district'
+  | 'canopy'
   | 'wire'
   | 'shadowWorld'
   | 'shadowEntity'
@@ -170,6 +172,8 @@ export class WebGl2Backend implements RenderBackend {
   private readonly debrisVao: WebGLVertexArrayObject;
   private readonly debrisBuffer: WebGLBuffer;
   private readonly wireVao: WebGLVertexArrayObject;
+  private readonly leafVao: WebGLVertexArrayObject;
+  private readonly leafBuffer: WebGLBuffer;
   private readonly districtVao: WebGLVertexArrayObject;
   private readonly district: WebGLBuffer;
   private readonly districtCount: number;
@@ -279,6 +283,12 @@ export class WebGl2Backend implements RenderBackend {
     }
 
     this.wireVao = gl.createVertexArray()!;
+    this.leafVao = gl.createVertexArray()!;
+    gl.bindVertexArray(this.leafVao);
+    this.leafBuffer = this.createBuffer(gl.ARRAY_BUFFER, MAX_LEAF_CUBES * 16, gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 4, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribDivisor(0, 1);
     const district = buildDistantDistrict();
     this.districtCount = district.length / 8;
     this.districtVao = gl.createVertexArray()!;
@@ -399,6 +409,7 @@ export class WebGl2Backend implements RenderBackend {
       entity: [gbufferVertexShader(o, 'entity'), gbufferFragmentShader(o, 'voxel')],
       debris: [gbufferVertexShader(o, 'debris'), gbufferFragmentShader(o, 'voxel')],
       water: [gbufferVertexShader(o, 'water'), gbufferFragmentShader(o, 'water')],
+      canopy: [gbufferVertexShader(o, 'canopy'), gbufferFragmentShader(o, 'voxel')],
       district: [gbufferVertexShader(o, 'district'), gbufferFragmentShader(o, 'district')],
       wire: [gbufferVertexShader(o, 'wire'), gbufferFragmentShader(o, 'wire')],
       shadowWorld: [shadowVertexShader(o, false), depthOnlyFragmentShader(o)],
@@ -936,6 +947,15 @@ export class WebGl2Backend implements RenderBackend {
       this.use('debris');
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, debrisCount);
     }
+    if (s.leafCubes) {
+      gl.bindVertexArray(this.leafVao);
+      if (s.canopy?.length) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, this.leafBuffer);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, s.canopy);
+      }
+      this.use('canopy');
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 18, s.leafCubes);
+    }
     if (s.drawDistrict) {
       gl.bindVertexArray(this.districtVao);
       this.use('district');
@@ -1119,8 +1139,8 @@ export class WebGl2Backend implements RenderBackend {
     gl.deleteTexture(this.surfaceMaps);
     gl.deleteFramebuffer(this.staticShadowFbo);
     gl.deleteFramebuffer(this.shadowFbo);
-    for (const buffer of [this.frameUbo, this.paletteUbo, this.indexBuffer, this.debrisBuffer, this.wireBuffer, this.district]) if (buffer) gl.deleteBuffer(buffer);
-    for (const vao of [this.voxelVao, this.debrisVao, this.wireVao, this.emptyVao, this.districtVao]) gl.deleteVertexArray(vao);
+    for (const buffer of [this.frameUbo, this.paletteUbo, this.indexBuffer, this.debrisBuffer, this.wireBuffer, this.district, this.leafBuffer]) if (buffer) gl.deleteBuffer(buffer);
+    for (const vao of [this.voxelVao, this.debrisVao, this.wireVao, this.emptyVao, this.districtVao, this.leafVao]) gl.deleteVertexArray(vao);
     for (const query of this.freeQueries) gl.deleteQuery(query);
     for (const entry of this.pendingQueries) for (const pass of entry.passes) gl.deleteQuery(pass.query);
   }

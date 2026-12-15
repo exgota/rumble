@@ -15,7 +15,7 @@
 import { SHADER_CONSTANTS as C } from './shader_constants';
 import { GLSL_COMMON, GLSL_FRAME, GLSL_TRACE, glslHeader, type GlslOptions } from './glsl_common';
 
-export type GbufferVertexVariant = 'world' | 'entity' | 'debris' | 'water' | 'wire' | 'district';
+export type GbufferVertexVariant = 'canopy' | 'world' | 'entity' | 'debris' | 'water' | 'wire' | 'district';
 export type GbufferFragmentVariant = 'voxel' | 'water' | 'wire' | 'district';
 
 /** Mobile ray budgets. */
@@ -169,6 +169,29 @@ void main() {
   vWorldNormal = quatRotate(aRot, n);
   vPreviousClip = frame.prevViewProj * vec4(aPreviousPosSize.xyz + quatRotate(aPreviousRot, local), 1.0);
   vKind = 3u;
+}
+`;
+    case 'canopy':
+      return /* glsl */ `${head}
+layout(location = 0) in vec4 aLeaf;
+const vec2 CORNERS[6] = vec2[6](vec2(0.0,0.0), vec2(1.0,0.0), vec2(1.0,1.0), vec2(0.0,0.0), vec2(1.0,1.0), vec2(0.0,1.0));
+void main() {
+  vec2 k = CORNERS[gl_VertexID % 6];
+  int axis = gl_VertexID / 6;
+  bool positive = frame.camPos[axis] > aLeaf[axis];
+  vec3 c = vec3(0.0);
+  c[axis] = positive ? 1.0 : 0.0;
+  c[(axis + 1) % 3] = positive ? k.x : k.y;
+  c[(axis + 2) % 3] = positive ? k.y : k.x;
+  vWorldPos = aLeaf.xyz + (c - 0.5) * abs(aLeaf.w);
+  gl_Position = frame.viewProj * vec4(vWorldPos, 1.0);
+  vVoxelPos = c + floor(aLeaf.xyz * 16.0);
+  vNormalId = uint(axis * 2) + (positive ? 0u : 1u);
+  vWorldNormal = normalFromId(vNormalId);
+  vMat = aLeaf.w > 0.0 ? 27u : 28u;
+  vAo = 1.0;
+  vKind = 6u;
+  vPreviousClip = vec4(0.0);
 }
 `;
     case 'district':
@@ -463,7 +486,7 @@ void main() {
   oNormal = vec4(normalize(vWorldNormal + microNormal * (1.0 - 0.90 * wet) + vec3(ripple.x, 0.0, ripple.y)), emisOut + kindFlag);
   oMaterial = vec4(float(cinder ? 33 : mi) / 255.0, rough, metal, wet);
   oMotion = vec4(0.0);
-  if (!worldVoxel) {
+  if (!worldVoxel && vKind != 6u) {
     vec2 previousUv = vPreviousClip.xy / max(1e-5, vPreviousClip.w) * 0.5 + 0.5 - frame.jitter.zw * vec2(1.0, -1.0);
     vec2 currentUv = gl_FragCoord.xy * frame.resolution.zw - frame.jitter.xy * vec2(1.0, -1.0);
     oMotion = vec4(previousUv - currentUv, vPreviousClip.w, 1.0);

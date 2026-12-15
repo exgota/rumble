@@ -767,10 +767,34 @@ fn fsVoxel(i: VsOut) -> GOut {
   o.material = vec4<f32>(f32(select(m, 33u, cinder)) / 255.0, rough, metal, wet);
   // Static geometry is reconstructed from depth in the temporal pass. A row is
   // tied to the entity, not the table index, so visibility changes cannot swap velocities.
-  if (!worldVoxel) {
+  if (!worldVoxel && i.kind != 6u) {
     let previousUv = i.previousClip.xy / max(1e-5, i.previousClip.w) * vec2<f32>(0.5, -0.5) + 0.5 - frame.jitter.zw;
     o.motion = vec4<f32>(previousUv - (i.pos.xy * frame.resolution.zw - frame.jitter.xy), i.previousClip.w, 1.0);
   }
+  return o;
+}
+
+// Only the three camera-facing faces of each leaf cube can be seen.
+@vertex
+fn vsLeaf(@location(0) leaf: vec4<f32>, @builtin(vertex_index) vi: u32) -> VsOut {
+  var o: VsOut;
+  let corners = array<vec2<f32>, 6>(vec2<f32>(0.0,0.0), vec2<f32>(1.0,0.0), vec2<f32>(1.0,1.0),
+    vec2<f32>(0.0,0.0), vec2<f32>(1.0,1.0), vec2<f32>(0.0,1.0));
+  let k = corners[vi % 6u];
+  let axis = vi / 6u;
+  let plus = frame.camPos[axis] > leaf[axis];
+  var c = vec3<f32>(0.0);
+  c[axis] = select(0.0, 1.0, plus);
+  c[(axis + 1u) % 3u] = select(k.y, k.x, plus);
+  c[(axis + 2u) % 3u] = select(k.x, k.y, plus);
+  o.worldPos = leaf.xyz + (c - 0.5) * abs(leaf.w);
+  o.pos = frame.viewProj * vec4<f32>(o.worldPos, 1.0);
+  o.voxelPos = c + floor(leaf.xyz * 16.0);
+  o.normalId = axis * 2u + select(1u, 0u, plus);
+  o.worldNormal = normalFromId(o.normalId);
+  o.mat = select(28u, 27u, leaf.w > 0.0);
+  o.ao = 1.0;
+  o.kind = 6u;
   return o;
 }
 

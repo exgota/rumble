@@ -29,6 +29,8 @@ export interface FrameSubmission {
   /** Wire ribbon vertex count currently uploaded. */
   drawWires: boolean;
   drawDistrict: boolean;
+  canopy?: Float32Array;
+  leafCubes: number;
 }
 
 export const ENTITY_FLOATS = 60; // two transforms, bounds and previous local-to-world

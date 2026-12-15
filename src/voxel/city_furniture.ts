@@ -65,8 +65,9 @@ interface LeafCrown {
 
 /**
  * Sidewalk planter (0.8 m opening with a stone rim) and a broadleaf street tree: a 40 cm trunk
- * forking into limbs that each carry a leaf crown. California St trees get ragged, open-edged,
- * dappled crowns; trees on other streets get fewer, smoother crowns that mesh into far fewer quads.
+ * forking into limbs that carry one compact rounded crown, about 3 m across and 5.5 m tall.
+ * California St trees get ragged, open-edged, dappled crowns; trees on other streets get fewer,
+ * smoother lobes that mesh into far fewer quads.
  */
 export function buildStreetTree(ctx: CityContext, x: number, z: number, salt: number): void {
   const { world } = ctx;
@@ -97,23 +98,26 @@ export function buildStreetTree(ctx: CityContext, x: number, z: number, salt: nu
   grow(ci + 1, g, ck + turn - 1, VoxelMat.WoodPlank);
   grow(ci - turn, g, ck + 1, VoxelMat.WoodPlank);
 
-  // A high central crown, ringed by crowns that alternate in height so that sky shows between them.
+  // A central mass with overlapping lobes and a crest: one rounded silhouette with a broken edge,
+  // held clear of the facades and high enough to walk under.
+  const heart: Vec3 = [ci - Math.round(random(0, 207)), forkJ + 9, ck - Math.round(random(0, 208))];
   const crowns: LeafCrown[] = [
-    { centre: [ci - 1 + Math.round(random(0, 207) * 2), forkJ + 13, ck - 1 + Math.round(random(0, 208) * 2)], radius: detailed ? 4.3 : 5, height: detailed ? 3.5 : 4.4 },
+    { centre: heart, radius: 5.4, height: 5 },
+    { centre: [heart[0] + turn, heart[1] + 4, heart[2]], radius: 3.2, height: 2.8 },
   ];
-  const ringCount = detailed ? 5 : 3;
-  for (let n = 0; n < ringCount; n++) {
-    const angle = h * Math.PI * 2 + (n / ringCount) * Math.PI * 2 + (random(n, 202) - 0.5) * 0.5;
-    const reach = 5.8 + random(n, 204) * 1.2;
-    const radius = (detailed ? 3.2 : 4.2) + random(n, 205) * 0.8;
+  const lobeCount = detailed ? 5 : 3;
+  for (let n = 0; n < lobeCount; n++) {
+    const angle = h * Math.PI * 2 + (n / lobeCount) * Math.PI * 2 + (random(n, 202) - 0.5) * 0.5;
+    const reach = 3.6 + random(n, 204);
+    const radius = (detailed ? 2.8 : 3.4) + random(n, 205) * 0.6;
     crowns.push({
       centre: [
-        Math.round(ci - 0.5 + Math.cos(angle) * reach),
-        forkJ + 5 + (n % 2) * 4 + Math.floor(random(n, 206) * 2),
-        Math.round(ck - 0.5 + Math.sin(angle) * reach),
+        Math.round(heart[0] + Math.cos(angle) * reach),
+        heart[1] - 2 + (n % 2) * 3 + Math.floor(random(n, 206) * 2),
+        Math.round(heart[2] + Math.sin(angle) * reach),
       ],
       radius,
-      height: radius * 0.78,
+      height: radius * 0.85,
     });
   }
   // Limbs leave the trunk at staggered heights and end inside their crowns.

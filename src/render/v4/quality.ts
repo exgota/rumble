@@ -1,9 +1,9 @@
 import type { GpuTiming } from './gpu_timing';
 
 export const QUALITY_PRESETS = {
-  'desktop-ultra': { targetMs: 1000 / 120, minScale: 0.45, maxScale: 1, startHeight: 720, contactRays: 1, volumeSteps: 28, debris: 6144, cacheChunks: 512, bloomLevels: 5 },
-  'laptop-high': { targetMs: 1000 / 90, minScale: 0.5, maxScale: 0.75, startHeight: 720, contactRays: 0, volumeSteps: 16, debris: 3072, cacheChunks: 128, bloomLevels: 4 },
-  'mobile-webgl2': { targetMs: 1000 / 60, minScale: 0.5, maxScale: 0.6, startHeight: 480, contactRays: 0, volumeSteps: 12, debris: 1024, cacheChunks: 32, bloomLevels: 3 },
+  'desktop-ultra': { targetMs: 1000 / 120, minScale: 0.45, maxScale: 1, startHeight: 720, contactRays: 1, volumeSteps: 28, debris: 6144, leaves: 10240, cacheChunks: 512, bloomLevels: 5 },
+  'laptop-high': { targetMs: 1000 / 90, minScale: 0.5, maxScale: 0.75, startHeight: 720, contactRays: 0, volumeSteps: 16, debris: 3072, leaves: 6144, cacheChunks: 128, bloomLevels: 4 },
+  'mobile-webgl2': { targetMs: 1000 / 60, minScale: 0.5, maxScale: 0.6, startHeight: 480, contactRays: 0, volumeSteps: 12, debris: 1024, leaves: 4096, cacheChunks: 32, bloomLevels: 3 },
 } as const;
 export type QualityPreset = keyof typeof QUALITY_PRESETS;
 export type QualitySettings = (typeof QUALITY_PRESETS)[QualityPreset];

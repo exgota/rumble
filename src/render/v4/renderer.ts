@@ -55,6 +55,7 @@ import {
 import { VFX_GLOW_COLORS, weatherAt, type WeatherState } from './weather';
 import { QUALITY_PRESETS, ResolutionController, type QualityPreset, type QualitySettings } from './quality';
 import { EntityBins } from './entity_bins';
+import { Canopy } from './canopy';
 import type { GpuTiming } from './gpu_timing';
 import { loadSurfaceMaps } from './surface_maps';
 import { WebGpuBackend } from './webgpu_backend';
@@ -174,6 +175,7 @@ export interface RendererStats {
   /** Visible entities that did not fit the MAX_ENTITIES table this frame (farthest first). */
   entitiesOverBudget: number;
   debris: number;
+  leafCubes: number;
   visibleRegions: number;
 }
 
@@ -195,6 +197,7 @@ export class RumbleV4Renderer {
   private readonly backend: RenderBackend;
   private world: VoxelWorld | null = null;
   private meshes: WorldMeshCache;
+  private readonly canopy = new Canopy();
   private scheduler?: MeshScheduler;
   private occupancy = new VoxelOccupancyGrid(1);
   private readonly entities = new Map<number, EntityRecord>();
@@ -336,6 +339,7 @@ export class RumbleV4Renderer {
     this.scheduler = new MeshScheduler(world, (updates) => {
       const changed = [...updates.keys()];
       this.meshes.rebuild(world, changed, updates);
+      this.canopy.refresh(this.meshes, changed);
       this.backend.uploadWorld(this.meshes, changed);
       this.invalidateSun(changed);
     });
@@ -354,6 +358,7 @@ export class RumbleV4Renderer {
     const t2 = performance.now();
     this.statsState.initialMeshMs = t1 - t0;
     this.statsState.initialOccupancyMs = t2 - t1;
+    this.canopy.refresh(this.meshes);
     this.backend.uploadWorld(this.meshes);
     this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
     this.resetHistoryNext = true;
@@ -374,6 +379,7 @@ export class RumbleV4Renderer {
     this.statsState.initialMeshMs = performance.now() - first;
     this.occupancy = occupancy;
     this.statsState.initialOccupancyMs = this.occupancy.updateChunks(world, edited).ms;
+    this.canopy.refresh(this.meshes);
     this.backend.uploadWorld(this.meshes);
     this.backend.uploadOccupancy(this.occupancy, this.occupancy.takeUploads());
     onSpawnReady?.();
@@ -385,6 +391,7 @@ export class RumbleV4Renderer {
     // If edits raced the download, rebuild affected data from the authoritative world.
     this.meshes.rebuild(world, remaining.keys(), revision === world.revision ? remaining : undefined);
     this.statsState.initialMeshMs += performance.now() - start;
+    this.canopy.refresh(this.meshes);
     this.backend.uploadWorld(this.meshes);
     this.sunInvalid = true;
     this.shadowRect = null;
@@ -1096,6 +1103,8 @@ export class RumbleV4Renderer {
       debrisCount: count,
       drawWires: this.wiresUploaded,
       drawDistrict: !!this.world?.road,
+      canopy: this.canopy.select(this.camPos, this.camTarget, this.fovDeg, this.outputWidth / this.outputHeight, this.settings.leaves),
+      leafCubes: this.canopy.count,
     });
     this.sunInvalid = false;
     this.shadowRect = null;
@@ -1156,6 +1165,7 @@ export class RumbleV4Renderer {
       entities: this.entities.size,
       entitiesOverBudget: this.statsState.entitiesOverBudget,
       debris: this.debris.length,
+      leafCubes: this.canopy.count,
       visibleRegions: this.statsState.visibleRegions,
     };
   }
