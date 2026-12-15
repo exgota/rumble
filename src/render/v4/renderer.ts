@@ -47,6 +47,7 @@ import {
   type Mat4,
 } from './math';
 import { VFX_GLOW_COLORS, weatherAt, type WeatherState } from './weather';
+import type { GpuTiming } from './gpu_timing';
 import { WebGpuBackend } from './webgpu_backend';
 import { WebGl2Backend } from './webgl2_backend';
 
@@ -55,6 +56,8 @@ export interface RumbleV4RendererOptions {
   forceBackend?: RenderBackendKind;
   /** Temporal accumulation cap for GI history (frames). */
   historyCap?: number;
+  /** Optional, called once for each completed (non-disjoint) query set. */
+  onGpuTiming?: (sample: GpuTiming) => void;
 }
 
 export interface VoxelEntityOptions {
@@ -129,6 +132,8 @@ export interface RendererStats {
   initialMeshMs: number;
   initialOccupancyMs: number;
   gpuFrameMs: number | null;
+  passMs: Record<string, number> | null;
+  framesSubmitted: number;
   entities: number;
   /** Visible entities that did not fit the MAX_ENTITIES table this frame (farthest first). */
   entitiesOverBudget: number;
@@ -187,6 +192,7 @@ export class RumbleV4Renderer {
   private constructor(canvas: HTMLCanvasElement, backend: RenderBackend, options: RumbleV4RendererOptions) {
     this.canvas = canvas;
     this.backend = backend;
+    backend.timings.onSample = options.onGpuTiming;
     this.historyCap = options.historyCap ?? 48;
     assertWarmEmissivePalette(VFX_GLOW_COLORS as Array<{ name: string; rgb: [number, number, number] }>);
     backend.uploadPalette(buildGpuPalette());
@@ -803,6 +809,7 @@ export class RumbleV4Renderer {
     }
     this.backend.render({
       frame: this.frame,
+      frameIndex: this.frameIndex,
       entityTable: this.entityTable,
       entityCount: row,
       entityDraws: draws,
@@ -816,6 +823,19 @@ export class RumbleV4Renderer {
     this.prevCamPos = [...this.camPos] as Vec3;
     this.frameIndex++;
     this.resetHistoryNext = false;
+  }
+
+  /** Diagnostic only. Fences between passes prevent concurrent Metal stages
+   * from charging the same interval to multiple passes. Never run in the game loop. */
+  async profileFrame(): Promise<void> {
+    await this.finish();
+    this.backend.timings.isolate = true;
+    try {
+      this.render();
+      await this.finish();
+    } finally {
+      this.backend.timings.isolate = false;
+    }
   }
 
   finish(): Promise<void> {
@@ -837,7 +857,9 @@ export class RumbleV4Renderer {
       lastOccupancyChunks: this.statsState.lastOccupancyChunks,
       initialMeshMs: this.statsState.initialMeshMs,
       initialOccupancyMs: this.statsState.initialOccupancyMs,
-      gpuFrameMs: this.backend.gpuFrameMs(),
+      gpuFrameMs: this.backend.timings.latest?.elapsedMs ?? null,
+      passMs: this.backend.timings.profile?.passMs ?? this.backend.timings.latest?.passMs ?? null,
+      framesSubmitted: this.frameIndex,
       entities: this.entities.size,
       entitiesOverBudget: this.statsState.entitiesOverBudget,
       debris: this.debris.length,

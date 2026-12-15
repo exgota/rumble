@@ -262,7 +262,7 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
   const californiaHouses = layout.houses.filter((h) => h.street === 'california' && h.style !== 'commercial');
 
   /** Shear the upper two storeys + roof off a Block B Painted Lady and tip them into the street. */
-  const stageCollapse = (r: RumbleV4Renderer): Record<string, unknown> => {
+  const stageCollapse = async (r: RumbleV4Renderer): Promise<Record<string, unknown>> => {
     const house: VictorianHouseInfo =
       californiaHouses
         .filter((h) => h.facadeNormal[0] > 0.5 && !h.exposedSideNormal && h.min[2] > 0 && h.max[2] < 32)
@@ -277,37 +277,51 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
     const top = house.max[1] + 1.2;
     const z0 = house.min[2] + 0.1;
     const z1 = house.max[2] - 0.1;
+    // Measure the actual 59 mutations as 59 GPU frames, without advancing simulated time.
+    const camZ = zc + 11.5;
+    const cam = clearCamera(world, [4.6, californiaStreetSurfaceY(camZ) + 1.75, camZ]);
+    const target: Vec3 = [facade[0] - 0.5, f1 + 2.2, zc - 2.5];
+    r.setCamera(cam, target, 64);
+    r.resetTemporal();
+    for (let i = 0; i < 4; i++) { r.render(); await r.finish(); }
+    const frameMs: number[] = [];
+    const submitMs: number[] = [];
     const cutT0 = performance.now();
     let cuts = 0;
     let cutVoxels = 0;
     const meshMs: number[] = [];
     const occupancyMs: number[] = [];
     const carveMs: number[] = [];
-    const record = (res: { meshMs: number; occupancyMs: number; ms: number }) => {
+    const record = async (start: number, res: { meshMs: number; occupancyMs: number; ms: number }) => {
       meshMs.push(res.meshMs);
       occupancyMs.push(res.occupancyMs);
       carveMs.push(res.ms);
+      r.render();
+      submitMs.push(performance.now() - start);
+      await r.finish();
+      frameMs.push(performance.now() - start);
     };
-    const cut = (a: Vec3, b: Vec3, impulse = 2) => {
+    const cut = async (a: Vec3, b: Vec3, impulse = 2) => {
+      const start = performance.now();
       const res = r.blast({ kind: 'beam', start: a, end: b, radiusM: 0.5, strength: 3.0 }, { fireball: false, debrisEnergy: 1.5, islandImpulse: impulse });
       cuts++;
       cutVoxels += res.voxelsRemoved;
-      record(res);
+      await record(start, res);
       return res;
     };
     const step = 0.8;
     // Party-wall planes (both lot edges) and the back plane, swept as rows of beam cuts.
     for (let y = bottom; y <= top; y += step) {
-      cut([front, y, z0], [back, y, z0]);
-      cut([front, y, z1], [back, y, z1]);
-      cut([back, y, z0], [back, y, z1]);
+      await cut([front, y, z0], [back, y, z0]);
+      await cut([front, y, z1], [back, y, z1]);
+      await cut([back, y, z0], [back, y, z1]);
     }
     r.clearDebris();
     // Bottom plane last: it frees the slab.
     const slabIds: number[] = [];
     const slabVoxels: number[] = [];
     for (let x = back; x <= front; x += step) {
-      const res = cut([x, bottom, z0], [x, bottom, z1], 3);
+      const res = await cut([x, bottom, z0], [x, bottom, z1], 3);
       slabIds.push(...res.islandEntityIds);
       slabVoxels.push(...res.islandEntityVoxels);
     }
@@ -319,16 +333,18 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
     });
     if (slabIndex >= 0) r.setEntityMotion(slabIds[slabIndex], [4.2, 1.2, 0.6], [0.15, 0.1, -0.95]);
     // Main charge in the ground-floor front room: blows the porch and bay out under the slab.
+    const mainStart = performance.now();
     const main = r.blast(
       { kind: 'sphere', center: [facade[0] - 1.0, f0 + 1.4, zc - 0.6], radiusM: 2.6, strength: 1.6, seed: 9001, exposeStuds: true, scorchRadiusM: 3.6 },
       { fireball: false, debrisEnergy: 11, islandImpulse: 8 },
     );
+    await record(mainStart, main);
     // Street crater through the left track in front of the house.
     const streetZ = zc + 3;
     const sy = californiaStreetSurfaceY(streetZ);
+    const craterStart = performance.now();
     const crater = r.blast({ kind: 'sphere', center: [-1.7, sy - 0.25, streetZ], radiusM: 2.2, strength: 1.8, seed: 77 }, { fireball: false, debrisEnergy: 8 });
-    record(main);
-    record(crater);
+    await record(craterStart, crater);
     r.simulate(0.62);
     r.clearExplosions();
     r.spawnExplosion([facade[0] + 1.0, f0 + 1.9, zc - 0.4], 3.3, { seed: 5, frozenAge01: 0.1, intensity: 2.2, smoke: 0.8 });
@@ -341,10 +357,6 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
     r.setEntityVisible(airborneCable, true);
     poseDummy(r, flyingDummyA, dummyParts, [facade[0] + 4.0, f0 + 3.4, zc - 2.4], quatMultiply(ry(deg(70)), rz(deg(35))), RAGDOLL_FLAIL_A);
     poseDummy(r, flyingDummyB, dummyParts, [2.2, sy + 2.6, streetZ - 2.0], quatMultiply(ry(deg(-40)), rx(deg(-55))), RAGDOLL_FLAIL_B);
-    // Camera across the street, low, looking up at the tipping slab.
-    const camZ = zc + 11.5;
-    const cam = clearCamera(world, [4.6, californiaStreetSurfaceY(camZ) + 1.75, camZ]);
-    const target: Vec3 = [facade[0] - 0.5, f1 + 2.2, zc - 2.5];
     showTraffic([cam, [facade[0], f0, zc], [-1.7, sy, streetZ]], 12);
     r.setCamera(cam, target, 64);
     const stats = r.stats();
@@ -355,6 +367,11 @@ export async function createProofScene(renderer: RumbleV4Renderer): Promise<Proo
     return {
       blastTimings: {
         blasts: meshMs.length,
+        frameMsP50: pct(frameMs, 0.5),
+        frameMsP95: pct(frameMs, 0.95),
+        frameMsP99: pct(frameMs, 0.99),
+        cpuSubmitMsP99: pct(submitMs, 0.99),
+        meshMsP99: pct(meshMs, 0.99),
         carveMsP50: pct(carveMs, 0.5),
         carveMsP95: pct(carveMs, 0.95),
         meshMsP50: pct(meshMs, 0.5),

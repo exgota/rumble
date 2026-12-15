@@ -1,9 +1,11 @@
 /** Backend contract shared by the WebGPU (WGSL) and WebGL2 (GLSL ES 3.0) implementations. */
+import type { GpuTimings } from './gpu_timing';
 import type { OccupancyUploads, VoxelOccupancyGrid } from '../../voxel/occupancy';
 
 export type RenderBackendKind = 'webgpu' | 'webgl2';
 
 export interface FrameSubmission {
+  frameIndex: number;
   /** FRAME_FLOATS floats (see shader_constants FRAME). */
   frame: Float32Array;
   /** Entity table: MAX_ENTITIES * ENTITY_FLOATS (u32 dims written through a Uint32Array view). */
@@ -37,8 +39,7 @@ export interface RenderBackend {
   deleteEntityMesh(meshId: number): void;
   setWires(vertices: Float32Array): void;
   render(submission: FrameSubmission): void;
-  /** Most recent GPU frame duration in ms (timestamp queries), or null when unavailable. */
-  gpuFrameMs(): number | null;
+  readonly timings: GpuTimings;
   /** Resolves when all submitted GPU work has completed. */
   finish(): Promise<void>;
   dispose(): void;

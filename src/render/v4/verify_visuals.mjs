@@ -17,7 +17,8 @@
 //   --board <file>          contact sheet path (default artifacts/v4_voxel_proof_board.jpg)
 //   --settle <n>            override settle frame count
 //   --perf-frames <n>       frames for perf measurement (default 240; 0 skips)
-//   --headed                show the browser window
+//   --profile-frames <n>    independent pass timing replays (default 24, 0 for live timestamps only)
+//   --width/--height <n>    output resolution, defaults to 1280 by 720
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -28,7 +29,7 @@ const { chromium } = await import(path.join(repoRoot, 'node_modules/playwright/i
 const { createServer } = await import(path.join(repoRoot, 'node_modules/vite/dist/node/index.js'));
 
 function parseArgs(argv) {
-  const o = { scene: 'sf', backend: '', shots: null, out: path.join(repoRoot, 'artifacts/v4_proof'), board: path.join(repoRoot, 'artifacts/v4_voxel_proof_board.jpg'), settle: 0, perfFrames: 240, headed: false };
+  const o = { scene: 'sf', backend: '', shots: null, out: path.join(repoRoot, 'artifacts/v4_proof'), board: path.join(repoRoot, 'artifacts/v4_voxel_proof_board.jpg'), settle: 0, perfFrames: 240, width: 1280, height: 720, profile: 24 };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
@@ -39,7 +40,9 @@ function parseArgs(argv) {
     else if (a === '--board') o.board = path.resolve(next());
     else if (a === '--settle') o.settle = Number(next());
     else if (a === '--perf-frames') o.perfFrames = Number(next());
-    else if (a === '--headed') o.headed = true;
+    else if (a === '--profile-frames') o.profile = Number(next());
+    else if (a === '--width') o.width = Number(next());
+    else if (a === '--height') o.height = Number(next());
     else throw new Error(`unknown argument ${a}`);
   }
   return o;
@@ -55,7 +58,7 @@ const server = await createServer({
   root: repoRoot,
   logLevel: 'error',
   server: {
-    port: 0,
+    port: 0, hmr: false, watch: null,
     strictPort: false,
     host: '127.0.0.1',
     headers: { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' },
@@ -63,13 +66,14 @@ const server = await createServer({
 });
 await server.listen();
 const address = server.httpServer.address();
-const origin = `http://localhost:${address.port}`;
+const origin = `http://127.0.0.1:${address.port}`;
 log('vite at', origin);
 
 const browser = await chromium.launch({
-  headless: !opts.headed,
+  headless: true,
   channel: 'chromium',
   args: [
+    '--mute-audio',
     '--enable-unsafe-webgpu',
     '--enable-gpu',
     '--ignore-gpu-blocklist',
@@ -81,7 +85,7 @@ const browser = await chromium.launch({
     '--disable-renderer-backgrounding',
   ],
 });
-const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
+const context = await browser.newContext({ viewport: { width: opts.width, height: opts.height }, deviceScaleFactor: 1 });
 const page = await context.newPage();
 const consoleErrors = [];
 page.on('console', (m) => {
@@ -93,7 +97,8 @@ page.on('pageerror', (e) => {
   console.log('  [pageerror]', e.message);
 });
 
-const query = new URLSearchParams({ scene: opts.scene, w: '1280', h: '720' });
+const query = new URLSearchParams({ scene: opts.scene, w: String(opts.width), h: String(opts.height) });
+query.set('profile', String(opts.profile));
 if (opts.backend) query.set('backend', opts.backend);
 const url = `${origin}/src/render/v4/proof.html?${query}`;
 log('open', url);
@@ -108,7 +113,7 @@ if (bootError) {
   process.exit(2);
 }
 const bootMs = Date.now() - bootT0;
-const meta = await page.evaluate(() => ({ backend: window.__rumbleV4.backend, shots: window.__rumbleV4.shotNames, titles: window.__rumbleV4.shotTitles, buildMs: window.__rumbleV4.buildMs, info: window.__rumbleV4.sceneInfo, stats: window.__rumbleV4.stats(), glowAudit: window.__rumbleV4.glowAudit() }));
+const meta = await page.evaluate(() => ({ backend: window.__rumbleV4.backend, shots: window.__rumbleV4.shotNames, titles: window.__rumbleV4.shotTitles, buildMs: window.__rumbleV4.buildMs, info: window.__rumbleV4.sceneInfo, stats: window.__rumbleV4.stats(), glowAudit: window.__rumbleV4.glowAudit(), albedoAudit: window.__rumbleV4.albedoAudit() }));
 log(`backend=${meta.backend} boot=${bootMs}ms sceneBuild=${meta.buildMs.toFixed(0)}ms voxels=${meta.stats.solidVoxels} chunks=${meta.stats.allocatedChunks} quads=${meta.stats.quads}`);
 const gpuInfo = await page.evaluate(async () => {
   const out = { webgpu: 'gpu' in navigator };
@@ -131,12 +136,12 @@ for (const name of shots) {
   const t0 = Date.now();
   const prep = await page.evaluate((n) => window.__rumbleV4.prepareShot(n), name);
   const settle = opts.settle || prep.settleFrames;
-  await page.evaluate((n) => window.__rumbleV4.renderFrames(n, 0), settle);
+  const timing = await page.evaluate((n) => window.__rumbleV4.renderFrames(n, 0), settle);
   const file = path.join(opts.out, `${name}.png`);
   await page.locator('#view').screenshot({ path: file });
   const stats = await page.evaluate(() => window.__rumbleV4.stats());
-  results.push({ name, title: meta.titles[name], file, settleFrames: settle, ms: Date.now() - t0, info: prep.info, stats });
-  log(`shot ${name}: ${Date.now() - t0} ms -> ${file}`);
+  results.push({ name, title: meta.titles[name], file, settleFrames: settle, ms: Date.now() - t0, info: prep.info, timing, stats });
+  log(`shot ${name}: gpu p50 ${timing.gpuTimestampP50?.toFixed(3) ?? "n/a"} ms, ${timing.sampleCount} samples -> ${file}`);
 }
 
 let perf = null;
@@ -144,7 +149,7 @@ let gpuBound = null;
 if (opts.perfFrames > 0) {
   perf = await page.evaluate((n) => window.__rumbleV4.measurePerf(n), opts.perfFrames);
   gpuBound = await page.evaluate((n) => window.__rumbleV4.measureGpuBound(n), Math.min(120, opts.perfFrames));
-  log('perf', JSON.stringify(perf), 'gpuBound', JSON.stringify(gpuBound));
+  log('perf', JSON.stringify(perf), 'gpuBound', JSON.stringify({ ...gpuBound, passes: undefined, samples: undefined }));
 }
 const finalStats = await page.evaluate(() => window.__rumbleV4.stats());
 
@@ -170,7 +175,7 @@ const footer = [
 const sheetPage = await context.newPage();
 await sheetPage.goto('about:blank');
 const jpgBase64 = await sheetPage.evaluate(async ({ tiles, header, footer }) => {
-  const cols = 3;
+  const cols = Math.min(3, tiles.length);
   const tw = 1280;
   const th = 720;
   const label = 46;
@@ -200,6 +205,7 @@ const jpgBase64 = await sheetPage.evaluate(async ({ tiles, header, footer }) => 
   g.fillText(footer, 24, c.height - 20);
   return c.toDataURL('image/jpeg', 0.9).split(',')[1];
 }, { tiles, footer, header: `RUMBLE v4 - true 3D micro-voxel ray-traced proof board (${meta.backend}, Apple M4)` });
+mkdirSync(path.dirname(opts.board), { recursive: true });
 writeFileSync(opts.board, Buffer.from(jpgBase64, 'base64'));
 log('board', opts.board);
 
@@ -220,13 +226,16 @@ const metrics = {
   initialMeshMs: meta.stats.initialMeshMs,
   initialOccupancyMs: meta.stats.initialOccupancyMs,
   glowAuditOffenders: meta.glowAudit,
+  albedoAudit: meta.albedoAudit,
   perf,
   gpuBound,
   finalStats,
-  shots: results.map(({ name, title, file, settleFrames, ms, info, stats }) => ({ name, title, file, settleFrames, ms, info, chunkRebuildMs: stats.lastChunkRebuildMs, chunksRebuilt: stats.lastChunksRebuilt, occupancyUpdateMs: stats.lastOccupancyUpdateMs, occupancyChunks: stats.lastOccupancyChunks })),
+  shots: results.map(({ name, title, file, settleFrames, ms, info, timing, stats }) => ({ name, title, file, settleFrames, ms, info, timing, stats, chunkRebuildMs: stats.lastChunkRebuildMs, chunksRebuilt: stats.lastChunksRebuilt, occupancyUpdateMs: stats.lastOccupancyUpdateMs, occupancyChunks: stats.lastOccupancyChunks })),
   consoleErrors,
 };
 writeFileSync(path.join(opts.out, 'metrics.json'), JSON.stringify(metrics, null, 2));
 log('metrics', path.join(opts.out, 'metrics.json'));
 await browser.close();
 await server.close();
+
+if (consoleErrors.some((entry) => !entry.startsWith('warning:')) || meta.glowAudit.length || (opts.backend && opts.backend !== meta.backend)) process.exitCode = 1;

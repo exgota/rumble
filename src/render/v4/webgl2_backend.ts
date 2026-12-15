@@ -13,6 +13,7 @@
  * available so stored depth equals WebGPU NDC z, otherwise stored depth = 0.5 + 0.5 * ndc z and
  * the shaders convert (see glsl_common.ts).
  */
+import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT, CHUNKS_X, CHUNKS_Y, CHUNKS_Z } from '../../voxel/world';
 import { SLOT_MASK_OFFSET, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
 import { WORDS_PER_QUAD } from '../../voxel/mesher';
@@ -40,7 +41,12 @@ const CHUNK_SLICE = CHUNKS_X * CHUNKS_Y;
 const PALETTE_BYTES = 192 * 16;
 /** Fallback-tier ray budget for the half-res indirect pass. */
 const INDIRECT_BUDGET: IndirectBudget = { giRays: 1, giIterations: 128, reflectionIterations: 224, secondaryShadowIterations: 160 };
-const MAX_PENDING_QUERIES = 6;
+const MAX_PENDING_FRAMES = 8;
+interface TimerFrame {
+  frame: number;
+  isolated: boolean;
+  passes: { name: string; query: WebGLQuery }[];
+}
 
 /** Fixed texture units per sampler name, shared by every program. */
 const SAMPLER_UNITS: Record<string, number> = {
@@ -161,8 +167,8 @@ export class WebGl2Backend implements RenderBackend {
   private framesRendered = 0;
   private readonly timer: TimerQueryExtension | null;
   private readonly freeQueries: WebGLQuery[] = [];
-  private readonly pendingQueries: WebGLQuery[] = [];
-  private lastGpuMs: number | null = null;
+  private readonly pendingQueries: TimerFrame[] = [];
+  readonly timings = new GpuTimings();
   private contextLost = false;
 
   static create(canvas: HTMLCanvasElement): RenderBackend {
@@ -725,18 +731,37 @@ export class WebGl2Backend implements RenderBackend {
     const gl = this.gl;
     const timer = this.timer;
     if (!timer) return;
-    const disjoint = gl.getParameter(timer.GPU_DISJOINT_EXT) as boolean;
-    while (this.pendingQueries.length > 0) {
-      const query = this.pendingQueries[0];
-      if (!gl.getQueryParameter(query, gl.QUERY_RESULT_AVAILABLE)) break;
-      const ns = gl.getQueryParameter(query, gl.QUERY_RESULT) as number;
+    if (gl.getParameter(timer.GPU_DISJOINT_EXT)) {
+      // The entire pending interval is invalid, including results not yet available.
+      for (const entry of this.pendingQueries) for (const pass of entry.passes) gl.deleteQuery(pass.query);
+      this.pendingQueries.length = 0;
+      return;
+    }
+    while (this.pendingQueries.length) {
+      const { frame, passes, isolated } = this.pendingQueries[0];
+      if (!gl.getQueryParameter(passes[passes.length - 1].query, gl.QUERY_RESULT_AVAILABLE)) break;
+      const passMs: Record<string, number> = {};
+      let elapsedMs = 0;
+      for (const { name, query } of passes) {
+        elapsedMs += passMs[name] = Number(gl.getQueryParameter(query, gl.QUERY_RESULT)) / 1e6;
+        this.freeQueries.push(query);
+      }
       this.pendingQueries.shift();
-      this.freeQueries.push(query);
-      if (!disjoint && ns > 0 && ns < 1e9) this.lastGpuMs = ns / 1e6;
+      this.timings.publish(frame, elapsedMs, isolated ? passMs : {}, isolated);
     }
   }
 
+  private profileSubmission?: Promise<void>;
+
   render(s: FrameSubmission): void {
+    const commands = this.encode(s);
+    if (commands.next().done) return;
+    this.profileSubmission = (async () => {
+      do { await this.waitForGpu(); } while (!commands.next().done);
+    })();
+  }
+
+  private *encode(s: FrameSubmission): Generator<void> {
     if (this.contextLost) return;
     const gl = this.gl;
     const t = this.targets!;
@@ -763,13 +788,22 @@ export class WebGl2Backend implements RenderBackend {
     this.bindTexture(SAMPLER_UNITS.uHeap, gl.TEXTURE_2D, this.heapTexture);
 
     // GPU timing covers the passes only (uploads excluded).
-    let query: WebGLQuery | null = null;
-    if (this.timer && this.pendingQueries.length < MAX_PENDING_QUERIES) {
-      query = this.freeQueries.pop() ?? gl.createQuery();
-      if (query) gl.beginQuery(this.timer.TIME_ELAPSED_EXT, query);
-    }
+    const timer = this.pendingQueries.length < MAX_PENDING_FRAMES ? this.timer : null;
+    const passes: TimerFrame['passes'] = [];
+    const isolated = this.timings.isolate && timer !== null;
+    const beginPass = (name: string) => {
+      if (!timer || (!isolated && passes.length)) return;
+      const query = this.freeQueries.pop() ?? gl.createQuery();
+      if (!query) throw new Error('WebGL2 timer query allocation failed');
+      gl.beginQuery(timer.TIME_ELAPSED_EXT, query);
+      passes.push({ name, query });
+    };
 
+    // ANGLE Metal can share a command buffer across elapsed queries. gl.finish()
+    // on its own did not split the clock. Only the diagnostic replay yields to a
+    // fence between queries. The live path uses one non-nested frame query.
     // ---- G-buffer ----
+    beginPass('gbuffer');
     gl.bindFramebuffer(gl.FRAMEBUFFER, t.gbufferFbo);
     gl.viewport(0, 0, t.width, t.height);
     gl.disable(gl.BLEND);
@@ -816,6 +850,8 @@ export class WebGl2Backend implements RenderBackend {
     if (debug) this.checkErrors('gbuffer');
 
     // ---- sun shadow map (volumetric shafts) ----
+    if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+    beginPass('sun-shadow-map');
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
     gl.viewport(0, 0, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
     gl.clearBufferfv(gl.DEPTH, 0, [1]);
@@ -843,6 +879,8 @@ export class WebGl2Backend implements RenderBackend {
     if (debug) this.checkErrors('shadow map');
 
     // ---- ray-traced sun visibility (full res) ----
+    if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+    beginPass('direct');
     this.bindTexture(SAMPLER_UNITS.uDepth, gl.TEXTURE_2D, t.depth);
     this.bindTexture(SAMPLER_UNITS.uNormal, gl.TEXTURE_2D, t.normal);
     this.bindTexture(SAMPLER_UNITS.uMaterial, gl.TEXTURE_2D, t.material);
@@ -850,6 +888,8 @@ export class WebGl2Backend implements RenderBackend {
     this.fullscreen(t.sunVisFbo, t.width, t.height, 'sunVisibility');
 
     // ---- half-res GI + reflections with temporal accumulation ----
+    if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+    beginPass('indirect');
     this.bindTexture(SAMPLER_UNITS.uGiPrev, gl.TEXTURE_2D, t.gi[p ^ 1]);
     this.bindTexture(SAMPLER_UNITS.uReflPrev, gl.TEXTURE_2D, t.refl[p ^ 1]);
     this.bindTexture(SAMPLER_UNITS.uDistPrev, gl.TEXTURE_2D, t.dist[p ^ 1]);
@@ -857,6 +897,8 @@ export class WebGl2Backend implements RenderBackend {
     if (debug) this.checkErrors('ray tracing');
 
     // ---- composite ----
+    if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+    beginPass('composite');
     this.bindTexture(SAMPLER_UNITS.uSunVis, gl.TEXTURE_2D, t.sunVis);
     this.bindTexture(SAMPLER_UNITS.uGi, gl.TEXTURE_2D, t.gi[p]);
     this.bindTexture(SAMPLER_UNITS.uRefl, gl.TEXTURE_2D, t.refl[p]);
@@ -864,9 +906,13 @@ export class WebGl2Backend implements RenderBackend {
     this.fullscreen(t.hdrFbo, t.width, t.height, 'composite');
 
     // ---- bloom chain ----
+    if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+    beginPass('bloom-threshold');
     this.bindTexture(SAMPLER_UNITS.uSource, gl.TEXTURE_2D, t.hdr);
     this.fullscreen(t.bloomFbo[0], t.bloomSizes[0][0], t.bloomSizes[0][1], 'threshold');
     for (let i = 1; i < BLOOM_LEVELS; i++) {
+      if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+      beginPass(`bloom-down-${i}`);
       this.bindTexture(SAMPLER_UNITS.uSource, gl.TEXTURE_2D, t.bloom[i - 1]);
       this.fullscreen(t.bloomFbo[i], t.bloomSizes[i][0], t.bloomSizes[i][1], 'downsample');
     }
@@ -874,32 +920,37 @@ export class WebGl2Backend implements RenderBackend {
     gl.blendFunc(gl.ONE, gl.ONE);
     gl.blendEquation(gl.FUNC_ADD);
     for (let i = BLOOM_LEVELS - 1; i >= 1; i--) {
+      if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+      beginPass(`bloom-up-${i}`);
       this.bindTexture(SAMPLER_UNITS.uSource, gl.TEXTURE_2D, t.bloom[i]);
       this.fullscreen(t.bloomFbo[i - 1], t.bloomSizes[i - 1][0], t.bloomSizes[i - 1][1], 'upsample');
     }
     gl.disable(gl.BLEND);
 
     // ---- post to the default framebuffer ----
+    if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
+    beginPass('post');
     this.bindTexture(SAMPLER_UNITS.uSource, gl.TEXTURE_2D, t.hdr);
     this.bindTexture(SAMPLER_UNITS.uBloom, gl.TEXTURE_2D, t.bloom[0]);
     this.fullscreen(null, t.width, t.height, 'post');
     gl.bindVertexArray(null);
     if (debug) this.checkErrors('post');
 
-    if (query && this.timer) {
-      gl.endQuery(this.timer.TIME_ELAPSED_EXT);
-      this.pendingQueries.push(query);
+    if (timer) {
+      gl.endQuery(timer.TIME_ELAPSED_EXT);
+      this.pendingQueries.push({ frame: s.frameIndex, isolated, passes });
       gl.flush();
     }
     this.parity ^= 1;
     this.framesRendered++;
   }
 
-  gpuFrameMs(): number | null {
-    return this.lastGpuMs;
+  async finish(): Promise<void> {
+    if (this.profileSubmission) { await this.profileSubmission; this.profileSubmission = undefined; }
+    await this.waitForGpu();
   }
 
-  finish(): Promise<void> {
+  private waitForGpu(): Promise<void> {
     const gl = this.gl;
     const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
     if (!sync) {
@@ -940,6 +991,7 @@ export class WebGl2Backend implements RenderBackend {
     gl.deleteFramebuffer(this.shadowFbo);
     for (const buffer of [this.frameUbo, this.paletteUbo, this.indexBuffer, this.debrisBuffer, this.wireBuffer]) if (buffer) gl.deleteBuffer(buffer);
     for (const vao of [this.voxelVao, this.debrisVao, this.wireVao, this.emptyVao]) gl.deleteVertexArray(vao);
-    for (const query of [...this.freeQueries, ...this.pendingQueries]) gl.deleteQuery(query);
+    for (const query of this.freeQueries) gl.deleteQuery(query);
+    for (const entry of this.pendingQueries) for (const pass of entry.passes) gl.deleteQuery(pass.query);
   }
 }

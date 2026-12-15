@@ -5,7 +5,8 @@
  */
 import { RumbleV4Renderer, type RendererStats } from './renderer';
 import type { RenderBackendKind } from './backend';
-import { auditWarmEmissivePalette } from '../../voxel/materials';
+import type { GpuTiming } from './gpu_timing';
+import { auditWarmEmissivePalette, buildGpuPalette, VOXEL_MATERIALS } from '../../voxel/materials';
 import { VFX_GLOW_COLORS } from './weather';
 
 export interface ProofShot {
@@ -26,19 +27,12 @@ export interface ProofScene {
   info: Record<string, unknown>;
 }
 
-interface PerfReport {
-  frames: number;
-  frameMsP50: number;
-  frameMsP95: number;
-  cpuSubmitMsP50: number;
-  gpuMsP50: number | null;
-  gpuMsP95: number | null;
-}
-
 const params = new URLSearchParams(location.search);
 const canvas = document.getElementById('view') as HTMLCanvasElement;
 canvas.width = Number(params.get('w') ?? 1280);
 canvas.height = Number(params.get('h') ?? 720);
+canvas.style.width = canvas.width + 'px';
+canvas.style.height = canvas.height + 'px';
 const forceBackend = (params.get('backend') ?? undefined) as RenderBackendKind | undefined;
 const status = document.getElementById('status')!;
 
@@ -48,8 +42,46 @@ const percentile = (values: number[], p: number): number => {
   return sorted[Math.min(sorted.length - 1, Math.floor(p * (sorted.length - 1)))];
 };
 
+const summarize = (values: number[]) => ({
+  p50: percentile(values, 0.5),
+  p95: percentile(values, 0.95),
+  p99: percentile(values, 0.99),
+  max: percentile(values, 1),
+});
+
+function summarizeTimings(samples: GpuTiming[], allProfiles: GpuTiming[] = []) {
+  const profiles = allProfiles.length ? allProfiles : samples;
+  const names = new Set(profiles.flatMap((sample) => Object.keys(sample.passMs)));
+  // A culled pass contributes zero to the frame cost. Also record how often it actually ran.
+  const passes = Object.fromEntries(Array.from(names, (name) => [name, {
+    ...summarize(profiles.map((sample) => sample.passMs[name] ?? 0)),
+    executions: profiles.filter((sample) => name in sample.passMs).length,
+  }]));
+  const passMs = Object.fromEntries(Object.entries(passes).map(([name, stats]) => [name, stats.p50]));
+  const elapsed = summarize(samples.map((sample) => sample.elapsedMs));
+  const sum = Object.values(passMs).reduce((total, ms) => total + ms, 0);
+  return {
+    sampleCount: samples.length,
+    gpuTimestampP50: elapsed.p50,
+    gpuTimestampP95: elapsed.p95,
+    gpuTimestampP99: elapsed.p99,
+    passMs, passes,
+    passMeasurement: allProfiles.length ? 'isolated GPU replay' : 'inclusive ranges (may overlap)',
+    profileSamples: allProfiles.length,
+    isolatedTotalMs: summarize(allProfiles.map((sample) => Object.values(sample.passMs).reduce((total, value) => total + value, 0))),
+    passMedianSumMs: sum,
+    passMedianErrorPercent: 100 * (sum / elapsed.p50 - 1),
+  };
+}
+
 async function boot() {
-  const renderer = await RumbleV4Renderer.create(canvas, { forceBackend, historyCap: 64 });
+  const timings: GpuTiming[] = [];
+  const renderer = await RumbleV4Renderer.create(canvas, { forceBackend, historyCap: 64, onGpuTiming: (sample) => timings.push(sample) });
+  const measurements = (start: number) => summarizeTimings(
+    timings.filter((sample) => !sample.isolated && sample.frame >= start),
+    timings.filter((sample) => sample.isolated && sample.frame >= start),
+  );
+  const profileFrames = Number(params.get('profile') ?? 0);
   status.textContent = `backend ${renderer.backendKind}; building scene...`;
   const sceneName = params.get('scene') ?? 'sf';
   const t0 = performance.now();
@@ -70,24 +102,35 @@ async function boot() {
     async prepareShot(name: string) {
       const shot = scene.shots.find((s) => s.name === name);
       if (!shot) throw new Error(`unknown shot ${name}`);
+      timings.length = 0;
       const info = (await shot.prepare(renderer)) ?? {};
+      if ('blastTimings' in info) Object.assign(info, { blastGpu: measurements(renderer.stats().framesSubmitted - (info.blastTimings as { blasts: number }).blasts) });
       renderer.resetTemporal();
       return { info, settleFrames: shot.settleFrames ?? 96 };
     },
-    async renderFrames(count: number, dtSec = 0): Promise<void> {
+    async renderFrames(count: number, dtSec = 0) {
+      timings.length = 0;
+      const first = renderer.stats().framesSubmitted;
+      const intervals: number[] = [];
+      const warmup = Math.min(8, Math.floor(count / 3));
       for (let i = 0; i < count; i++) {
+        const start = performance.now();
         renderer.update(dtSec);
         renderer.render();
-        if (i % 8 === 7) await renderer.finish();
+        await renderer.finish();
+        if (i >= warmup) intervals.push(performance.now() - start);
       }
-      await renderer.finish();
+      for (let i = 0; i < Math.min(12, profileFrames); i++) await renderer.profileFrame();
+      if (profileFrames) { renderer.render(); await renderer.finish(); }
       await new Promise((r) => requestAnimationFrame(() => r(null)));
+      return { ...summarize(intervals), ...measurements(first + warmup), firstFrame: timings.find((sample) => sample.frame === first) };
     },
-    async measurePerf(frames: number): Promise<PerfReport> {
+    async measurePerf(frames: number) {
+      timings.length = 0;
+      const first = renderer.stats().framesSubmitted;
       scene.preparePerf?.(renderer);
       const intervals: number[] = [];
       const cpu: number[] = [];
-      const gpu: number[] = [];
       let last = performance.now();
       for (let i = 0; i < frames; i++) {
         await new Promise((r) => requestAnimationFrame(() => r(null)));
@@ -99,24 +142,30 @@ async function boot() {
         renderer.update(1 / 60);
         renderer.render();
         cpu.push(performance.now() - c0);
-        const g = renderer.stats().gpuFrameMs;
-        if (g !== null && i > 4) gpu.push(g);
+        // Bound the queue on uncapped headless Chromium. rAF alone can enqueue hundreds of frames.
+        if (i % 3 === 2) await renderer.finish();
       }
       await renderer.finish();
+      const gpu = measurements(first + 5);
       return {
         frames,
         frameMsP50: percentile(intervals, 0.5),
         frameMsP95: percentile(intervals, 0.95),
+        frameMsP99: percentile(intervals, 0.99),
         cpuSubmitMsP50: percentile(cpu, 0.5),
-        gpuMsP50: gpu.length ? percentile(gpu, 0.5) : null,
-        gpuMsP95: gpu.length ? percentile(gpu, 0.95) : null,
+        cpuSubmitMsP99: percentile(cpu, 0.99),
+        gpuMsP50: gpu.gpuTimestampP50,
+        gpuMsP95: gpu.gpuTimestampP95,
+        gpuMsP99: gpu.gpuTimestampP99,
+        sampleCount: gpu.sampleCount,
       };
     },
     /** GPU-bound frame time: back-to-back frames, each awaited to completion. */
-    async measureGpuBound(frames: number): Promise<{ p50: number; p95: number; gpuTimestampP50: number | null; gpuTimestampP95: number | null }> {
+    async measureGpuBound(frames: number) {
+      timings.length = 0;
+      const first = renderer.stats().framesSubmitted;
       scene.preparePerf?.(renderer);
       const times: number[] = [];
-      const gpu: number[] = [];
       for (let i = 0; i < frames; i++) {
         scene.perfCamera(renderer, i / 60);
         const t = performance.now();
@@ -124,17 +173,24 @@ async function boot() {
         renderer.render();
         await renderer.finish();
         if (i > 3) times.push(performance.now() - t);
-        // let the timestamp readback (mapAsync) of this frame resolve before sampling it
-        await new Promise((r) => setTimeout(r, 0));
-        const g = renderer.stats().gpuFrameMs;
-        if (g !== null && i > 3) gpu.push(g);
       }
-      return {
-        p50: percentile(times, 0.5),
-        p95: percentile(times, 0.95),
-        gpuTimestampP50: gpu.length ? percentile(gpu, 0.5) : null,
-        gpuTimestampP95: gpu.length ? percentile(gpu, 0.95) : null,
-      };
+      if (profileFrames) {
+        scene.preparePerf?.(renderer);
+        for (let i = 0; i < profileFrames; i++) {
+          scene.perfCamera(renderer, Math.floor(4 + i * (frames - 4) / profileFrames) / 60);
+          renderer.update(1 / 60);
+          await renderer.profileFrame();
+        }
+      }
+      return { ...summarize(times), ...measurements(first + 4), frames, samples: timings.filter((sample) => sample.frame >= first + 4) };
+    },
+    albedoAudit() {
+      const palette = buildGpuPalette();
+      return VOXEL_MATERIALS.flatMap((material) => {
+        if (!material.id) return [];
+        const albedo = Array.from(palette.subarray(material.id * 12, material.id * 12 + 3));
+        return Math.max(...albedo) > 0.85 || Math.min(...albedo) <= 0 ? [{ name: material.name, albedo, emissive: material.emissive }] : [];
+      });
     },
     stats(): RendererStats {
       return renderer.stats();

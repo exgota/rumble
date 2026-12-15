@@ -4,6 +4,7 @@
  * brickmap (sun shadows, 1-bounce GI with secondary sun rays, glossy reflections), temporal
  * accumulation, volumetric composite, bloom and tonemap.
  */
+import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT } from '../../voxel/world';
 import { SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
 import { WORDS_PER_QUAD } from '../../voxel/mesher';
@@ -15,6 +16,8 @@ const QUADS_PER_BATCH = 1 << 18;
 /** TS 5.9 typed-array generics vs @webgpu/types: all our views are backed by plain ArrayBuffers. */
 const src = (view: ArrayBufferView | ArrayBuffer): ArrayBufferView<ArrayBuffer> => view as unknown as ArrayBufferView<ArrayBuffer>;
 const BLOOM_LEVELS = 5;
+const QUERY_COUNT = 96; // 48 begin/end pairs, including conditional passes
+const READBACK_LIMIT = 8;
 
 interface MeshBuffer {
   buffer: GPUBuffer;
@@ -78,7 +81,10 @@ export class WebGpuBackend implements RenderBackend {
   private querySet: GPUQuerySet | null = null;
   private queryResolve: GPUBuffer | null = null;
   private queryReadbacks: GPUBuffer[] = [];
-  private lastGpuMs: number | null = null;
+  readonly timings = new GpuTimings();
+  private profileTarget?: GPUTexture;
+  private profileSubmission?: Promise<void>;
+  private readonly pendingTimings = new Set<Promise<void>>();
   private group1Dirty = true;
 
   static async create(canvas: HTMLCanvasElement): Promise<WebGpuBackend | null> {
@@ -137,8 +143,8 @@ export class WebGpuBackend implements RenderBackend {
     this.shadowSampler = d.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' });
     this.placeholder = d.createTexture({ size: [1, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING });
     if (timestamps) {
-      this.querySet = d.createQuerySet({ type: 'timestamp', count: 2 });
-      this.queryResolve = d.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+      this.querySet = d.createQuerySet({ type: 'timestamp', count: QUERY_COUNT });
+      this.queryResolve = d.createBuffer({ size: QUERY_COUNT * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     }
     this.createLayoutsAndPipelines();
     this.resize(Math.max(1, context.canvas.width), Math.max(1, context.canvas.height));
@@ -487,9 +493,26 @@ export class WebGpuBackend implements RenderBackend {
     d.queue.writeBuffer(this.frameBuffer, 0, src(s.frame));
     d.queue.writeBuffer(this.entityTableBuffer, 0, src(s.entityTable), 0, Math.max(1, s.entityCount) * ENTITY_FLOATS * 4);
     if (s.debrisCount > 0) d.queue.writeBuffer(this.debrisBuffer, 0, src(s.debris), 0, s.debrisCount * DEBRIS_FLOATS);
-    const enc = d.createCommandEncoder({ label: 'rumble-v4-frame' });
+    let enc = d.createCommandEncoder({ label: 'rumble-v4-frame' });
+    const passes: GPUCommandBuffer[] = [];
+    const endPass = (pass: GPURenderPassEncoder | GPUComputePassEncoder) => {
+      pass.end();
+      if (this.timings.isolate) {
+        passes.push(enc.finish());
+        enc = d.createCommandEncoder();
+      }
+    };
     const p = this.parity;
 
+    const names: string[] = [];
+    const querySet = this.pendingTimings.size < READBACK_LIMIT ? this.querySet : null;
+    const timestamps = (name: string): GPURenderPassTimestampWrites | undefined => {
+      if (!querySet) return;
+      const index = names.length * 2;
+      if (index >= QUERY_COUNT) throw new Error('GPU timestamp query capacity exceeded');
+      names.push(name);
+      return { querySet, beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1 };
+    };
     // ---- G-buffer ----
     const gpass = enc.beginRenderPass({
       label: 'gbuffer',
@@ -499,7 +522,7 @@ export class WebGpuBackend implements RenderBackend {
         { view: t.material.createView(), clearValue: { r: 0, g: 1, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
       ],
       depthStencilAttachment: { view: t.depth.createView(), depthClearValue: 0, depthLoadOp: 'clear', depthStoreOp: 'store' },
-      timestampWrites: this.querySet ? { querySet: this.querySet, beginningOfPassWriteIndex: 0 } : undefined,
+      timestampWrites: timestamps('gbuffer'),
     });
     gpass.setBindGroup(0, this.group0);
     gpass.setBindGroup(1, this.group1);
@@ -526,11 +549,12 @@ export class WebGpuBackend implements RenderBackend {
       gpass.setVertexBuffer(0, this.wireBuffer);
       gpass.draw(this.wireVertexCount);
     }
-    gpass.end();
+    endPass(gpass);
 
     // ---- sun shadow map (volumetric shafts) ----
     const spass = enc.beginRenderPass({
       label: 'sun-shadow-map',
+      timestampWrites: timestamps('sun-shadow-map'),
       colorAttachments: [],
       depthStencilAttachment: { view: this.shadowMap.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
     });
@@ -548,23 +572,28 @@ export class WebGpuBackend implements RenderBackend {
       const mesh = this.entityMeshes.get(draw.meshId);
       if (mesh) this.drawMesh(spass, mesh, draw.tableIndex);
     }
-    spass.end();
+    endPass(spass);
 
     // ---- ray-traced direct sun + indirect ----
-    const cpass = enc.beginComputePass({ label: 'voxel-raytrace' });
+    const cpass = enc.beginComputePass({ label: 'direct', timestampWrites: timestamps('direct') });
     cpass.setBindGroup(0, this.group0);
     cpass.setBindGroup(1, this.group1);
     cpass.setPipeline(this.computes.direct);
     cpass.setBindGroup(2, this.passGroups.direct);
     cpass.dispatchWorkgroups(Math.ceil(t.width / 8), Math.ceil(t.height / 8));
-    cpass.setPipeline(this.computes.indirect);
-    cpass.setBindGroup(2, this.passGroups.indirect[p]);
-    cpass.dispatchWorkgroups(Math.ceil(t.width / 2 / 8), Math.ceil(t.height / 2 / 8));
-    cpass.end();
+    endPass(cpass);
+    const bounce = enc.beginComputePass({ label: 'indirect', timestampWrites: timestamps('indirect') });
+    bounce.setBindGroup(0, this.group0);
+    bounce.setBindGroup(1, this.group1);
+    bounce.setPipeline(this.computes.indirect);
+    bounce.setBindGroup(2, this.passGroups.indirect[p]);
+    bounce.dispatchWorkgroups(Math.ceil(t.width / 2 / 8), Math.ceil(t.height / 2 / 8));
+    endPass(bounce);
 
     // ---- composite ----
     const comp = enc.beginRenderPass({
       label: 'composite',
+      timestampWrites: timestamps('composite'),
       colorAttachments: [{ view: t.hdr.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
     });
     comp.setBindGroup(0, this.group0);
@@ -572,12 +601,13 @@ export class WebGpuBackend implements RenderBackend {
     comp.setPipeline(this.pipelines.composite);
     comp.setBindGroup(2, this.passGroups.composite[p]);
     comp.draw(3);
-    comp.end();
+    endPass(comp);
 
     // ---- bloom chain ----
     let g = 0;
-    const fullscreenPass = (target: GPUTexture, pipeline: GPURenderPipeline, group: GPUBindGroup, load: GPULoadOp) => {
+    const fullscreenPass = (label: string, target: GPUTexture, pipeline: GPURenderPipeline, group: GPUBindGroup, load: GPULoadOp) => {
       const pass = enc.beginRenderPass({
+        label, timestampWrites: timestamps(label),
         colorAttachments: [{ view: target.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: load, storeOp: 'store' }],
       });
       pass.setBindGroup(0, this.group0);
@@ -585,18 +615,23 @@ export class WebGpuBackend implements RenderBackend {
       pass.setPipeline(pipeline);
       pass.setBindGroup(2, group);
       pass.draw(3);
-      pass.end();
+      endPass(pass);
     };
-    fullscreenPass(t.bloom[0], this.pipelines.threshold, this.passGroups.bloom[g++], 'clear');
-    for (let i = 1; i < BLOOM_LEVELS; i++) fullscreenPass(t.bloom[i], this.pipelines.down, this.passGroups.bloom[g++], 'clear');
-    for (let i = BLOOM_LEVELS - 1; i >= 1; i--) fullscreenPass(t.bloom[i - 1], this.pipelines.up, this.passGroups.bloom[g++], 'load');
+    fullscreenPass('bloom-threshold', t.bloom[0], this.pipelines.threshold, this.passGroups.bloom[g++], 'clear');
+    for (let i = 1; i < BLOOM_LEVELS; i++) fullscreenPass(`bloom-down-${i}`, t.bloom[i], this.pipelines.down, this.passGroups.bloom[g++], 'clear');
+    for (let i = BLOOM_LEVELS - 1; i >= 1; i--) fullscreenPass(`bloom-up-${i}`, t.bloom[i - 1], this.pipelines.up, this.passGroups.bloom[g++], 'load');
 
     // ---- post to swapchain ----
-    const swap = this.context.getCurrentTexture();
+    const isolate = this.timings.isolate;
+    if (isolate && (!this.profileTarget || this.profileTarget.width !== this.context.canvas.width || this.profileTarget.height !== this.context.canvas.height)) {
+      this.profileTarget?.destroy();
+      this.profileTarget = d.createTexture({ size: [this.context.canvas.width, this.context.canvas.height], format: this.format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    }
+    const swap = isolate ? this.profileTarget! : this.context.getCurrentTexture();
     const ppass = enc.beginRenderPass({
       label: 'post',
       colorAttachments: [{ view: swap.createView(), clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' }],
-      timestampWrites: this.querySet ? { querySet: this.querySet, endOfPassWriteIndex: 1 } : undefined,
+      timestampWrites: timestamps('post'),
     });
     ppass.setBindGroup(0, this.group0);
     ppass.setBindGroup(1, this.group1);
@@ -606,34 +641,45 @@ export class WebGpuBackend implements RenderBackend {
     ppass.end();
 
     let readback: GPUBuffer | null = null;
-    if (this.querySet && this.queryResolve) {
-      enc.resolveQuerySet(this.querySet, 0, 2, this.queryResolve, 0);
-      readback = this.queryReadbacks.pop() ?? d.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-      enc.copyBufferToBuffer(this.queryResolve, 0, readback, 0, 16);
+    const bytes = names.length * 16;
+    if (querySet && this.queryResolve) {
+      enc.resolveQuerySet(querySet, 0, names.length * 2, this.queryResolve, 0);
+      readback = this.queryReadbacks.pop() ?? d.createBuffer({ size: QUERY_COUNT * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      enc.copyBufferToBuffer(this.queryResolve, 0, readback, 0, bytes);
     }
-    d.queue.submit([enc.finish()]);
-    if (readback) {
-      const rb = readback;
-      rb.mapAsync(GPUMapMode.READ).then(
-        () => {
-          const ts = new BigUint64Array(rb.getMappedRange());
-          const ns = Number(ts[1] - ts[0]);
-          if (ns > 0 && ns < 1e9) this.lastGpuMs = ns / 1e6;
-          rb.unmap();
-          this.queryReadbacks.push(rb);
-        },
-        () => undefined,
-      );
-    }
+    const last = enc.finish();
+    const submit = () => {
+      d.queue.submit([last]);
+      if (!readback) return;
+      const buffer = readback;
+      const frame = s.frameIndex;
+      const pending = buffer.mapAsync(GPUMapMode.READ, 0, bytes).then(() => {
+        const values = new BigUint64Array(buffer.getMappedRange(0, bytes));
+        const passMs: Record<string, number> = {};
+        for (let i = 0; i < names.length; i++) passMs[names[i]] = Number(values[2 * i + 1] - values[2 * i]) / 1e6;
+        const elapsedMs = Number(values[values.length - 1] - values[0]) / 1e6;
+        const starts = names.map((_, i) => Number(values[i * 2] - values[0]) / 1e6);
+        buffer.unmap();
+        this.queryReadbacks.push(buffer);
+        this.timings.publish(frame, elapsedMs, passMs, isolate, starts);
+      }, () => buffer.destroy()).finally(() => this.pendingTimings.delete(pending));
+      this.pendingTimings.add(pending);
+    };
+    if (isolate) {
+      this.profileSubmission = (async () => {
+        for (const commands of passes) {
+          d.queue.submit([commands]);
+          await d.queue.onSubmittedWorkDone();
+        }
+        submit();
+      })();
+    } else submit();
     this.parity ^= 1;
   }
 
-  gpuFrameMs(): number | null {
-    return this.lastGpuMs;
-  }
-
-  finish(): Promise<void> {
-    return this.device.queue.onSubmittedWorkDone();
+  async finish(): Promise<void> {
+    if (this.profileSubmission) { await this.profileSubmission; this.profileSubmission = undefined; }
+    await Promise.all([this.device.queue.onSubmittedWorkDone(), ...this.pendingTimings]);
   }
 
   dispose(): void {
