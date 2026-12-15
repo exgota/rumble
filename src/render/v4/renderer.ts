@@ -264,7 +264,9 @@ export class RumbleV4Renderer {
     this.quality = backend.kind === 'webgl2' ? 'mobile-webgl2' : options.quality ?? 'desktop-ultra';
     this.settings = QUALITY_PRESETS[this.quality];
     this.resolution = new ResolutionController(this.settings, options.dynamicResolution ?? options.scale === undefined,
-      options.targetFrameMs ?? this.settings.targetMs, canvas.height, options.scale);
+      options.targetFrameMs ?? this.settings.targetMs, canvas.height, options.scale,
+      // Automatic fallback starts conservatively and earns resolution from timings.
+      backend.kind === 'webgl2' && options.quality !== 'mobile-webgl2');
     backend.timings.onSample = (sample) => {
       this.resolution.observe(sample, this.frameIndex);
       options.onGpuTiming?.(sample);
@@ -319,6 +321,7 @@ export class RumbleV4Renderer {
   private resizeTargets(): void {
     const w = Math.max(1, this.canvas.width);
     const h = Math.max(1, this.canvas.height);
+    this.resolution.outputResized(w, h, this.frameIndex);
     const width = Math.max(2, Math.round(w * this.resolution.scale * 0.5) * 2);
     const height = Math.max(2, Math.round(h * this.resolution.scale * 0.5) * 2);
     if (w === this.outputWidth && h === this.outputHeight && width === this.internalWidth && height === this.internalHeight) return;

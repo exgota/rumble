@@ -102,6 +102,7 @@ interface MeshBuffer {
   buffer: WebGLBuffer;
   quads: number;
   capacityBytes: number;
+  words: Uint32Array;
 }
 
 interface Program {
@@ -584,20 +585,26 @@ export class WebGl2Backend implements RenderBackend {
       gl.bindBuffer(gl.ARRAY_BUFFER, existing.buffer);
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, words);
       existing.quads = words.length / WORDS_PER_QUAD;
+      existing.words = words;
       return;
     }
     if (existing) gl.deleteBuffer(existing.buffer);
     const capacityBytes = Math.ceil((bytes * 1.25) / 256) * 256;
     const buffer = this.createBuffer(gl.ARRAY_BUFFER, capacityBytes, gl.STATIC_DRAW);
     gl.bufferSubData(gl.ARRAY_BUFFER, 0, words);
-    map.set(id, { buffer, quads: words.length / WORDS_PER_QUAD, capacityBytes });
+    map.set(id, { buffer, quads: words.length / WORDS_PER_QUAD, capacityBytes, words });
   }
 
   uploadWorld(meshes: WorldMeshCache, changed?: number[]): void {
     // On ANGLE Metal, splitting regions into per-chunk multi-draws raised the
     // G-buffer time from 4.99 to 21.49 ms. Keep contiguous region batches here.
     const regions = changed ? new Set(changed.map(regionOfChunk)) : meshes.regionMeshes.keys();
-    for (const region of regions) this.uploadMesh(this.regionMeshes, region, meshes.regionMeshes[region]);
+    for (const region of regions) {
+      // A rebuilt region gets a new array, so the same array is already resident.
+      const words = meshes.regionMeshes[region];
+      if (words && this.regionMeshes.get(region)?.words === words) continue;
+      this.uploadMesh(this.regionMeshes, region, words);
+    }
   }
 
   setEntityMesh(meshId: number, words: Uint32Array): void {

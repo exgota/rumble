@@ -10,6 +10,11 @@ export type QualitySettings = (typeof QUALITY_PRESETS)[QualityPreset];
 
 const clamp = (n: number, low: number, high: number) => Math.max(low, Math.min(high, n));
 
+/** Internal pixels that measured headroom may reach above a preset's maximum scale. */
+const HEADROOM_PIXEL_BUDGET = 1920 * 1080;
+/** After resolution above the preset maximum had to be reduced, do not climb again for this long. */
+const HEADROOM_RECOVERY_FRAMES = 600;
+
 /** PID control on completed GPU frames. A small reserve absorbs short spikes.
  * Only change after a sustained error, at most five percent per adjustment.
  * Fence-only diagnostic samples and late results from an old size are excluded. */
@@ -25,6 +30,8 @@ export class ResolutionController {
   private recentCost = 0;
   private editingUntil = -1;
   private lastAdjustment = -1;
+  private outputPixels = 0;
+  private recoveringUntil = 0;
 
   constructor(
     readonly settings: QualitySettings,
@@ -32,11 +39,36 @@ export class ResolutionController {
     readonly targetMs: number,
     height: number,
     fixedScale?: number,
+    private readonly measuredHeadroom = false,
   ) {
     if (!(targetMs > 0) || !Number.isFinite(targetMs)) throw new RangeError('GPU target must be a positive duration');
     const requested = fixedScale ?? settings.startHeight / Math.max(height, 1);
     if (!Number.isFinite(requested)) throw new RangeError('Invalid resolution scale');
     this.scale = fixedScale !== undefined && !enabled ? clamp(requested, 0.4, 1) : clamp(requested, settings.minScale, settings.maxScale);
+  }
+
+  private get maximumScale(): number {
+    const { maxScale } = this.settings;
+    return this.outputPixels ? clamp(Math.sqrt(HEADROOM_PIXEL_BUDGET / this.outputPixels), maxScale, 1) : maxScale;
+  }
+
+  /** Resolution earned above the preset maximum keeps its pixel count on a new output
+   * size, never below the starting scale for that size. Old timings no longer apply. */
+  outputResized(width: number, height: number, frame: number): void {
+    const pixels = width * height;
+    const previous = this.outputPixels;
+    if (!this.enabled || !this.measuredHeadroom || pixels === previous) return;
+    this.outputPixels = pixels;
+    if (!previous) return;
+    const { startHeight, minScale, maxScale } = this.settings;
+    if (this.scale > maxScale) {
+      const startingScale = clamp(startHeight / height, minScale, maxScale);
+      const scale = clamp(this.scale * Math.sqrt(previous / pixels), startingScale, this.maximumScale);
+      if (scale !== this.scale) this.changes++;
+      this.scale = scale;
+    }
+    this.movingAverage = this.recentCost = this.integral = this.samples = 0;
+    this.settleUntil = Math.max(this.settleUntil, frame + 1);
   }
 
   /** A structural change invalidates cached shadows and lighting. Reserve room
@@ -50,8 +82,9 @@ export class ResolutionController {
 
   private adjust(delta: number, frame: number): void {
     if (this.lastAdjustment === frame) return;
-    const scale = clamp(this.scale * (1.0 + delta), this.settings.minScale, this.settings.maxScale);
+    const scale = clamp(this.scale * (1.0 + delta), this.settings.minScale, this.maximumScale);
     if (Math.abs(scale - this.scale) < 0.002) { this.integral = 0; return; }
+    if (this.outputPixels && scale < this.scale && this.scale > this.settings.maxScale) this.recoveringUntil = frame + HEADROOM_RECOVERY_FRAMES;
     this.scale = scale;
     this.changes++;
     this.lastAdjustment = frame;
@@ -83,7 +116,8 @@ export class ResolutionController {
     if (error * this.previousError < 0) this.samples = 0;
     const derivative = error - this.previousError;
     this.previousError = error;
-    if (editing && error > 0) { this.samples = 0; return; }
+    const recovering = submitted < this.recoveringUntil && this.scale >= this.settings.maxScale;
+    if ((editing || recovering) && error > 0) { this.samples = 0; return; }
     if (++this.samples < (error < 0 ? 3 : spare ? 14 : 24)) return;
     this.samples = 0;
     this.integral = clamp(this.integral + error, -0.25, 0.25);
