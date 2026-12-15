@@ -6,7 +6,7 @@
  */
 import { classifyReflections, traceReflections, resolveReflections } from './reflections';
 import { temporalShader } from './temporal';
-import { ENTITY_BIN_COUNT } from './entity_bins';
+import { ENTITY_BIN_COUNT, ENTITY_MASK_WORDS } from './entity_bins';
 import type { QualitySettings } from './quality';
 import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT, CHUNKS_X, CHUNKS_Z } from '../../voxel/world';
@@ -193,7 +193,7 @@ export class WebGpuBackend implements RenderBackend {
     this.skylineBuffer = d.createBuffer({ size: COLUMN_COUNT * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.chunkTableBuffer = d.createBuffer({ size: CHUNK_COUNT * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.poolBuffer = d.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    this.entityBinBuffer = d.createBuffer({ size: ENTITY_BIN_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.entityBinBuffer = d.createBuffer({ size: ENTITY_BIN_COUNT * ENTITY_MASK_WORDS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.entityTableBuffer = d.createBuffer({ size: MAX_ENTITIES * ENTITY_FLOATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.heapBuffer = d.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.debrisArguments = d.createBuffer({ size: 20, usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });

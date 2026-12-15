@@ -1,4 +1,4 @@
-import { detailBounds, placedCell, type QuarterTurns } from './architectural_detail';
+import { detailBounds, placedCell, yieldFilledCells, type QuarterTurns } from './architectural_detail';
 import {
   type CityBuilder,
   brass,
@@ -77,6 +77,15 @@ function assemble(builder: CityBuilder, first: number) {
   details.push({ kind: 'prop', origin, volume, shared: true, cullDistanceM: parts[0].cullDistanceM });
 }
 
+/**
+ * The installation just assembled gives way to the district architecture placed before it (Nob Hill,
+ * Chinatown, SoMa, the waterfront), which keeps every cell both would fill.
+ */
+function yieldToDistricts(builder: CityBuilder, first: number) {
+  const details = builder.world.architecturalDetails;
+  if (details.length === first + 1) yieldFilledCells(details[first], details.slice(0, first));
+}
+
 // Five-row enamel lettering, read from the street.
 const letters: Record<string, number[]> = {
   A: [2, 5, 7, 5, 5],
@@ -91,7 +100,8 @@ const letters: Record<string, number[]> = {
   K: [5, 5, 6, 5, 5],
   L: [4, 4, 4, 4, 7],
   M: [5, 7, 7, 5, 5],
-  N: [5, 7, 7, 7, 5],
+  // Four columns: in three, the diagonal of N is the middle column of M.
+  N: [9, 13, 11, 9, 9],
   O: [7, 5, 5, 5, 7],
   P: [7, 5, 7, 4, 4],
   R: [6, 5, 6, 5, 5],
@@ -101,16 +111,19 @@ const letters: Record<string, number[]> = {
   W: [5, 5, 7, 7, 5],
   Y: [5, 5, 2, 2, 2],
   '1': [2, 6, 2, 2, 7],
-  '8': [7, 5, 7, 5, 7],
 };
+const glyphWidth = (letter: string) => (Math.max(...letters[letter]) > 7 ? 4 : 3);
 function enamel(brush: Sculptor, title: string, centre: number, bottom: number, front: number, color: number) {
   const left = centre - title.length * 2;
   brush.box(left - 1, bottom, front, centre + title.length * 2 + 1, bottom + 7, front + 1, color);
-  [...title].forEach((letter, index) =>
+  let cursor = left;
+  for (const letter of title) {
+    const width = glyphWidth(letter);
     letters[letter].forEach((bits, row) => {
-      for (let column = 0; column < 3; column++) if (bits & (4 >> column)) brush.set(left + index * 4 + column, bottom + 5 - row, front, cream);
-    })
-  );
+      for (let column = 0; column < width; column++) if (bits & ((1 << (width - 1)) >> column)) brush.set(cursor + column, bottom + 5 - row, front, cream);
+    });
+    cursor += width + 1;
+  }
 }
 
 function canvas(brush: Sculptor, width: number, high: number, color: number) {
@@ -153,19 +166,18 @@ function bench(brush: Sculptor, left: number, floor: number, rear: number, width
 }
 
 type District = (typeof openings)[number]['name'];
-type Bay = 'flowers' | 'news' | 'cafe' | 'garden' | 'coffee' | 'muni' | 'utility' | 'trellis' | 'directory' | 'planter' | 'return';
-const frontages: Record<District, Bay[]> = {
+type Bay = 'flowers' | 'news' | 'cafe' | 'garden' | 'directory' | 'planter' | 'return';
+// The south and east main covers are clad by the studio and the cannery (see buildCohesiveOpeningCover).
+const frontages: Record<Exclude<District, 'south' | 'east'>, Bay[]> = {
   north: ['flowers', 'news', 'flowers', 'news', 'flowers'],
   west: ['garden', 'cafe', 'garden', 'cafe', 'garden'],
-  east: ['muni', 'muni', 'coffee', 'muni', 'muni'],
-  south: ['trellis', 'utility', 'trellis', 'utility', 'trellis'],
 };
 
 function frontage(bay: Bay, width: number, height: number, floor: number, directory: string) {
   // Extend the skirt below the nominal datum on the downhill side. The backing is level at its cap.
   const top = height + 15;
-  const fabric = bay === 'flowers' || bay === 'news' || bay === 'coffee';
-  const depth = fabric ? 23 : bay === 'return' ? 3 : bay === 'muni' || bay === 'trellis' || bay === 'cafe' ? 21 : 14;
+  const fabric = bay === 'flowers' || bay === 'news';
+  const depth = fabric ? 23 : bay === 'return' ? 3 : bay === 'cafe' ? 21 : 14;
   return template(width, top + 12, depth, (brush) => {
     const middle = width / 2;
     const frame = fabric ? brass : iron;
@@ -180,15 +192,15 @@ function frontage(bay: Bay, width: number, height: number, floor: number, direct
     }
     if (fabric) {
       brush.box(2, 30, 1, width - 2, top - 1, 3, glass);
-      canvas(brush, width, top + 9, bay === 'coffee' ? pine : red);
-      enamel(brush, bay === 'coffee' ? 'COFFEE' : bay === 'news' ? 'NEWS' : 'FLOWERS', middle, top - 9, 3, brick);
+      canvas(brush, width, top + 9, red);
+      enamel(brush, bay === 'news' ? 'NEWS' : 'FLOWERS', middle, top - 9, 3, brick);
       brush.box(1, 28, 2, width - 1, 30, 12, oak);
       for (const x of [2, width - 4]) brush.box(x, 0, 9, x + 2, 29, 11, brass);
       if (bay === 'flowers') {
         flowers(brush, 1, 30, 4, width - 2, terracotta);
         brush.box(1, 0, 10, width - 1, 21, 18, walnut);
         flowers(brush, 1, 21, 12, width - 2, terracotta);
-      } else if (bay === 'news') {
+      } else {
         for (const y of [30, 37]) {
           for (let i = 0; i < 4; i++) {
             const x = 3 + 6 * i;
@@ -197,19 +209,7 @@ function frontage(bay: Bay, width: number, height: number, floor: number, direct
           }
           brush.box(2, y, 2, width - 2, y + 1, 7, brass);
         }
-      } else {
-        brush.box(4, 30, 4, 14, 38, 10, steel).box(5, 32, 9, 13, 36, 11, iron);
-        for (const x of [17, 22]) brush.box(x, 30, 6, x + 3, 34, 9, cream).box(x, 34, 6, x + 3, 35, 9, walnut);
       }
-    } else if (bay === 'muni') {
-      brush.box(2, 23, 1, width - 2, top, 3, glass);
-      for (const x of [9, 19]) brush.box(x, 23, 3, x + 1, top, 4, iron);
-      brush.box(0, top, 0, width, top + 2, depth, iron);
-      for (let x = 0; x < width; x += 3) brush.box(x, top + 2, 0, x + 1, top + 3, depth, steel);
-      enamel(brush, 'N', 6, top - 8, 3, red);
-      enamel(brush, 'PIER', 19, top - 8, 3, pine);
-      brush.box(1, 0, 2, width - 1, floor, 11, iron);
-      bench(brush, 2, floor, 3, width - 4);
     } else if (bay === 'directory') {
       brush.box(3, 26, 2, width - 3, top - 2, 4, iron);
       enamel(brush, directory, middle, top - 10, 4, pine);
@@ -219,24 +219,14 @@ function frontage(bay: Bay, width: number, height: number, floor: number, direct
       }
       brush.box(0, top, 0, width, top + 2, 13, pine);
       flowers(brush, 1, 16, 2, width - 2, terracotta);
-    } else if (bay === 'utility') {
-      brush.box(3, 0, 2, width - 3, top - 4, 9, iron);
-      for (const x of [4, 16]) {
-        brush.box(x, 10, 9, x + 10, top - 5, 10, steel);
-        for (let y = top - 15; y < top - 6; y += 2) brush.box(x + 1, y, 10, x + 9, y + 1, 11, iron);
-        brush.box(x + 2, 27, 10, x + 3, 31, 11, brass);
-      }
-      enamel(brush, 'P8', middle, 32, 10, brick);
     } else {
-      if (bay === 'cafe' || bay === 'trellis') {
+      if (bay === 'cafe') {
         for (let x = 1; x < width; x += 4) brush.box(x, top, 0, x + 2, top + 2, depth, oak);
         brush.box(0, top - 2, depth - 3, width, top, depth - 1, iron);
-        if (bay === 'cafe') {
-          enamel(brush, 'CAFE', middle, top - 10, 2, pine);
-          for (let z = 2; z < depth; z++) brush.box(0, 0, z, width, floor, z + 1, z % 3 ? oak : walnut);
-          bench(brush, 2, floor, 2, width - 4);
-          brush.box(14, floor, 14, 16, floor + 11, 16, iron).box(9, floor + 11, 10, 21, floor + 12, 20, cream);
-        } else flowers(brush, 1, 22, 2, width - 2, iron);
+        enamel(brush, 'CAFE', middle, top - 10, 2, pine);
+        for (let z = 2; z < depth; z++) brush.box(0, 0, z, width, floor, z + 1, z % 3 ? oak : walnut);
+        bench(brush, 2, floor, 2, width - 4);
+        brush.box(14, floor, 14, 16, floor + 11, 16, iron).box(9, floor + 11, 10, 21, floor + 12, 20, cream);
       } else {
         flowers(brush, 1, 18, 2, width - 2, walnut);
         flowers(brush, 1, top - 5, 2, width - 2, iron);
@@ -254,12 +244,19 @@ export function buildCohesiveOpeningCover(builder: CityBuilder) {
   const panels = new Map<string, VoxelVolume>();
   function panel(bay: Bay, width: number, height: number, grade: number, district: District) {
     const directory = bay === 'directory' ? { north: 'MARKET', west: 'CAFE', east: 'MUNI', south: 'SOMA' }[district] : '';
-    const floor = bay === 'muni' ? 16 : bay === 'cafe' ? Math.round(grade * resolution) + 3 : 0;
+    const floor = bay === 'cafe' ? Math.round(grade * resolution) + 3 : 0;
     const key = [bay, width, height, floor, directory].join('/');
     if (!panels.has(key)) panels.set(key, frontage(bay, width, height, floor, directory));
     return panels.get(key)!;
   }
   for (const { x, z, horizontal, half, name } of openings) {
+    // Two covers stand inside district buildings that clad them in their own fine cells: the south one
+    // in the studio light court (archive cabinet and slatted partitions, city_studio.ts
+    // sightlineScreens), the east one in the cannery (packing station and the loading-door sight
+    // screens, fine_bell_waterfront.ts canneryDetail). Their main cores and inner flanks stay bare here.
+    const inside = name === 'south' || name === 'east';
+    // Main installations stay until their 20 cm cores are too far away to read across a street.
+    const reach = 110;
     function wrap(along: number, across: number, length: number, breadth: number, height: number, bays: Bay[]) {
       const first = builder.world.architecturalDetails.length;
       const centreX = x + (horizontal ? along : across),
@@ -281,16 +278,17 @@ export function buildCohesiveOpeningCover(builder: CityBuilder) {
             datum,
             centreZ + (dz * deep) / 2 - dx * offset,
             turn,
-            45
+            reach
           );
         });
       }
       assemble(builder, first);
+      yieldToDistricts(builder, first);
     }
-    wrap(0, 0, 2, 10, 39, frontages[name]);
+    if (name !== 'south' && name !== 'east') wrap(0, 0, 2, 10, 39, frontages[name]);
     for (const sign of [-1, 1])
       for (const side of [-1, 1]) {
-        wrap(sign * 16, side * 6.2, 0.8, 3.2, 39, ['directory']);
+        if (!inside) wrap(sign * 16, side * 6.2, 0.8, 3.2, 39, ['directory']);
         wrap(sign * (half - 1.6), side * 6.8, 2.8, 0.8, side < 0 ? 36 : 15, [side < 0 ? 'directory' : 'planter']);
       }
   }
@@ -494,14 +492,14 @@ export function dressUrbanCohesion(builder: CityBuilder, seed: number) {
   place(bollard, 13.6, 59.4);
   place(bollard, 10.6, 59.4);
   assemble(builder, bakeryPatio);
-  // Short runs at the curb returns, hall apron, studio and pier heads.
+  // Short runs at the curb returns, hall apron and pier heads. The studio light court's spiral stair
+  // (fine_soma_studio.ts) stands where its run was.
   for (const [x, z, turn, count] of [
     [80, 76, 1, 3],
     [112, 94, 1, 3],
     [79, 158, 0, 4],
     [158, 80, 1, 2],
     [158, 93, 1, 2],
-    [93, 136, 0, 3],
   ]) {
     const first = builder.world.architecturalDetails.length;
     for (let i = 0; i < count; i++) place(bollard, x + (turn ? 0 : 3 * i), z + (turn ? 3 * i : 0));
@@ -527,26 +525,19 @@ export function dressUrbanCohesion(builder: CityBuilder, seed: number) {
     assemble(builder, first);
   }
   for (const lot of parcels) {
-    if (!['bakery', 'shop', 'fish', 'cannery', 'gallery'].includes(lot.purpose)) continue;
-    // Shops already have a structural south canopy. Use the other elevations for individual shades.
-    if (lot.purpose === 'shop' && ![80, 166].includes(lot.x)) continue;
-    const turns: QuarterTurns[] = lot.purpose === 'shop' ? [3] : lot.purpose === 'cannery' ? [1] : [0];
-    for (const turn of turns) {
-      const [dx, dz] = normals[turn];
-      const start = dx ? lot.z : lot.x,
-        end = dx ? lot.south : lot.east;
-      const count = Math.floor((end - start) / 3);
-      const first = builder.world.architecturalDetails.length;
-      for (let index = 0; index < count; index++) {
-        const centre = snap(start + ((index + 0.5) * (end - start)) / count);
-        const x = dx ? (dx > 0 ? lot.east : lot.x) : centre,
-          z = dz ? (dz > 0 ? lot.south : lot.z) : centre;
-        if (lot.purpose === 'cannery' && z > 83 && z < 93) continue;
-        if (street(x) > lot.base + 0.4) continue;
-        mount(builder, awnings[(lot.id + seed + turn) & 3], x, lot.base + 2.4, z, turn, 75);
-      }
-      assemble(builder, first);
+    // Bakeries, galleries and Chinatown shops wear fine facades with their own shopfronts and awnings
+    // (fine_nob_chinatown.ts), and the cannery its fine brick walls (fine_bell_waterfront.ts). The
+    // fish hall keeps its canvas shades.
+    if (lot.purpose !== 'fish') continue;
+    // Individual shades along the south elevation.
+    const count = Math.floor((lot.east - lot.x) / 3);
+    const first = builder.world.architecturalDetails.length;
+    for (let index = 0; index < count; index++) {
+      const x = snap(lot.x + ((index + 0.5) * (lot.east - lot.x)) / count);
+      if (street(x) > lot.base + 0.4) continue;
+      mount(builder, awnings[(lot.id + seed) & 3], x, lot.base + 2.4, lot.south, 0, 75);
     }
+    assemble(builder, first);
   }
 }
 

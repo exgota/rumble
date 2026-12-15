@@ -16,7 +16,7 @@
 import { NOISE_SIDE, volumeNoise } from './volume_noise';
 import { asphaltGlShader, STREET_TEXELS } from './asphalt';
 import { temporalGlShader } from './temporal';
-import { BIN_DIMENSIONS, BIN_TEXTURE_HEIGHT } from './entity_bins';
+import { BIN_DIMENSIONS, BIN_TEXTURE_HEIGHT, ENTITY_MASK_TEXELS } from './entity_bins';
 import { QUALITY_PRESETS } from './quality';
 import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT, CHUNKS_X, CHUNKS_Y, CHUNKS_Z, WORLD_ORIGIN } from '../../voxel/world';
@@ -327,7 +327,7 @@ export class WebGl2Backend implements RenderBackend {
     gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R8, SUB_BRICKS_X, SUB_BRICKS_Y, SUB_BRICKS_Z);
     this.nearestClamp(gl.TEXTURE_3D);
     this.poolTexture = this.texture2d(gl.R32UI, POOL_ROW_TEXELS, 1, gl.NEAREST);
-    this.entityBinTexture = this.texture2d(gl.RGBA32UI, BIN_DIMENSIONS[0], BIN_TEXTURE_HEIGHT, gl.NEAREST);
+    this.entityBinTexture = this.texture2d(gl.RGBA32UI, BIN_DIMENSIONS[0] * ENTITY_MASK_TEXELS, BIN_TEXTURE_HEIGHT, gl.NEAREST);
     this.entityTexture = this.texture2d(gl.RGBA32UI, ENTITY_TEXELS, MAX_ENTITIES, gl.NEAREST);
     this.heapTexture = this.texture2d(gl.R32UI, HEAP_TEXTURE_WIDTH, 1, gl.NEAREST);
 
@@ -911,7 +911,7 @@ export class WebGl2Backend implements RenderBackend {
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameUbo);
     gl.bufferSubData(gl.UNIFORM_BUFFER, 0, s.frame, 0, FRAME_FLOATS);
     this.bindScratch(gl.TEXTURE_2D, this.entityBinTexture);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, BIN_DIMENSIONS[0], BIN_TEXTURE_HEIGHT, gl.RGBA_INTEGER, gl.UNSIGNED_INT, s.entityBins, 0);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, BIN_DIMENSIONS[0] * ENTITY_MASK_TEXELS, BIN_TEXTURE_HEIGHT, gl.RGBA_INTEGER, gl.UNSIGNED_INT, s.entityBins, 0);
     const entityRows = Math.max(1, Math.min(MAX_ENTITIES, s.entityCount));
     this.bindScratch(gl.TEXTURE_2D, this.entityTexture);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, ENTITY_TEXELS, entityRows, gl.RGBA_INTEGER, gl.UNSIGNED_INT, new Uint32Array(s.entityTable, 0, entityRows * ENTITY_FLOATS), 0);

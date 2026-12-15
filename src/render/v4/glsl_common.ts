@@ -7,7 +7,8 @@
  *   uSubBricks   sampler3D  R8     240x128x240 sub-bricks: 1 when the 0.8 m sub-brick holds a voxel
  *   uPool        usampler2D R32UI  slot pool, POOL_SLOTS_PER_ROW slots of SLOT_WORDS words per row
  *   uEntities    usampler2D RGBA32UI entity table (ENTITY_FLOATS / 4 texels per row, one row each)
- *   uHeap        usampler2D R32UI  entity voxel heap (4 material bytes per texel, HEAP_TEXTURE_WIDTH)
+ *   uHeap        usampler2D R32UI  entity heap of sparse 4x4x4 brick records (HEAP_TEXTURE_WIDTH words per row)
+ *   uEntityBins  usampler2D RGBA32UI entity row masks, two texels per bin
  *
  * Coordinates: every pass works in GL window space (origin bottom-left), so screen uv = fragCoord /
  * resolution and NDC y = uv.y * 2 - 1. Depth is reversed-Z: with EXT_clip_control (zero-to-one) the
@@ -284,6 +285,18 @@ vec3 reconstructNdc(vec2 px, float ndcZ) {
 }
 `;
 
+/** Entity row masks of the bins; needs \`uEntityBins\` declared before it. */
+export const GLSL_ENTITY_MASK = /* glsl */ `
+// Rows of the entity table that may lie in a bin: ${C.maskWords} words in two RGBA32UI texels side by side.
+struct EntityMask { uvec4 lo; uvec4 hi; };
+EntityMask binMask(ivec2 bin) {
+  return EntityMask(texelFetch(uEntityBins, ivec2(bin.x * 2, bin.y), 0), texelFetch(uEntityBins, ivec2(bin.x * 2 + 1, bin.y), 0));
+}
+uint maskWord(EntityMask mask, int word) {
+  return word < 4 ? mask.lo[word] : mask.hi[word - 4];
+}
+`;
+
 export const GLSL_TRACE = /* glsl */ `
 uniform highp usampler3D uChunkTable;
 uniform highp usampler2D uSkyline;
@@ -292,6 +305,7 @@ uniform highp sampler2DShadow uShadowMap;
 uniform highp sampler3D uSubBricks;
 uniform highp usampler2D uPool;
 uniform highp usampler2D uHeap;
+${GLSL_ENTITY_MASK}
 
 struct TraceHit {
   bool hit;
@@ -391,14 +405,25 @@ TraceHit traceGrid(vec3 roW, vec3 rdIn, float tMaxW, int maxIter) {
   return res;
 }
 
-uint entityVoxel(uint offset, uint idx) {
-  uint i = offset + idx;
-  uint w = i >> 2u;
-  uint word = texelFetch(uHeap, ivec2(int(w & HEAP_MASK), int(w >> HEAP_SHIFT)), 0).r;
-  return (word >> ((i & 3u) * 8u)) & 0xffu;
+uint entityWord(uint w) {
+  return texelFetch(uHeap, ivec2(int(w & HEAP_MASK), int(w >> HEAP_SHIFT)), 0).r;
+}
+
+// Entity volumes are sparse 4x4x4 brick records (sparse_bricks.ts): a table word per brick, zero
+// when empty, else the word offset of its 64 material bytes from the record start.
+uint entityBrick(uint record, ivec3 bricks, ivec3 v) {
+  ivec3 b = v >> 2;
+  return entityWord(record + uint(b.x + bricks.x * (b.y + bricks.y * b.z)));
+}
+
+uint entityCell(uint record, uint entry, ivec3 v) {
+  ivec3 l = v & ivec3(3);
+  uint i = uint(l.x + 4 * (l.y + 4 * l.z));
+  return (entityWord(record + entry + (i >> 2u)) >> ((i & 3u) * 8u)) & 0xffu;
 }
 
 // Oriented entity volume: transform the ray into local voxel space (t stays in world units).
+// An empty brick is crossed in one step, as traceGrid crosses an empty sub-brick.
 TraceHit traceEntity(int row, vec3 roW, vec3 rdW, float tMaxW) {
   TraceHit res = noHit(tMaxW);
   vec3 aabbMin = entityVec(row, 9).xyz;
@@ -428,31 +453,45 @@ TraceHit traceEntity(int row, vec3 roW, vec3 rdW, float tMaxW) {
   else if (tminV.y >= tminV.z) axis = 1;
   else axis = 2;
   ivec3 di = ivec3(dimsU.xyz);
+  ivec3 bricks = (di + ivec3(3)) >> 2;
+  uint record = dimsU.w;
+  bvec3 pos = greaterThan(rd, vec3(0.0));
   ivec3 v = clamp(ivec3(floor(ro + rd * (t + 1e-5))), ivec3(0), di - ivec3(1));
-  ivec3 stepI = ivec3(sign(rd));
-  vec3 tDelta = abs(invD);
-  vec3 tNext = (vec3(v) + mix(vec3(0.0), vec3(1.0), greaterThan(rd, vec3(0.0))) - ro) * invD;
   int maxSteps = int(dimsU.x + dimsU.y + dimsU.z) + 2;
   for (int i = 0; i < maxSteps; i++) {
-    uint m = entityVoxel(dimsU.w, uint(v.x + di.x * (v.y + di.y * v.z)));
-    if (m != 0u) {
-      res.hit = true;
-      res.t = t;
-      vec3 nl = vec3(0.0);
-      nl[axis] = -float(stepI[axis]);
-      res.normal = normalize((entityMat(row, 4) * vec4(nl, 0.0)).xyz);
-      int mi = int(m & 63u) * 3;
-      res.albedo = palette.entries[mi].rgb * ((m & 64u) != 0u ? 0.25 : 1.0);
-      res.emissive = length(palette.entries[mi + 1].rgb);
-      return res;
+    uint entry = entityBrick(record, bricks, v);
+    vec3 bmin;
+    float size;
+    if (entry == 0u) {
+      bmin = vec3((v >> 2) * 4);
+      size = 4.0;
+    } else {
+      uint m = entityCell(record, entry, v);
+      if (m != 0u) {
+        res.hit = true;
+        res.t = t;
+        vec3 nl = vec3(0.0);
+        nl[axis] = pos[axis] ? -1.0 : 1.0;
+        res.normal = normalize((entityMat(row, 4) * vec4(nl, 0.0)).xyz);
+        int mi = int(m & 63u) * 3;
+        res.albedo = palette.entries[mi].rgb * ((m & 64u) != 0u ? 0.25 : 1.0);
+        res.emissive = length(palette.entries[mi + 1].rgb);
+        return res;
+      }
+      bmin = vec3(v);
+      size = 1.0;
     }
-    if (tNext.x < tNext.y && tNext.x < tNext.z) axis = 0;
-    else if (tNext.y < tNext.z) axis = 1;
+    vec3 bmax = bmin + vec3(size);
+    vec3 tt = (mix(bmin, bmax, pos) - ro) * invD;
+    if (tt.x < tt.y && tt.x < tt.z) axis = 0;
+    else if (tt.y < tt.z) axis = 1;
     else axis = 2;
-    t = tNext[axis];
+    t = tt[axis];
     if (t >= tEnd) break;
-    v[axis] += stepI[axis];
-    tNext[axis] += tDelta[axis];
+    ivec3 nv = clamp(ivec3(floor(ro + rd * t)), ivec3(bmin), ivec3(bmax) - ivec3(1));
+    nv[axis] = pos[axis] ? int(bmax[axis]) : int(bmin[axis]) - 1;
+    if (any(lessThan(nv, ivec3(0))) || any(greaterThanEqual(nv, di))) break;
+    v = nv;
   }
   return res;
 }
@@ -460,8 +499,8 @@ TraceHit traceEntity(int row, vec3 roW, vec3 rdW, float tMaxW) {
 const uint RAY_SHADOW = 1u;
 const uint RAY_SECONDARY = 2u;
 
-uvec3 candidateEntities(vec3 ro, vec3 rd, float distanceM) {
-  uvec3 mask = texelFetch(uEntityBins, ivec2(0, ${C.regionsY * C.regionsZ}), 0).xyz;
+EntityMask candidateEntities(vec3 ro, vec3 rd, float distanceM) {
+  EntityMask mask = binMask(ivec2(0, ${C.regionsY * C.regionsZ}));
   if (any(greaterThan(frame.entityMin.xyz, frame.entityMax.xyz))) return mask;
   float size = ${f(C.regionSize)};
   vec3 origin = (ro - ORIGIN) / size;
@@ -478,7 +517,9 @@ uvec3 candidateEntities(vec3 ro, vec3 rd, float distanceM) {
   ivec3 stride = ivec3(sign(direction));
   vec3 edge = (vec3(cell) + max(sign(direction), vec3(0.0)) - origin) * inv;
   for (int i = 0; i < ${C.regionsX + C.regionsY + C.regionsZ}; i++) {
-    mask |= texelFetch(uEntityBins, ivec2(cell.x, cell.y + bounds.y * cell.z), 0).xyz;
+    EntityMask bin = binMask(ivec2(cell.x, cell.y + bounds.y * cell.z));
+    mask.lo |= bin.lo;
+    mask.hi |= bin.hi;
     int axis = edge.x < min(edge.y, edge.z) ? 0 : (edge.y < edge.z ? 1 : 2);
     if (edge[axis] >= t1) break;
     cell[axis] += stride[axis];
@@ -491,9 +532,9 @@ uvec3 candidateEntities(vec3 ro, vec3 rd, float distanceM) {
 TraceHit traceScene(vec3 ro, vec3 rd, float tMax, int maxIter, uint kind) {
   TraceHit best = traceGrid(ro, rd, tMax, maxIter);
   if (kind == RAY_SHADOW && best.hit) return best;
-  uvec3 candidates = candidateEntities(ro, rd, best.t);
-  for (int word = 0; word < 3; word++) {
-    uint bits = candidates[word];
+  EntityMask candidates = candidateEntities(ro, rd, best.t);
+  for (int word = 0; word < ${C.maskWords}; word++) {
+    uint bits = maskWord(candidates, word);
     while (bits != 0u) {
       // ES 3.00 lacks findLSB. A single set bit is exactly representable in f32.
       uint bit = bits & (~bits + 1u);

@@ -83,6 +83,15 @@ const PI: f32 = 3.14159265;
 @group(1) @binding(3) var<storage, read> entityVoxels: array<u32>;
 @group(1) @binding(4) var<storage, read> skyline: array<vec4<u32>>;
 @group(1) @binding(5) var<storage, read> entityBins: array<vec4<u32>>;
+// Rows of the entity table that may lie in a bin: ${C.maskWords} words, as two vec4<u32>.
+struct EntityMask { lo: vec4<u32>, hi: vec4<u32> }
+fn binMask(bin: u32) -> EntityMask {
+  return EntityMask(entityBins[bin * 2u], entityBins[bin * 2u + 1u]);
+}
+fn maskWord(mask: EntityMask, word: u32) -> u32 {
+  let half = select(mask.hi, mask.lo, word < 4u);
+  return half[word & 3u];
+}
 @group(1) @binding(6) var<storage, read> irradiance: array<vec4<u32>>;
 `;
 
@@ -299,12 +308,21 @@ fn traceGrid(roW: vec3<f32>, rdIn: vec3<f32>, tMaxW: f32, maxIter: i32, solar: b
   return res;
 }
 
-fn entityVoxel(offset: u32, idx: u32) -> u32 {
-  let i = offset + idx;
-  return (entityVoxels[i >> 2u] >> ((i & 3u) * 8u)) & 0xffu;
+// Entity volumes are sparse 4x4x4 brick records (sparse_bricks.ts): a table word per brick, zero
+// when empty, else the word offset of its 64 material bytes from the record start.
+fn entityBrick(record: u32, bricks: vec3<i32>, v: vec3<i32>) -> u32 {
+  let b = v >> vec3<u32>(2u);
+  return entityVoxels[record + u32(b.x + bricks.x * (b.y + bricks.y * b.z))];
+}
+
+fn entityCell(record: u32, entry: u32, v: vec3<i32>) -> u32 {
+  let l = v & vec3<i32>(3);
+  let i = u32(l.x + 4 * (l.y + 4 * l.z));
+  return (entityVoxels[record + entry + (i >> 2u)] >> ((i & 3u) * 8u)) & 0xffu;
 }
 
 // Oriented entity volume: transform the ray into local voxel space (t stays in world units).
+// An empty brick is crossed in one step, as traceGrid crosses an empty sub-brick.
 fn traceEntity(e: Entity, roW: vec3<f32>, rdW: vec3<f32>, tMaxW: f32) -> TraceHit {
   var res: TraceHit;
   res.hit = false;
@@ -331,29 +349,43 @@ fn traceEntity(e: Entity, roW: vec3<f32>, rdW: vec3<f32>, tMaxW: f32) -> TraceHi
   var axis = 1;
   if (tminV.x >= tminV.y && tminV.x >= tminV.z) { axis = 0; } else if (tminV.y >= tminV.z) { axis = 1; } else { axis = 2; }
   let di = vec3<i32>(e.dims.xyz);
+  let bricks = (di + vec3<i32>(3)) >> vec3<u32>(2u);
+  let record = e.dims.w;
+  let pos = rd > vec3<f32>(0.0);
   var v = clamp(vec3<i32>(floor(ro + rd * (t + 1e-5))), vec3<i32>(0), di - vec3<i32>(1));
-  let stepI = vec3<i32>(sign(rd));
-  let tDelta = abs(invD);
-  var tNext = (vec3<f32>(v) + select(vec3<f32>(0.0), vec3<f32>(1.0), rd > vec3<f32>(0.0)) - ro) * invD;
   let maxSteps = i32(e.dims.x + e.dims.y + e.dims.z) + 2;
   for (var i = 0; i < maxSteps; i++) {
-    let m = entityVoxel(e.dims.w, u32(v.x + di.x * (v.y + di.y * v.z)));
-    if (m != 0u) {
-      res.hit = true;
-      res.t = t;
-      var nl = vec3<f32>(0.0);
-      nl[axis] = -f32(stepI[axis]);
-      res.normal = normalize((e.localToWorld * vec4<f32>(nl, 0.0)).xyz);
-      let mi = (m & 63u) * 3u;
-      res.albedo = palette[mi].rgb * select(1.0, 0.25, (m & 64u) != 0u);
-      res.emissive = length(palette[mi + 1u].rgb);
-      return res;
+    let entry = entityBrick(record, bricks, v);
+    var bmin: vec3<f32>;
+    var size: f32;
+    if (entry == 0u) {
+      bmin = vec3<f32>((v >> vec3<u32>(2u)) * 4);
+      size = 4.0;
+    } else {
+      let m = entityCell(record, entry, v);
+      if (m != 0u) {
+        res.hit = true;
+        res.t = t;
+        var nl = vec3<f32>(0.0);
+        nl[axis] = select(1.0, -1.0, pos[axis]);
+        res.normal = normalize((e.localToWorld * vec4<f32>(nl, 0.0)).xyz);
+        let mi = (m & 63u) * 3u;
+        res.albedo = palette[mi].rgb * select(1.0, 0.25, (m & 64u) != 0u);
+        res.emissive = length(palette[mi + 1u].rgb);
+        return res;
+      }
+      bmin = vec3<f32>(v);
+      size = 1.0;
     }
-    if (tNext.x < tNext.y && tNext.x < tNext.z) { axis = 0; } else if (tNext.y < tNext.z) { axis = 1; } else { axis = 2; }
-    t = tNext[axis];
+    let bmax = bmin + vec3<f32>(size);
+    let tt = (select(bmin, bmax, pos) - ro) * invD;
+    if (tt.x < tt.y && tt.x < tt.z) { axis = 0; } else if (tt.y < tt.z) { axis = 1; } else { axis = 2; }
+    t = tt[axis];
     if (t >= tEnd) { break; }
-    v[axis] += stepI[axis];
-    tNext[axis] += tDelta[axis];
+    var nv = clamp(vec3<i32>(floor(ro + rd * t)), vec3<i32>(bmin), vec3<i32>(bmax) - vec3<i32>(1));
+    nv[axis] = select(i32(bmin[axis]) - 1, i32(bmax[axis]), pos[axis]);
+    if (any(nv < vec3<i32>(0)) || any(nv >= di)) { break; }
+    v = nv;
   }
   return res;
 }
@@ -363,8 +395,8 @@ const RAY_SECONDARY: u32 = 2u;
 
 // Walk just the ray segment inside the dynamic scene. Keeping this walk separate
 // lets static skyline exits remain valid even for entities flying above the roofs.
-fn candidateEntities(ro: vec3<f32>, rd: vec3<f32>, distanceM: f32) -> vec3<u32> {
-  var mask = entityBins[${C.regionCount}].xyz;
+fn candidateEntities(ro: vec3<f32>, rd: vec3<f32>, distanceM: f32) -> EntityMask {
+  var mask = binMask(${C.regionCount}u);
   if (any(frame.entityMin.xyz > frame.entityMax.xyz)) { return mask; }
   let size = ${f(C.regionSize)};
   let origin = (ro - ORIGIN) / size;
@@ -381,7 +413,9 @@ fn candidateEntities(ro: vec3<f32>, rd: vec3<f32>, distanceM: f32) -> vec3<u32> 
   let step = vec3<i32>(sign(direction));
   var next = (vec3<f32>(cell) + max(sign(direction), vec3<f32>(0.0)) - origin) * inv;
   for (var i = 0; i < ${C.regionsX + C.regionsY + C.regionsZ}; i++) {
-    mask |= entityBins[u32(cell.x + bounds.x * (cell.y + bounds.y * cell.z))].xyz;
+    let bin = binMask(u32(cell.x + bounds.x * (cell.y + bounds.y * cell.z)));
+    mask.lo |= bin.lo;
+    mask.hi |= bin.hi;
     let axis = select(select(2, 1, next.y < next.z), 0, next.x < min(next.y, next.z));
     if (next[axis] >= t1) { break; }
     cell[axis] += step[axis];
@@ -395,8 +429,8 @@ fn traceScene(ro: vec3<f32>, rd: vec3<f32>, tMax: f32, maxIter: i32, kind: u32) 
   var best = traceGrid(ro, rd, tMax, maxIter, kind == RAY_SHADOW);
   if (kind == RAY_SHADOW && best.hit) { return best; }
   let candidates = candidateEntities(ro, rd, best.t);
-  for (var word = 0u; word < 3u; word++) {
-    var bits = candidates[word];
+  for (var word = 0u; word < ${C.maskWords}u; word++) {
+    var bits = maskWord(candidates, word);
     while (bits != 0u) {
       let i = word * 32u + countTrailingZeros(bits);
       bits &= bits - 1u;
@@ -1697,10 +1731,10 @@ fn vehicleContact(p: vec3<f32>) -> f32 {
   let region = vec3<i32>(floor((p - ORIGIN) / ${f(C.regionSize)}));
   let dimensions = vec3<i32>(${C.regionsX}, ${C.regionsY}, ${C.regionsZ});
   if (any(region < vec3<i32>(0)) || any(region >= dimensions)) { return 1.0; }
-  let mask = entityBins[u32(region.x + dimensions.x * (region.y + dimensions.y * region.z))].xyz;
+  let mask = binMask(u32(region.x + dimensions.x * (region.y + dimensions.y * region.z)));
   var contact = 0.0;
-  for (var word = 0u; word < 3u; word++) {
-    var bits = mask[word];
+  for (var word = 0u; word < ${C.maskWords}u; word++) {
+    var bits = maskWord(mask, word);
     while (bits != 0u) {
       let row = word * 32u + countTrailingZeros(bits);
       bits &= bits - 1u;

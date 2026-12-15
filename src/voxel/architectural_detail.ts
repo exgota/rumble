@@ -162,6 +162,48 @@ export function placementMatrix(detail: ArchitecturalDetail): Float32Array {
   return m;
 }
 
+// ------------------------------------------------------------------------------ cell ownership
+
+/** Lattice cell of a detail's minimum corner and the end of its placed extent, in its own cells. */
+function latticeBox(detail: ArchitecturalDetail): { low: number[]; high: number[] } {
+  const size = detail.volume.voxelSizeM;
+  const dims = placementOf(detail).dims;
+  const low = detail.origin.map((value) => Math.round(value / size));
+  return { low, high: low.map((value, axis) => value + dims[axis]) };
+}
+
+/**
+ * Clear the cells of `yielder` that any of `owners` already fills on the same lattice, so two volumes
+ * never fill one cell (and never draw the same face). Edits `yielder.volume` in place: call it at
+ * construction, on a volume no other detail places. Returns the cells cleared.
+ */
+export function yieldFilledCells(yielder: ArchitecturalDetail, owners: readonly ArchitecturalDetail[]): number {
+  const mine = latticeBox(yielder);
+  const placement = placementOf(yielder);
+  const data = yielder.volume.data;
+  let cleared = 0;
+  for (const owner of owners) {
+    if (owner === yielder || Math.abs(owner.volume.voxelSizeM - yielder.volume.voxelSizeM) > 1e-9) continue;
+    const theirs = latticeBox(owner);
+    const low = mine.low.map((value, axis) => Math.max(value, theirs.low[axis]));
+    const high = mine.high.map((value, axis) => Math.min(value, theirs.high[axis]));
+    if (low.some((value, axis) => value >= high[axis])) continue;
+    const other = placementOf(owner);
+    for (let c = low[2]; c < high[2]; c++)
+      for (let b = low[1]; b < high[1]; b++)
+        for (let a = low[0]; a < high[0]; a++) {
+          const index = placement.base + (a - mine.low[0]) * placement.strides[0] + (b - mine.low[1]) * placement.strides[1] + (c - mine.low[2]) * placement.strides[2];
+          if (!data[index]) continue;
+          const theirIndex = other.base + (a - theirs.low[0]) * other.strides[0] + (b - theirs.low[1]) * other.strides[1] + (c - theirs.low[2]) * other.strides[2];
+          if (owner.volume.data[theirIndex]) {
+            data[index] = 0;
+            cleared++;
+          }
+        }
+  }
+  return cleared;
+}
+
 // ------------------------------------------------------------------------------ copy on write
 
 /** How many details place each volume. */

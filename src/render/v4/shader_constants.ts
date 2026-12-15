@@ -1,10 +1,11 @@
 /** Constants shared by the WGSL and GLSL shader suites and the CPU-side renderer. */
-import { BIN_DIMENSIONS, BIN_SIZE } from './entity_bins';
+import { BIN_DIMENSIONS, BIN_SIZE, ENTITY_MASK_WORDS } from './entity_bins';
 import { VOXEL_SIZE_M } from '../../shared/v4_protocol';
 import { CHUNKS_X, CHUNKS_Y, CHUNKS_Z, GRID_X, GRID_Y, GRID_Z, WORLD_ORIGIN } from '../../voxel/world';
 import { SLOT_ALBEDO_OFFSET, SLOT_BITS_OFFSET, SLOT_WORDS } from '../../voxel/occupancy';
 
-export const MAX_ENTITIES = 96;
+/** Entity table rows: the viewmodel, props, debris islands and every fine volume near the view. */
+export const MAX_ENTITIES = ENTITY_MASK_WORDS * 32;
 export const MAX_EXPLOSIONS = 8;
 export const MAX_DEBRIS = 6144;
 export const SHADOW_MAP_SIZE = 2048;
@@ -34,6 +35,7 @@ export const SHADER_CONSTANTS = {
   originY: WORLD_ORIGIN[1],
   originZ: WORLD_ORIGIN[2],
   maxEntities: MAX_ENTITIES,
+  maskWords: ENTITY_MASK_WORDS,
   regionsX: BIN_DIMENSIONS[0], regionsY: BIN_DIMENSIONS[1], regionsZ: BIN_DIMENSIONS[2],
   regionCount: BIN_DIMENSIONS[0] * BIN_DIMENSIONS[1] * BIN_DIMENSIONS[2],
   regionSize: BIN_SIZE,

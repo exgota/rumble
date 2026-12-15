@@ -22,7 +22,7 @@ import {
   CYBERCAB_BODY_SECTION, CYBERCAB_FRONT_AXLE_Z_M, CYBERCAB_LENGTH_M, CYBERCAB_PROFILE_SPACING_M, CYBERCAB_REAR_AXLE_Z_M,
   CYBERCAB_SHADING_PROFILE, CYBERCAB_WHEEL_RADIUS_M, CYBERCAB_WIDTH_M,
 } from '../../voxel/assets_cybercab';
-import { GLSL_COMMON, GLSL_FRAME, GLSL_TRACE, glslHeader, type GlslOptions } from './glsl_common';
+import { GLSL_COMMON, GLSL_ENTITY_MASK, GLSL_FRAME, GLSL_TRACE, glslHeader, type GlslOptions } from './glsl_common';
 import { farFieldSource } from './bay_bridge';
 import { STREET, streetFieldSource } from './street_markings';
 
@@ -1162,14 +1162,15 @@ out vec4 oColor;
 
 // Same local-space tire and floor contacts as WebGPU. The bin excludes distant traffic.
 uniform highp usampler2D uEntityBins;
+${GLSL_ENTITY_MASK}
 float vehicleContact(vec3 p) {
   ivec3 region = ivec3(floor((p - ORIGIN) / ${f(C.regionSize)}));
   ivec3 dimensions = ivec3(${C.regionsX}, ${C.regionsY}, ${C.regionsZ});
   if (any(lessThan(region, ivec3(0))) || any(greaterThanEqual(region, dimensions))) return 1.0;
-  uvec3 mask = texelFetch(uEntityBins, ivec2(region.x, region.y + dimensions.y * region.z), 0).xyz;
+  EntityMask mask = binMask(ivec2(region.x, region.y + dimensions.y * region.z));
   float contact = 0.0;
-  for (int word = 0; word < 3; word++) {
-    uint bits = mask[word];
+  for (int word = 0; word < ${C.maskWords}; word++) {
+    uint bits = maskWord(mask, word);
     while (bits != 0u) {
       uint bit = bits & (~bits + 1u);
       int row = word * 32 + int(floatBitsToUint(float(bit)) >> 23u) - 127;

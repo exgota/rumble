@@ -5,7 +5,7 @@ import { CityBuilder, brick, trim } from './city_construction';
 import { type SanFranciscoCityLayout } from './city_layout';
 import { dressUrbanCohesion } from './fine_urban_cohesion';
 import { buildExchangeStreets, dressExchangeStreets } from './city_streets';
-import { library, lowerHall, studio } from './city_studio';
+import { landGardenBridge, library, lowerHall, studio } from './city_studio';
 import { parcels, point, street } from './city_survey';
 import { paints, victorian } from './city_victorian';
 import { cannery, crossings, piers } from './city_waterfront';
@@ -44,6 +44,7 @@ export function buildSanFranciscoVoxelWorld(seed: number) {
   crossings(builder);
   // Cut the access stairs through both ground slabs after construction.
   lowerHall(builder);
+  landGardenBridge(builder);
   dressExchangeStreets(builder, seed);
   dressUrbanCohesion(builder, seed);
   world.compact();

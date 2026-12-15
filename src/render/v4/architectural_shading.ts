@@ -5,6 +5,7 @@
  * tells the lighting passes that these are fine-celled architecture and not moving entities.
  */
 import { f } from './shader_constants';
+import { ENTITY_MASK_WORDS } from './entity_bins';
 import { VOXEL_SIZE_M } from '../../shared/v4_protocol';
 
 /** G-buffer vertex kind, after world, entity, foreground, debris, water, wire and foliage (0 to 6). */
@@ -214,8 +215,8 @@ fn traceBehindPane(start: vec3<f32>, rd: vec3<f32>, paneNormal: vec3<f32>, room:
   var best = room;
   let reach = min(room.t, ${f(PANE_INTERIOR_REACH_M)});
   let candidates = candidateEntities(start, rd, reach);
-  for (var word = 0u; word < 3u; word++) {
-    var bits = candidates[word];
+  for (var word = 0u; word < ${ENTITY_MASK_WORDS}u; word++) {
+    var bits = maskWord(candidates, word);
     while (bits != 0u) {
       let i = word * 32u + countTrailingZeros(bits);
       bits &= bits - 1u;
@@ -242,9 +243,9 @@ vec3 diagonalPaneExit(vec3 wp, vec3 rd) {
 TraceHit traceBehindPane(vec3 start, vec3 rd, vec3 paneNormal, TraceHit room) {
   TraceHit best = room;
   float reach = min(room.t, ${f(PANE_INTERIOR_REACH_M)});
-  uvec3 candidates = candidateEntities(start, rd, reach);
-  for (int word = 0; word < 3; word++) {
-    uint bits = candidates[word];
+  EntityMask candidates = candidateEntities(start, rd, reach);
+  for (int word = 0; word < ${ENTITY_MASK_WORDS}; word++) {
+    uint bits = maskWord(candidates, word);
     while (bits != 0u) {
       uint bit = bits & (~bits + 1u);
       int i = word * 32 + int(floatBitsToUint(float(bit)) >> 23u) - 127;

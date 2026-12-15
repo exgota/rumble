@@ -29,6 +29,7 @@ import { mulberry32 } from '../../voxel/noise';
 import type { WireSpan } from '../../voxel/city_layout';
 import { RAIL_TERMINUS_Z } from '../../voxel/city_ground';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type MeshDraw, type RenderBackend, type RenderBackendKind } from './backend';
+import { SPARSE_BRICK_WORDS, brickGridOf, decodeSparseVolume, encodeSparseVolume, gatherBrick, type SparseVolume } from './sparse_bricks';
 import { findVolumeChange, frontFaceRanges, meshBrick, meshVolumeBrick, partitionIntoBricks, reachesBrick, sortQuadsByFace, type CellBox } from './architectural_geometry';
 import {
   ENTITY_FLAG_ARCHITECTURAL,
@@ -118,8 +119,13 @@ type EntityDraw = FrameSubmission['entityDraws'][number];
 interface SharedGeometry {
   /** Raster meshes drawn with the entity's row: one for a prop, one per brick for architecture. */
   batches: MeshBatch[];
+  /** Word offset and length of the volume's sparse brick record (see sparse_bricks.ts). */
   heapOffset: number;
-  heapBytes: number;
+  heapWords: number;
+  /** Free payload slots inside the record, as word offsets from its start. */
+  spareSlots: number[];
+  /** Dense copy of the cells on the GPU, kept once a fine volume has been edited. */
+  mirror?: Uint8Array;
   references: number;
   /** Solid cells, tracked for fine architectural volumes only. */
   solidVoxels?: number;
@@ -224,9 +230,14 @@ export interface RendererStats {
   fineQuads: number;
   /** Main-thread time spent priming, meshing and copying the fine volumes of this world. */
   initialArchitectureMs: number;
-  /** Distinct fine volumes on the GPU and the heap bytes they hold. Instances of one template share both. */
+  /** Distinct fine volumes on the GPU and the sparse heap bytes they hold. Instances of one template share both. */
   fineTemplates: number;
   fineHeapBytes: number;
+  /** The same volumes as dense grids, one byte a cell: what the heap would hold without sparse bricks. */
+  fineDenseBytes: number;
+  /** Entity heap words in use and allocated (uploaded whole to the GPU), in bytes. */
+  entityHeapBytes: number;
+  entityHeapCapacityBytes: number;
   /** Fine volumes beyond their cull distance this frame: no row, no bin, no draw. */
   fineCulled: number;
   /** Raster quads submitted this frame, and those skipped because every face in the range looks away. */
@@ -258,6 +269,8 @@ function halton(index: number, base: number): number {
 const JITTER = Array.from({ length: 16 }, (_, i) => [halton(i + 1, 2) - 0.5, halton(i + 1, 3) - 0.5]);
 /** Detached fragments with fewer solid voxels than this become debris instances, not entities. */
 const SMALL_ISLAND_VOXELS = 32;
+/** The entity heap grows in 1 MiB steps. */
+const HEAP_GRANULE_WORDS = 1 << 18;
 
 export class RumbleV4Renderer {
   readonly canvas: HTMLCanvasElement;
@@ -271,9 +284,10 @@ export class RumbleV4Renderer {
   private nextEntityId = 1;
   private nextMeshId = 1;
   private readonly geometry = new Map<VoxelVolume, SharedGeometry>();
-  private heap = new Uint8Array(1024 * 1024);
+  /** Sparse brick records of every entity volume, in words. */
+  private heap = new Uint32Array(HEAP_GRANULE_WORDS);
   private heapUsed = 0;
-  /** Byte ranges of the heap still to upload. */
+  /** Word ranges of the heap still to upload. */
   private readonly heapDirty: Array<[number, number]> = [];
   private heapReallocated = true;
   /** Entity id of each attached fine architectural volume. */
@@ -666,25 +680,24 @@ export class RumbleV4Renderer {
 
   // ---------------------------------------------------------------- entities
 
-  private allocateHeap(bytes: number): number {
-    if (((this.heapUsed + 3) & ~3) + bytes > this.heap.length) this.compactHeap(bytes);
-    const offset = (this.heapUsed + 3) & ~3;
-    this.heapUsed = offset + bytes;
+  private allocateHeap(words: number): number {
+    if (this.heapUsed + words > this.heap.length) this.compactHeap(words);
+    const offset = this.heapUsed;
+    this.heapUsed = offset + words;
     return offset;
   }
 
-  /** Move the live volumes into a new heap with room for `extra` more bytes. The headroom is small:
-   * fine architecture puts megabytes here and the GPU buffer is as large as this copy. */
+  /** Move the live records into a new heap with room for `extra` more words. The headroom is small:
+   * the GPU buffer is as large as this copy. Records hold relative offsets, so each moves as one copy. */
   private compactHeap(extra: number): void {
     let needed = extra;
-    for (const e of this.geometry.values()) needed += (e.heapBytes + 3) & ~3;
-    const mebibyte = 1 << 20;
-    const next = new Uint8Array(Math.ceil((needed + Math.max(mebibyte, needed / 8)) / mebibyte) * mebibyte);
+    for (const e of this.geometry.values()) needed += e.heapWords;
+    const next = new Uint32Array(Math.ceil((needed + Math.max(HEAP_GRANULE_WORDS, needed / 8)) / HEAP_GRANULE_WORDS) * HEAP_GRANULE_WORDS);
     let cursor = 0;
     for (const e of this.geometry.values()) {
-      next.set(this.heap.subarray(e.heapOffset, e.heapOffset + e.heapBytes), cursor);
+      next.set(this.heap.subarray(e.heapOffset, e.heapOffset + e.heapWords), cursor);
       e.heapOffset = cursor;
-      cursor = (cursor + e.heapBytes + 3) & ~3;
+      cursor += e.heapWords;
     }
     this.heap = next;
     this.heapUsed = cursor;
@@ -692,21 +705,67 @@ export class RumbleV4Renderer {
   }
 
   private markHeapDirty(start: number, end: number): void {
-    const near = this.heapDirty.find((range) => start <= range[1] + 4096 && end >= range[0] - 4096);
+    const near = this.heapDirty.find((range) => start <= range[1] + 1024 && end >= range[0] - 1024);
     if (near) {
       near[0] = Math.min(near[0], start);
       near[1] = Math.max(near[1], end);
     } else this.heapDirty.push([start, end]);
   }
 
-  private createGeometry(volume: VoxelVolume, batches: MeshBatch[]): SharedGeometry {
-    const bytes = volume.data.length;
-    const offset = this.allocateHeap(bytes);
-    this.heap.set(volume.data, offset);
-    this.markHeapDirty(offset, offset + bytes);
-    const geometry: SharedGeometry = { batches, heapOffset: offset, heapBytes: bytes, references: 0 };
+  private createGeometry(volume: VoxelVolume, batches: MeshBatch[], encoded: SparseVolume = encodeSparseVolume(volume)): SharedGeometry {
+    const geometry: SharedGeometry = { batches, heapOffset: 0, heapWords: 0, spareSlots: [], references: 0 };
+    this.storeRecord(geometry, encoded);
     this.geometry.set(volume, geometry);
     return geometry;
+  }
+
+  /** Put a freshly encoded record for `geometry` at the end of the heap. */
+  private storeRecord(geometry: SharedGeometry, encoded: SparseVolume): void {
+    const offset = this.allocateHeap(encoded.words.length);
+    this.heap.set(encoded.words, offset);
+    this.markHeapDirty(offset, offset + encoded.words.length);
+    geometry.heapOffset = offset;
+    geometry.heapWords = encoded.words.length;
+    geometry.spareSlots = encoded.spare;
+  }
+
+  /**
+   * Rewrite the bricks of a record that `box` reaches from the volume's cells. A brick that empties
+   * returns its slot; one that fills takes a spare slot, and with none left the record is encoded
+   * again at the end of the heap with spare slots for later edits.
+   */
+  private writeBricks(volume: VoxelVolume, geometry: SharedGeometry, box: CellBox): void {
+    const [bx, by] = brickGridOf(volume);
+    const scratch = new Uint8Array(SPARSE_BRICK_WORDS * 4);
+    const bytes = new Uint8Array(this.heap.buffer);
+    const base = geometry.heapOffset;
+    for (let z = box.min[2] >> 2; z <= (box.max[2] - 1) >> 2; z++)
+      for (let y = box.min[1] >> 2; y <= (box.max[1] - 1) >> 2; y++)
+        for (let x = box.min[0] >> 2; x <= (box.max[0] - 1) >> 2; x++) {
+          const solid = gatherBrick(volume, x, y, z, scratch);
+          const table = base + x + bx * (y + by * z);
+          let entry = this.heap[table];
+          if (entry === 0) {
+            if (!solid) continue;
+            const slot = geometry.spareSlots.pop();
+            if (slot === undefined) {
+              const encoded = encodeSparseVolume(volume);
+              this.storeRecord(geometry, encodeSparseVolume(volume, Math.max(8, encoded.occupied >> 3)));
+              return;
+            }
+            entry = slot;
+            this.heap[table] = entry;
+            this.markHeapDirty(table, table + 1);
+          }
+          bytes.set(scratch, (base + entry) * 4);
+          this.markHeapDirty(base + entry, base + entry + SPARSE_BRICK_WORDS);
+          if (!solid) {
+            // The payload is now zero, as a spare slot must be.
+            this.heap[table] = 0;
+            this.markHeapDirty(table, table + 1);
+            geometry.spareSlots.push(entry);
+          }
+        }
   }
 
   /** Upload a batch with its quads grouped by face direction, so a draw can skip directions facing away. */
@@ -869,12 +928,16 @@ export class RumbleV4Renderer {
     for (const volume of new Set(changed.map((detail) => detail.volume))) this.refreshArchitecture(volume);
     const arrivals = details.filter((detail) => !this.architecture.has(detail));
     // Size the heap once for all arrivals, not volume by volume.
+    const encoded = new Map<VoxelVolume, SparseVolume>();
     let incoming = 0;
     for (const volume of new Set(arrivals.map((detail) => detail.volume))) {
-      if (!this.geometry.has(volume)) incoming += (volume.data.length + 3) & ~3;
+      if (this.geometry.has(volume)) continue;
+      const record = encodeSparseVolume(volume);
+      encoded.set(volume, record);
+      incoming += record.words.length;
     }
-    if (((this.heapUsed + 3) & ~3) + incoming > this.heap.length) this.compactHeap(incoming);
-    for (const detail of arrivals) this.attachArchitecture(detail);
+    if (this.heapUsed + incoming > this.heap.length) this.compactHeap(incoming);
+    for (const detail of arrivals) this.attachArchitecture(detail, encoded.get(detail.volume));
   }
 
   /** Start support tracking (dropping anything that already lost it), then publish every volume. */
@@ -885,12 +948,12 @@ export class RumbleV4Renderer {
     this.statsState.initialArchitectureMs += performance.now() - start;
   }
 
-  private attachArchitecture(detail: ArchitecturalDetail): void {
+  private attachArchitecture(detail: ArchitecturalDetail, encoded?: SparseVolume): void {
     const { volume, origin } = detail;
     let geometry = this.geometry.get(volume);
     if (!geometry) {
       const bricks = partitionIntoBricks(volume).map((cells) => ({ meshId: this.nextMeshId++, quads: 0, cells }));
-      geometry = this.createGeometry(volume, bricks);
+      geometry = this.createGeometry(volume, bricks, encoded);
       geometry.solidVoxels = volume.solidCount;
       for (const brick of bricks) this.uploadBatch(brick, meshBrick(volume, brick.cells));
     }
@@ -958,11 +1021,12 @@ export class RumbleV4Renderer {
   private refreshArchitecture(volume: VoxelVolume): void {
     const geometry = this.geometry.get(volume);
     if (geometry?.solidVoxels === undefined) return;
-    const mirror = this.heap.subarray(geometry.heapOffset, geometry.heapOffset + geometry.heapBytes);
+    // The first edit decodes the GPU's cells once; later edits compare against that dense copy.
+    const mirror = (geometry.mirror ??= decodeSparseVolume(this.heap.subarray(geometry.heapOffset, geometry.heapOffset + geometry.heapWords), volume));
     const change = findVolumeChange(volume, mirror);
     if (!change) return;
     mirror.set(volume.data.subarray(change.first, change.end), change.first);
-    this.markHeapDirty(geometry.heapOffset + change.first, geometry.heapOffset + change.end);
+    this.writeBricks(volume, geometry, change.box);
     geometry.solidVoxels += change.solidDelta;
     for (const batch of geometry.batches) {
       if (reachesBrick(change.box, batch.cells!)) this.uploadBatch(batch, meshBrick(volume, batch.cells!));
@@ -1502,8 +1566,9 @@ export class RumbleV4Renderer {
     this.frame[FRAME.frameInfo + 1] = row;
     this.frame.set(this.bins.minimum, FRAME.entityMin);
     this.frame.set(this.bins.maximum, FRAME.entityMax);
-    if (this.heapReallocated) this.backend.uploadEntityHeap(this.heap, 0, this.heap.length, true);
-    else for (const [start, end] of this.heapDirty) this.backend.uploadEntityHeap(this.heap, start, end, false);
+    const heapBytes = new Uint8Array(this.heap.buffer);
+    if (this.heapReallocated) this.backend.uploadEntityHeap(heapBytes, 0, heapBytes.length, true);
+    else for (const [start, end] of this.heapDirty) this.backend.uploadEntityHeap(heapBytes, start * 4, end * 4, false);
     this.heapDirty.length = 0;
     this.heapReallocated = false;
     // Debris
@@ -1587,12 +1652,13 @@ export class RumbleV4Renderer {
   }
 
   stats(): RendererStats {
-    let fineVoxels = 0, fineQuads = 0;
+    let fineVoxels = 0, fineQuads = 0, fineDenseBytes = 0;
     const fineGeometry = new Set<SharedGeometry>();
     for (const id of this.architecture.values()) {
-      const { geometry } = this.entities.get(id)!;
+      const { geometry, volume } = this.entities.get(id)!;
       fineVoxels += geometry.solidVoxels!;
       for (const batch of geometry.batches) fineQuads += batch.quads;
+      if (!fineGeometry.has(geometry)) fineDenseBytes += volume.data.length;
       fineGeometry.add(geometry);
     }
     return {
@@ -1630,7 +1696,10 @@ export class RumbleV4Renderer {
       fineQuads,
       initialArchitectureMs: this.statsState.initialArchitectureMs,
       fineTemplates: fineGeometry.size,
-      fineHeapBytes: [...fineGeometry].reduce((total, geometry) => total + geometry.heapBytes, 0),
+      fineHeapBytes: [...fineGeometry].reduce((total, geometry) => total + geometry.heapWords * 4, 0),
+      fineDenseBytes,
+      entityHeapBytes: this.heapUsed * 4,
+      entityHeapCapacityBytes: this.heap.byteLength,
       fineCulled: this.statsState.fineCulled,
       entityQuadsDrawn: this.statsState.entityQuadsDrawn,
       entityQuadsSkipped: this.statsState.entityQuadsSkipped,

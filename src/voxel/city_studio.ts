@@ -1,4 +1,4 @@
-import type { ArchitecturalDetail, ArchitecturalKind, QuarterTurns } from './architectural_detail';
+import { yieldFilledCells, type ArchitecturalDetail, type ArchitecturalKind, type QuarterTurns } from './architectural_detail';
 import { CityBuilder, air, black, brick, cream, glass, iron, oak, slate, smoked, steel, stone, tile, walnut } from './city_construction';
 import { masonry } from './city_blocks';
 import { planter, table } from './city_furniture';
@@ -65,6 +65,7 @@ function place(b: CityBuilder, kind: ArchitecturalKind, x: number, y: number, z:
   if (options.cullDistanceM !== undefined) detail.cullDistanceM = options.cullDistanceM;
   if (options.shared) detail.shared = true;
   b.world.architecturalDetails.push(detail);
+  return detail;
 }
 
 // ------------------------------------------------------------------------------------- stairs
@@ -131,6 +132,18 @@ export function lowerHall(b: CityBuilder) {
 
 // ------------------------------------------------------------------------------------- skybridges
 
+/** The Garden Bridge detail of each city under construction, for `landGardenBridge`. */
+const gardenBridges = new WeakMap<CityBuilder, ArchitecturalDetail>();
+
+/**
+ * The Garden Bridge's north end runs into the Bell Hall's south front, which is built after the
+ * studio. Call once the hall stands: the bridge gives up the cells the hall's fine front fills.
+ */
+export function landGardenBridge(b: CityBuilder) {
+  const bridge = gardenBridges.get(b);
+  if (bridge) yieldFilledCells(bridge, b.world.architecturalDetails);
+}
+
 /**
  * Replace the 20 cm studio links built by `crossings` with thin cores inside fine assemblies. Runs
  * after `crossings`, which builds every link in the city.
@@ -141,7 +154,7 @@ function refitLinks(b: CityBuilder) {
   b.box(93.4, G.baseY, 102, 98.6, 15.4, 122, air);
   b.box(94, G.deckTopM - G.deckDepthM, 102, 98, G.deckTopM, 122, oak);
   for (const side of [94, 98 - G.planterM]) b.box(side, G.deckTopM, 102, side + G.planterM, G.deckTopM + G.planterHeightM, 122, oak);
-  place(b, 'district', 94 - G.marginM, G.baseY, 102, gardenBridgeTemplate(20, 4), { turns: 3 });
+  gardenBridges.set(b, place(b, 'district', 94 - G.marginM, G.baseY, 102, gardenBridgeTemplate(20, 4), { turns: 3 }));
   // Glazed links from the library and to the fish hall: a 20 cm deck stepped under the smooth fine floor.
   const glazed: Array<[SkybridgeSpecification, number, number]> = [
     [{ lengthM: 20, widthM: 4, startTopM: 15.2, endTopM: 13.2 }, 58, 146],

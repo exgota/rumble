@@ -150,6 +150,11 @@ async function timePoses(page) {
         entities: stats.entities,
         entitiesOverBudget: stats.entitiesOverBudget,
         fineVolumes: stats.fineVolumes,
+        fineTemplates: stats.fineTemplates,
+        fineHeapBytes: stats.fineHeapBytes,
+        fineDenseBytes: stats.fineDenseBytes,
+        entityHeapBytes: stats.entityHeapBytes,
+        entityHeapCapacityBytes: stats.entityHeapCapacityBytes,
       };
     }
     return out;
@@ -168,6 +173,14 @@ async function measureConfigurations(browser, origin) {
     for (const [name, pose] of Object.entries(poses))
       console.log(`GPU ${key} ${name}: ${pose.gpuMedianMs?.toFixed(2)} ms  ${JSON.stringify(Object.fromEntries(Object.entries(pose.passMs).map(([k, v]) => [k, +v.toFixed(2)])))}`);
     report[key] = { configuration, poses };
+    // Every fine volume is resident from boot; the sparse 4x4x4 brick heap must fit the WebGL2 heap
+    // texture (HEAP_TEXTURE_WIDTH words a row, 4096 rows) with room for copies and islands.
+    const heap = poses.aerial ?? Object.values(poses)[0];
+    const mebibytes = (bytes) => (bytes / 2 ** 20).toFixed(2);
+    check(`${key}: sparse fine heap ${mebibytes(heap.fineHeapBytes)} MiB for ${heap.fineTemplates} templates (${mebibytes(heap.fineDenseBytes)} MiB dense), entity heap ${mebibytes(heap.entityHeapCapacityBytes)} MiB allocated`,
+      heap.fineHeapBytes > 0 && heap.fineHeapBytes < heap.fineDenseBytes / 2 && heap.entityHeapCapacityBytes <= 4096 * 4096 * 4 &&
+        Object.values(poses).every((pose) => pose.entitiesOverBudget === 0),
+      `${Object.values(poses).map((pose) => pose.entities).join('/')} entities, ${Object.values(poses).map((pose) => pose.entitiesOverBudget).join('/')} over budget`);
     if (!perfOnly) report[key].instancing = await liveInstancing(page, key);
     report[key].pointerLock = await page.evaluate(() => window.blockedPointerLockRequests);
     check(`${key}: no native pointer-lock calls`, report[key].pointerLock === 0);
@@ -488,6 +501,8 @@ async function liveInstancing(page, key) {
   const result = await page.evaluate(async ({ body, templateCount, instanceCount, kinds }) => {
     const { VoxelVolume } = await import('/src/voxel/sculpt.ts');
     const { copyOnWriteStatistics, detailBounds } = await import('/src/voxel/architectural_detail.ts');
+    const { sparseVolumeWords } = await import('/src/render/v4/sparse_bricks.ts');
+    const heapBytes = (volume) => sparseVolumeWords(volume) * 4;
     const { streetElevationAt } = await import('/src/sim/v4/terrain.ts');
     const { point } = await import('/src/voxel/city_survey.ts');
     const { WORLD_ORIGIN } = await import('/src/voxel/world.ts');
@@ -586,12 +601,12 @@ async function liveInstancing(page, key) {
         entities: loaded.entities, entitiesOverBudget: loaded.entitiesOverBudget, entityQuadsDrawn: loaded.entityQuadsDrawn, entityQuadsSkipped: loaded.entityQuadsSkipped,
       },
       after: { fineVolumes: after.fineVolumes, fineTemplates: after.fineTemplates, fineHeapBytes: after.fineHeapBytes, entitiesOverBudget: after.entitiesOverBudget },
-      templateBytes: templates.reduce((sum, volume) => sum + volume.data.length, 0),
-      targetBytes: template.data.length,
+      templateBytes: templates.reduce((sum, volume) => sum + heapBytes(volume), 0),
+      targetBytes: heapBytes(target.volume),
       targetDistance: distance(target),
       fineRemoved: blast.fineRemoved, copies: copyOnWriteStatistics.copies - copies,
       cityCopies: cityCopied.length, cityCopiesAdded: stillShared.length,
-      cityCopiedBytes: stillShared.reduce((sum, [detail]) => sum + detail.volume.data.length, 0),
+      cityCopiedBytes: stillShared.reduce((sum, [detail]) => sum + heapBytes(detail.volume), 0),
       cityCopiesOwned: cityCopied.every(([detail]) => !detail.shared),
       copied: target.volume !== template && !target.shared, untouched,
       templatesUnchanged: templates.every((volume, n) => fnv(volume.data) === snapshots[n]),
