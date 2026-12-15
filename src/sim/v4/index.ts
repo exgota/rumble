@@ -1,5 +1,5 @@
 /** Public entry of the Rumble v4 simulation. */
-export { V4Simulation, KO_RULES, initializePhysics, type V4RosterEntry, type V4SimulationOptions, type V4InputProvider } from './simulation.ts';
+export { V4Simulation, KO_RULES, initializePhysics, type V4RosterEntry, type V4SimulationOptions, type V4InputProvider, type CityDefinition } from './simulation.ts';
 export { MATCH_RULES, MatchDirector } from './rivals_match.ts';
 export { WEAPON_TUNING, CombatSystem } from './combat_weapons.ts';
 export { BOT_TUNING, DuelBot, type BotIntent } from './botAi.ts';

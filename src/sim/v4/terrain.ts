@@ -27,30 +27,103 @@ const STREET_PROFILE: readonly (readonly [number, number])[] = [
   [80, 19.21], // crest, 2%
 ];
 
+/**
+ * The ground, bay and cable-car track of one city. The procedural slice below is the default; a
+ * city with its own voxel geometry installs its own profile before the simulation is built.
+ */
+export interface TerrainProfile {
+  /** Pristine ground surface (meters), bay floor beyond the seawall. */
+  elevationAt(x: number, z: number): number;
+  /** dY/dZ of that surface. */
+  gradeAt(x: number, z: number): number;
+  seawallZ: number;
+  waterSurfaceY: number;
+  seabedY: number;
+  promenadeY: number;
+  trackCentersX: readonly number[];
+  trackGaugeM: number;
+  trackMinZ: number;
+  trackMaxZ: number;
+}
+
+function profileSegment(z: number) {
+  for (let index = 1; index < STREET_PROFILE.length; index++) {
+    if (z <= STREET_PROFILE[index][0]) return index;
+  }
+  return STREET_PROFILE.length - 1;
+}
+
+const PROCEDURAL_TERRAIN: TerrainProfile = {
+  elevationAt(_x, z) {
+    if (z < this.seawallZ) return this.seabedY;
+    if (z >= STREET_PROFILE[STREET_PROFILE.length - 1][0]) return STREET_PROFILE[STREET_PROFILE.length - 1][1];
+    const index = profileSegment(z);
+    const [z0, y0] = STREET_PROFILE[index - 1];
+    const [z1, y1] = STREET_PROFILE[index];
+    return y0 + ((y1 - y0) * (z - z0)) / (z1 - z0);
+  },
+  gradeAt(_x, z) {
+    if (z < this.seawallZ || z >= STREET_PROFILE[STREET_PROFILE.length - 1][0]) return 0;
+    const index = profileSegment(z);
+    const [z0, y0] = STREET_PROFILE[index - 1];
+    const [z1, y1] = STREET_PROFILE[index];
+    return (y1 - y0) / (z1 - z0);
+  },
+  seawallZ: -98,
+  waterSurfaceY: 0,
+  seabedY: -3.6,
+  promenadeY: 2.6,
+  /** Track centers. The uphill car uses -X, the downhill car +X (right-hand running). */
+  trackCentersX: [-1.8, 1.8],
+  /** 3 ft 6 in historic California Street gauge (see cybercab_sf_measurements.md; SFMTA lists 39 in). */
+  trackGaugeM: 1.0668,
+  trackMinZ: -86,
+  trackMaxZ: 76,
+};
+
 export const CALIFORNIA_STREET_GRADE = 0.18;
-export const BAY_SEAWALL_Z = -98;
-export const BAY_WATER_SURFACE_Y = 0;
-export const BAY_SEABED_Y = -3.6;
-export const PROMENADE_ELEVATION_Y = 2.6;
 export const ROADWAY_HALF_WIDTH_M = 8.4;
 export const SIDEWALK_OUTER_HALF_WIDTH_M = 11.6;
-/** Track centers. The uphill car uses -X, the downhill car +X (right-hand running). */
-export const CABLE_CAR_TRACK_CENTERS_X: readonly number[] = [-1.8, 1.8];
-/** 3 ft 6 in historic California Street gauge (see cybercab_sf_measurements.md; SFMTA lists 39 in). */
-export const CABLE_CAR_TRACK_GAUGE_M = 1.0668;
 export const RAIL_HEAD_HALF_WIDTH_M = 0.1;
-export const TRACK_MIN_Z = -86;
-export const TRACK_MAX_Z = 76;
 export const RAIL_SEGMENT_LENGTH_M = 1;
-export const RAIL_SEGMENTS_PER_RAIL = Math.ceil((TRACK_MAX_Z - TRACK_MIN_Z) / RAIL_SEGMENT_LENGTH_M);
 export const RAIL_LINE_COUNT = 4;
 export const TRAFFIC_LANE_OFFSET_X = 5;
 
+// Live bindings: `installTerrainProfile` reassigns these for the city being simulated.
+let terrain = PROCEDURAL_TERRAIN;
+export let BAY_SEAWALL_Z = terrain.seawallZ;
+export let BAY_WATER_SURFACE_Y = terrain.waterSurfaceY;
+export let BAY_SEABED_Y = terrain.seabedY;
+export let PROMENADE_ELEVATION_Y = terrain.promenadeY;
+export let CABLE_CAR_TRACK_CENTERS_X: readonly number[] = terrain.trackCentersX;
+export let CABLE_CAR_TRACK_GAUGE_M = terrain.trackGaugeM;
+export let TRACK_MIN_Z = terrain.trackMinZ;
+export let TRACK_MAX_Z = terrain.trackMaxZ;
+export let RAIL_SEGMENTS_PER_RAIL = 0;
 /** Rail centerlines: [track 0 west rail, track 0 east rail, track 1 west rail, track 1 east rail]. */
-export const RAIL_LINES_X: readonly number[] = CABLE_CAR_TRACK_CENTERS_X.flatMap((center) => [
-  center - CABLE_CAR_TRACK_GAUGE_M / 2,
-  center + CABLE_CAR_TRACK_GAUGE_M / 2,
-]);
+export let RAIL_LINES_X: readonly number[] = [];
+
+/**
+ * Select the ground for the next simulation; with no argument, the procedural slice. The profile is
+ * module state, so only one city can be simulated at a time in a page or process.
+ */
+export function installTerrainProfile(profile: TerrainProfile = PROCEDURAL_TERRAIN) {
+  terrain = profile;
+  BAY_SEAWALL_Z = profile.seawallZ;
+  BAY_WATER_SURFACE_Y = profile.waterSurfaceY;
+  BAY_SEABED_Y = profile.seabedY;
+  PROMENADE_ELEVATION_Y = profile.promenadeY;
+  CABLE_CAR_TRACK_CENTERS_X = profile.trackCentersX;
+  CABLE_CAR_TRACK_GAUGE_M = profile.trackGaugeM;
+  TRACK_MIN_Z = profile.trackMinZ;
+  TRACK_MAX_Z = profile.trackMaxZ;
+  RAIL_SEGMENTS_PER_RAIL = Math.ceil((TRACK_MAX_Z - TRACK_MIN_Z) / RAIL_SEGMENT_LENGTH_M);
+  RAIL_LINES_X = CABLE_CAR_TRACK_CENTERS_X.flatMap((center) => [
+    center - CABLE_CAR_TRACK_GAUGE_M / 2,
+    center + CABLE_CAR_TRACK_GAUGE_M / 2,
+  ]);
+}
+installTerrainProfile();
 
 export type CityDistrict =
   | 'crest'
@@ -75,21 +148,9 @@ export function districtAt(z: number): CityDistrict {
   return 'crest';
 }
 
-function profileSegment(z: number) {
-  for (let index = 1; index < STREET_PROFILE.length; index++) {
-    if (z <= STREET_PROFILE[index][0]) return index;
-  }
-  return STREET_PROFILE.length - 1;
-}
-
-/** Pristine street elevation (meters). Bay floor for Z < -98. Deterministic and seed-independent. */
+/** Pristine street elevation (meters). Bay floor beyond the seawall. Deterministic and seed-independent. */
 export function streetElevationAt(x: number, z: number): number {
-  if (z < BAY_SEAWALL_Z) return BAY_SEABED_Y;
-  if (z >= STREET_PROFILE[STREET_PROFILE.length - 1][0]) return STREET_PROFILE[STREET_PROFILE.length - 1][1];
-  const index = profileSegment(z);
-  const [z0, y0] = STREET_PROFILE[index - 1];
-  const [z1, y1] = STREET_PROFILE[index];
-  return y0 + ((y1 - y0) * (z - z0)) / (z1 - z0);
+  return terrain.elevationAt(x, z);
 }
 
 export interface StreetSlope {
@@ -105,13 +166,7 @@ export interface StreetSlope {
 
 /** Pristine slope of the street surface at (x, z). */
 export function streetSlopeAt(x: number, z: number): StreetSlope {
-  let dYdZ = 0;
-  if (z >= BAY_SEAWALL_Z && z < STREET_PROFILE[STREET_PROFILE.length - 1][0]) {
-    const index = profileSegment(z);
-    const [z0, y0] = STREET_PROFILE[index - 1];
-    const [z1, y1] = STREET_PROFILE[index];
-    dYdZ = (y1 - y0) / (z1 - z0);
-  }
+  const dYdZ = terrain.gradeAt(x, z);
   const inverse = 1 / Math.sqrt(1 + dYdZ * dYdZ);
   return {
     dYdX: 0,
@@ -148,7 +203,7 @@ export function isOnRailTrack(x: number, z: number): boolean {
   return railTrackAt(x, z) !== null;
 }
 
-/** True over open bay water beyond the Embarcadero seawall. Water surface is y = 0. */
+/** True over open bay water beyond the Embarcadero seawall. */
 export function isBayWater(x: number, z: number): boolean {
   return (
     z < BAY_SEAWALL_Z &&

@@ -44,7 +44,7 @@ import {
   GRID_DIM_Y,
   GRID_DIM_Z,
   MATERIAL_PROPERTIES,
-  StructureGenerator,
+  StructureSource,
   VoxelField,
   chunkKeyLabel,
   chunkKeyOf,
@@ -234,7 +234,7 @@ export class FractureSystem {
 
   constructor(
     readonly world: R.World,
-    readonly generator: StructureGenerator,
+    readonly generator: StructureSource,
     readonly field: VoxelField,
     readonly craters: CraterField,
     readonly registry: ColliderRegistry,
@@ -265,7 +265,7 @@ export class FractureSystem {
   /** One fixed cuboid per intact member so debris, vehicles and dummies land on buildings. */
   createStaticColliders() {
     for (const member of this.generator.members) {
-      const box = member.box;
+      const box = member.colliderBox ?? member.box;
       const hx = ((box[3] - box[0]) * VOXEL_SIZE_M) / 2,
         hy = ((box[4] - box[1]) * VOXEL_SIZE_M) / 2,
         hz = ((box[5] - box[2]) * VOXEL_SIZE_M) / 2;
@@ -425,6 +425,7 @@ export class FractureSystem {
         if (this.breakRail(x, z, depth, instigator)) railBroken = true;
       });
     }
+    this.field.afterCarve(op);
     const detachedIslands = this.evaluateTouched(touched, op.center, op.strength, cause, instigator);
     const result: VoxelCarveResult = {
       voxelsRemoved: removedCount,
@@ -484,6 +485,7 @@ export class FractureSystem {
         if (this.breakRail(x, z, depth, instigator)) railBroken = true;
       });
     }
+    this.field.afterCarve(op);
     const center: Vec3 = [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2, (start[2] + end[2]) / 2];
     const detachedIslands = this.evaluateTouched(touched, center, 1.5, cause, instigator);
     const result: VoxelCarveResult = {

@@ -346,6 +346,7 @@ export class CombatSystem {
     player.winchAnchor = null;
     player.c4HoldTicks = 0;
     player.c4HoldSpent = false;
+    player.c4DetonateIntent = false;
     for (let i = this.cables.length - 1; i >= 0; i--) {
       const cable = this.cables[i];
       if (cable.owner === index || (cable.a.type === 'player' && cable.a.playerIndex === index) || (cable.b.type === 'player' && cable.b.playerIndex === index)) this.cables.splice(i, 1);
@@ -370,6 +371,7 @@ export class CombatSystem {
       this.dropProp(player);
       player.c4HoldTicks = 0;
       player.c4HoldSpent = false;
+      player.c4DetonateIntent = false;
       return;
     }
     // G works with either mouse button held and never touches the weapon.
@@ -1176,7 +1178,7 @@ export class CombatSystem {
     const pairs = this.portalPairs();
     if (pairs.length === 0) return;
     const until = host.tick + ticksFor(WEAPON_TUNING.portal.creditSec);
-    const visit = (key: string, position: Vec3, previous: Vec3, body: R.RigidBody, id: number, credit: (owner: number) => void) => {
+    const visit = (key: string, position: Vec3, previous: Vec3, body: R.RigidBody, id: number, snap: (target: Vec3) => void, credit: (owner: number) => void) => {
       for (const { owner, entry, exit } of pairs) {
         const s0 = dotVec3(subtractVec3(previous, entry.center), entry.normal);
         const s1 = dotVec3(subtractVec3(position, entry.center), entry.normal);
@@ -1189,6 +1191,8 @@ export class CombatSystem {
         const target = addScaledVec3(exit.center, exit.normal, 2.2);
         body.setTranslation({ x: target[0], y: target[1], z: target[2] }, true);
         body.setLinvel({ x: mapped.velocity[0], y: mapped.velocity[1], z: mapped.velocity[2] }, true);
+        // Both ends of the interpolation pair move together, so renderers never blend across the opening.
+        snap(target);
         credit(owner);
         this.noteTraversal('body', id, owner, mapped.speedIn, mapped.speedOut);
         return;
@@ -1196,14 +1200,22 @@ export class CombatSystem {
     };
     for (const island of host.fracture.islands) {
       if (island.settled || island.desc.massKg > 5000) continue;
-      visit(thrownKey('island', island.islandId), island.position, island.previousPosition, island.body, island.islandId, (owner) => {
+      const snap = (target: Vec3) => {
+        island.position = copyVec3(target);
+        island.previousPosition = copyVec3(target);
+      };
+      visit(thrownKey('island', island.islandId), island.position, island.previousPosition, island.body, island.islandId, snap, (owner) => {
         island.creditPlayer = owner;
         island.creditUntilTick = until;
       });
     }
     for (const cab of host.traffic.cabs) {
       if (cab.mode !== 'wrecked') continue;
-      visit(thrownKey('cybercab', cab.id), cab.position, cab.previousPosition, cab.body, cab.id, (owner) => {
+      const snap = (target: Vec3) => {
+        cab.position = copyVec3(target);
+        cab.previousPosition = copyVec3(target);
+      };
+      visit(thrownKey('cybercab', cab.id), cab.position, cab.previousPosition, cab.body, cab.id, snap, (owner) => {
         cab.creditPlayer = owner;
         cab.creditUntilTick = until;
       });
@@ -1658,18 +1670,24 @@ export class CombatSystem {
   }
 
   private updateBreachCharge(player: V4PlayerRuntime, input: V4PlayerInput) {
+    const holdTicks = ticksFor(WEAPON_TUNING.breachCharge.holdSec);
     if (input.breachCharge) {
+      // Decided at the press. With a charge already out, a long hold detonates and never throws.
+      // With none out, holding only aims the throw.
+      if (player.c4HoldTicks === 0) player.c4DetonateIntent = this.charges.some((charge) => charge.owner === player.index);
       player.c4HoldTicks++;
-      // A hold never throws a charge, armed ones or not.
-      if (!player.c4HoldSpent && player.c4HoldTicks >= ticksFor(WEAPON_TUNING.breachCharge.holdSec)) {
+      const armed = this.charges.some((charge) => charge.owner === player.index && charge.armed);
+      if (player.c4DetonateIntent && !player.c4HoldSpent && armed && player.c4HoldTicks >= holdTicks) {
         player.c4HoldSpent = true;
         this.detonateCharges(player);
       }
       return;
     }
-    if (player.c4HoldTicks > 0 && !player.c4HoldSpent) this.throwCharge(player);
+    const detonateHold = player.c4DetonateIntent && player.c4HoldTicks >= holdTicks;
+    if (player.c4HoldTicks > 0 && !player.c4HoldSpent && !detonateHold) this.throwCharge(player);
     player.c4HoldTicks = 0;
     player.c4HoldSpent = false;
+    player.c4DetonateIntent = false;
   }
 
   private throwCharge(player: V4PlayerRuntime) {

@@ -23,6 +23,8 @@ import { CHUNK_COUNT, CHUNKS_X, CHUNKS_Y, CHUNKS_Z } from '../../voxel/world';
 import { SLOT_MASK_OFFSET, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
 import { WORDS_PER_QUAD, regionOfChunk, type WorldMeshCache } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
+import { WebGl2Meshes } from './mesh_webgl2';
+import type { MeshTextureSource } from './mesh_webgpu';
 import { FRAME_FLOATS, HEAP_TEXTURE_WIDTH, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
 import { buildDistantDistrict } from './district';
 import { MAX_LEAF_CUBES } from './canopy';
@@ -77,6 +79,7 @@ const SAMPLER_UNITS: Record<string, number> = {
   uReflPrev: 11,
   uDistPrev: 12,
   uShadowMap: 13,
+  uMeshShadow: 12,
   uSkyline: 14,
   uEntityBins: 15,
   uMotion: 8,
@@ -165,6 +168,7 @@ export class WebGl2Backend implements RenderBackend {
   private readonly options: GlslOptions;
   private readonly floatTargets: boolean;
   private readonly programs: Record<ProgramName, Program>;
+  private readonly meshes: WebGl2Meshes;
   private targets: Targets | null = null;
   private readonly frameUbo: WebGLBuffer;
   private readonly paletteUbo: WebGLBuffer;
@@ -249,6 +253,7 @@ export class WebGl2Backend implements RenderBackend {
     gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
 
     this.programs = this.createPrograms();
+    this.meshes = new WebGl2Meshes(gl, this.options);
 
     this.frameUbo = this.createBuffer(gl.UNIFORM_BUFFER, Math.ceil((FRAME_FLOATS * 4) / 16) * 16, gl.DYNAMIC_DRAW);
     this.paletteUbo = this.createBuffer(gl.UNIFORM_BUFFER, PALETTE_BYTES, gl.DYNAMIC_DRAW);
@@ -795,6 +800,18 @@ export class WebGl2Backend implements RenderBackend {
     gl.bindTexture(target, texture);
   }
 
+  uploadTriangleMesh(id: number, vertices: Float32Array, indices: Uint32Array): void {
+    this.meshes.upload(id, vertices, indices);
+  }
+
+  releaseTriangleMesh(id: number): void {
+    this.meshes.release(id);
+  }
+
+  uploadTexture(id: number, source: MeshTextureSource): void {
+    this.meshes.uploadTexture(id, source);
+  }
+
   private use(name: ProgramName): Program {
     const program = this.programs[name];
     this.gl.useProgram(program.program);
@@ -977,6 +994,15 @@ export class WebGl2Backend implements RenderBackend {
       this.use('wire');
       gl.drawArrays(gl.TRIANGLES, 0, this.wireVertexCount);
     }
+    if (s.meshDraws.length) {
+      this.meshes.drawGbuffer(s.meshDraws, s.meshInstances);
+      if (s.meshDraws.some((draw) => draw.castsShadow)) {
+        this.meshes.drawShadow(s.meshDraws, s.meshInstances);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, t.gbufferFbo);
+        gl.viewport(0, 0, t.width, t.height);
+        gl.depthFunc(gl.GREATER);
+      }
+    }
     if (debug) this.checkErrors('gbuffer');
 
     if (s.redrawCasters) {
@@ -1034,6 +1060,7 @@ export class WebGl2Backend implements RenderBackend {
     if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
     beginPass('direct');
     this.bindTexture(SAMPLER_UNITS.uShadowMap, gl.TEXTURE_2D, this.shadowMap);
+    this.bindTexture(SAMPLER_UNITS.uMeshShadow, gl.TEXTURE_2D, this.meshes.shadow);
     this.bindTexture(SAMPLER_UNITS.uDepth, gl.TEXTURE_2D, t.depth);
     this.bindTexture(SAMPLER_UNITS.uNormal, gl.TEXTURE_2D, t.normal);
     this.bindTexture(SAMPLER_UNITS.uMaterial, gl.TEXTURE_2D, t.material);

@@ -111,6 +111,8 @@ layout(std140) uniform FrameBlock {
   vec4 sunFootprint;
   vec4 tracks;
   vec4 smokeCarves[${C.maxSmokeCarves * 2}];
+  mat4 meshShadowViewProj;
+  vec4 meshShadowInfo;
 } frame;
 
 layout(std140) uniform PaletteBlock {

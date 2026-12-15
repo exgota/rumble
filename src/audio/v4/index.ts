@@ -39,13 +39,17 @@ function master(context: BaseAudioContext) {
   limiter.curve = curve;
   const input = context.createGain();
   input.gain.value = 1 / 3;
-  compressor.connect(input).connect(limiter).connect(context.destination);
+  // The player's volume sits after the limiter, so it never changes the mix itself.
+  const level = context.createGain();
+  compressor.connect(input).connect(limiter).connect(level).connect(context.destination);
   return {
     compressor,
+    level,
     disconnect() {
       compressor.disconnect();
       input.disconnect();
       limiter.disconnect();
+      level.disconnect();
     },
   };
 }
@@ -69,6 +73,11 @@ export class CinemaAudio {
     this.output = master(context);
     this.world = context.createGain();
     this.world.connect(this.output.compressor);
+  }
+
+  /** Master volume, 0..1. */
+  setVolume(volume: number) {
+    this.output.level.gain.value = Math.max(0, Math.min(1, volume));
   }
 
   /** Optional prewarm during loading. Sources are cached even across match resets. */

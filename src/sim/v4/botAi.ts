@@ -12,7 +12,7 @@ import { APEX_TUNING, bodyCenter, eyePosition, horizontalSpeed } from './apex_mo
 import { WEAPON_TUNING, ticksFor, type Projectile } from './combat_weapons.ts';
 import { hashUnit3, type StateHasher } from './deterministic_random.ts';
 import { NEUTRAL_INPUT, type C4Charge, type V4PlayerInput, type V4PlayerRuntime } from './simulation_types.ts';
-import { voxelCenterX, voxelCenterY, voxelCenterZ, type StructureGenerator, type VoxelField } from './voxel_field.ts';
+import { voxelCenterX, voxelCenterY, voxelCenterZ, type StructureSource, type VoxelField } from './voxel_field.ts';
 import { addScaledVec3, angleDifference, clamp, copyVec3, distanceVec3, dotVec3, forwardFlat, lengthVec3, normalizeVec3, rightFlat, scaleVec3, subtractVec3, viewDirection } from './vector_math.ts';
 
 export const BOT_TUNING = {
@@ -51,7 +51,7 @@ export interface BotWorld {
   readonly match: { readonly phase: V4MatchPhase; readonly scores: [number, number] };
   readonly combat: { readonly projectiles: readonly Projectile[]; readonly charges: readonly C4Charge[] };
   readonly field: VoxelField;
-  readonly generator: StructureGenerator;
+  readonly generator: StructureSource;
   readonly fracture: { collapseWarnings(): { memberId: number; position: Vec3; dropTick: number }[] };
   groundHeightAt(x: number, z: number): number;
   isEnemy(a: number, b: number): boolean;

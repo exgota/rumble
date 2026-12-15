@@ -23,6 +23,7 @@ import { WorldGeometry, sunHorizonShader } from './visibility';
 import { WORDS_PER_QUAD, type WorldMeshCache } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
 import { FRAME_FLOATS, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
+import { WebGpuMeshes, type MeshTextureSource } from './mesh_webgpu';
 import { compositeShader, directShader, gbufferShader, indirectShader, postShader, shadowMapShader } from './wgsl';
 
 const QUADS_PER_BATCH = 1 << 14;
@@ -62,7 +63,7 @@ interface Targets {
 export class WebGpuBackend implements RenderBackend {
   readonly kind = 'webgpu' as const;
   description = 'webgpu';
-  private readonly context: GPUCanvasContext;
+  private context!: GPUCanvasContext;
   private readonly format: GPUTextureFormat;
   private targets!: Targets;
   private frameBuffer: GPUBuffer;
@@ -114,6 +115,7 @@ export class WebGpuBackend implements RenderBackend {
     temporal: [GPUBindGroup, GPUBindGroup];
     post: [GPUBindGroup, GPUBindGroup];
   };
+  private readonly meshes: WebGpuMeshes;
   private staticShadow: GPUTexture;
   private shadowMap: GPUTexture;
   private readonly linearSampler: GPUSampler;
@@ -143,30 +145,31 @@ export class WebGpuBackend implements RenderBackend {
         maxStorageBuffersPerShaderStage: Math.min(adapter.limits.maxStorageBuffersPerShaderStage, 8),
       },
     });
-    const context = canvas.getContext('webgpu');
-    if (!context) return null;
     const info = (adapter as GPUAdapter & { info?: GPUAdapterInfo }).info;
     device.addEventListener('uncapturederror', (event) => console.error(`[webgpu] ${(event as GPUUncapturedErrorEvent).error.message}`));
     void device.lost.then((lost) => {
       if (lost.reason !== 'destroyed') console.error(`[webgpu] device lost: ${lost.message}`);
     });
     device.pushErrorScope('validation');
-    const backend = new WebGpuBackend(device, context, wantTimestamps, settings);
+    const backend = new WebGpuBackend(device, wantTimestamps, settings);
     const error = await device.popErrorScope();
     if (error) throw new Error(`WebGPU pipeline validation failed: ${error.message}`);
+    // A canvas keeps the first kind of context it hands out, so claim it only once every pipeline
+    // is known good. Until then WebGL2 can still take it over.
+    const context = canvas.getContext('webgpu');
+    if (!context) return null;
+    context.configure({ device, format: backend.format, alphaMode: 'opaque' });
+    backend.context = context;
     backend.description = `webgpu (${info?.vendor ?? 'unknown'} ${info?.architecture ?? ''})`.trim();
     return backend;
   }
 
   private constructor(
     private readonly device: GPUDevice,
-    context: GPUCanvasContext,
     timestamps: boolean,
     private readonly settings: QualitySettings,
   ) {
-    this.context = context;
     this.format = navigator.gpu.getPreferredCanvasFormat();
-    context.configure({ device, format: this.format, alphaMode: 'opaque' });
     const d = device;
     this.frameBuffer = d.createBuffer({ size: Math.ceil((FRAME_FLOATS * 4) / 16) * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.paletteBuffer = d.createBuffer({ size: 192 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
@@ -212,6 +215,12 @@ export class WebGpuBackend implements RenderBackend {
     this.noiseSampler = d.createSampler({ minFilter: 'linear', magFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', addressModeW: 'repeat' });
     this.atmosphere = new Atmosphere(d, this.frameBuffer, this.linearSampler, this.shadowMap, this.shadowSampler);
     this.createLayoutsAndPipelines();
+    this.meshes = new WebGpuMeshes(
+      d,
+      this.frameBuffer,
+      [{ format: 'rgba8unorm' }, { format: 'rgba16float' }, { format: 'rgba8unorm' }, { format: 'rgba16float' }],
+      { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
+    );
     this.geometry = new WorldGeometry(d, this.bgl.g0, this.bgl.world, this.indexBuffer);
     this.irradiance = new IrradianceCache(d);
   }
@@ -248,7 +257,7 @@ export class WebGpuBackend implements RenderBackend {
       visibility: GPUShaderStage.COMPUTE,
       storageTexture: { access: 'write-only', format },
     });
-    this.bgl.direct = d.createBindGroupLayout({ entries: [tex(0, 'depth'), tex(1), store(2, 'rgba8unorm'), tex(3), tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }] });
+    this.bgl.direct = d.createBindGroupLayout({ entries: [tex(0, 'depth'), tex(1), store(2, 'rgba8unorm'), tex(3), tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }, tex(12, 'depth')] });
     this.bgl.indirect = d.createBindGroupLayout({
       entries: [tex(0, 'depth'), tex(1), tex(4), tex(6), store(7, 'rgba16float'), store(9, 'r32float'),
         tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }],
@@ -505,6 +514,7 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 3, resource: v(t.material) },
         { binding: 10, resource: v(this.shadowMap) },
         { binding: 11, resource: this.shadowSampler },
+        { binding: 12, resource: v(this.meshes.shadow) },
       ],
     });
     const indirect = [0, 1].map((p) =>
@@ -621,6 +631,18 @@ export class WebGpuBackend implements RenderBackend {
     this.geometry.upload(meshes, changed);
   }
 
+  uploadTriangleMesh(id: number, vertices: Float32Array, indices: Uint32Array): void {
+    this.meshes.upload(id, vertices, indices);
+  }
+
+  releaseTriangleMesh(id: number): void {
+    this.meshes.release(id);
+  }
+
+  uploadTexture(id: number, source: MeshTextureSource): void {
+    this.meshes.uploadTexture(id, source);
+  }
+
   setEntityMesh(meshId: number, words: Uint32Array): void {
     this.uploadMesh(this.entityMeshes, meshId, words);
   }
@@ -704,6 +726,7 @@ export class WebGpuBackend implements RenderBackend {
       d.queue.writeBuffer(this.debrisInput, 0, src(s.debris), 0, s.debrisCount * DEBRIS_FLOATS);
     }
     if (s.canopy?.length) d.queue.writeBuffer(this.leafBuffer, 0, src(s.canopy));
+    this.meshes.writeInstances(s.meshInstances, s.meshInstanceCount);
     let enc = d.createCommandEncoder({ label: 'rumble-v4-frame' });
     const passes: GPUCommandBuffer[] = [];
     const endPass = (pass: GPURenderPassEncoder | GPUComputePassEncoder) => {
@@ -812,6 +835,15 @@ export class WebGpuBackend implements RenderBackend {
       endPass(overlay);
     }
 
+    if (s.meshDraws.some((draw) => draw.castsShadow)) {
+      const meshShadow = enc.beginRenderPass({
+        label: 'sun-shadow-meshes', timestampWrites: timestamps('sun-shadow-meshes'), colorAttachments: [],
+        depthStencilAttachment: { view: this.meshes.shadow.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'store' },
+      });
+      this.meshes.drawShadow(meshShadow, s.meshDraws);
+      endPass(meshShadow);
+    }
+
     endPass(this.geometry.dispatch(enc, this.group0, depthReady ? 'cameraCull' : 'frustumCull', timestamps('chunk-cull')));
     this.geometry.validOccluders = true;
     // ---- G-buffer ----
@@ -859,6 +891,7 @@ export class WebGpuBackend implements RenderBackend {
       gpass.setVertexBuffer(0, this.wireBuffer);
       gpass.draw(this.wireVertexCount);
     }
+    if (s.meshDraws.length) this.meshes.drawGbuffer(gpass, s.meshDraws);
     endPass(gpass);
 
     this.atmosphere.encode(s.frame, p, (label) => enc.beginComputePass({ label, timestampWrites: timestamps(label) }), endPass);

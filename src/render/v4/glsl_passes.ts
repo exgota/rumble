@@ -807,6 +807,71 @@ void main() {
 `;
 }
 
+/** Smooth triangle meshes (dummies, props, viewmodels) written into the voxel G-buffer. */
+export function meshVertexShader(o: GlslOptions): string {
+  return /* glsl */ `${glslHeader(o)}${GLSL_FRAME}
+layout(location = 0) in vec3 aPosition;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUv;
+layout(location = 3) in vec3 aColor;
+uniform mat4 uModel;
+uniform mat4 uPreviousModel;
+uniform mat4 uNormalModel;
+out vec3 vNormal;
+out vec2 vUv;
+out vec3 vColor;
+out vec4 vPreviousClip;
+void main() {
+  gl_Position = frame.viewProj * (uModel * vec4(aPosition, 1.0));
+  vNormal = (uNormalModel * vec4(aNormal, 0.0)).xyz;
+  vUv = aUv;
+  vColor = aColor;
+  vPreviousClip = frame.prevViewProj * (uPreviousModel * vec4(aPosition, 1.0));
+}
+`;
+}
+
+export function meshFragmentShader(o: GlslOptions): string {
+  return /* glsl */ `${glslHeader(o)}${GLSL_FRAME}
+layout(location = 0) out vec4 oAlbedo;
+layout(location = 1) out vec4 oNormal;
+layout(location = 2) out vec4 oMaterial;
+layout(location = 3) out vec4 oMotion;
+in vec3 vNormal;
+in vec2 vUv;
+in vec3 vColor;
+in vec4 vPreviousClip;
+uniform highp sampler2D uMeshAlbedo;
+uniform vec4 uColor;
+uniform vec4 uSurface;
+void main() {
+  vec3 texel = texture(uMeshAlbedo, vUv).rgb;
+  if (uColor.a < 1.0) {
+    float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy + vec2(5.588 * mod(frame.frameInfo.x, 64.0)), vec2(0.06711056, 0.00583715))));
+    if (noise >= uColor.a) discard;
+  }
+  vec3 albedo = uColor.rgb * vColor * (uSurface.w > 0.5 ? texel : vec3(1.0));
+  vec3 normal = normalize(vNormal) * (gl_FrontFacing ? 1.0 : -1.0);
+  oAlbedo = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), 1.0);
+  oNormal = vec4(normal, 16.0 + clamp(uSurface.z, 0.0, 15.0));
+  oMaterial = vec4(39.0 / 255.0, uSurface.x, uSurface.y, 0.0);
+  vec2 previousUv = vPreviousClip.xy / max(1e-5, vPreviousClip.w) * 0.5 + 0.5 - frame.jitter.zw * vec2(1.0, -1.0);
+  vec2 currentUv = gl_FragCoord.xy * frame.resolution.zw - frame.jitter.xy * vec2(1.0, -1.0);
+  oMotion = vec4(previousUv - currentUv, vPreviousClip.w, 1.0);
+}
+`;
+}
+
+export function meshShadowVertexShader(o: GlslOptions): string {
+  return /* glsl */ `${glslHeader(o)}${GLSL_FRAME}
+layout(location = 0) in vec3 aPosition;
+uniform mat4 uModel;
+void main() {
+  gl_Position = frame.meshShadowViewProj * (uModel * vec4(aPosition, 1.0));
+}
+`;
+}
+
 export function shadowVertexShader(o: GlslOptions, entity: boolean): string {
   return /* glsl */ `${glslHeader(o)}${GLSL_FRAME}${DECODE_CORNER}
 layout(location = 0) in uvec2 aPacked;
@@ -839,7 +904,18 @@ export function sunVisibilityShader(o: GlslOptions): string {
 uniform highp sampler2D uDepth;
 uniform highp sampler2D uNormal;
 uniform highp sampler2D uMaterial;
+uniform highp sampler2DShadow uMeshShadow;
 out vec4 oVisibility;
+float meshVisibility(vec3 p, vec3 n) {
+  if (frame.meshShadowInfo.x < 0.5) return 1.0;
+  vec4 c = frame.meshShadowViewProj * vec4(p + n * 0.02, 1.0);
+  if (any(greaterThan(abs(c.xy), vec2(0.999))) || c.z > 1.0) return 1.0;
+  float ref = c.z - 0.0006;
+#if !DEPTH_ZERO_TO_ONE
+  ref = ref * 0.5 + 0.5;
+#endif
+  return textureLod(uMeshShadow, vec3(c.xy * 0.5 + 0.5, ref), 0.0);
+}
 ${PANE_INTERIOR_GLSL}
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
@@ -889,7 +965,7 @@ void main() {
   ref = ref * 0.5 + 0.5;
 #endif
   float lit = textureLod(uShadowMap, vec3(c.xy * 0.5 + 0.5, ref), 0.0);
-  float vis = dot(nw.xyz, frame.sunDir.xyz) > 0.0 ? lit : 0.0;
+  float vis = (dot(nw.xyz, frame.sunDir.xyz) > 0.0 ? lit : 0.0) * meshVisibility(wp, nw.xyz);
   oVisibility = pane ? vec4(vis, paneLight) : vec4(vis);
 }
 `;

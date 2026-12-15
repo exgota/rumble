@@ -7,10 +7,12 @@ const actions = { BLAST: 'LMB', SLIDE: 'C', GRAPPLE: 'RMB', C4: 'G' } as const;
 export type Action = keyof typeof actions;
 export interface ShellEvents {
   // Runs synchronously in the play gesture so the host can unlock its audio context.
-  onPlay?: () => void;
+  onPlay?: (mode: Mode) => void;
   onQueue: (mode: Exclude<Mode, 'SOLO'>, signal: AbortSignal, found: () => void, duel?: string) => void;
   onCancel: () => void;
   onMatch: (match: Match) => void;
+  /** Seconds in the queue before the fallback is offered. Ten when a match server is expected. */
+  fallbackAfterSeconds?: number;
   /** The `?` and sliders icons. The host owns the drawer they open. */
   onControls: () => void;
   onSettings: () => void;
@@ -104,7 +106,7 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
     if (displayedSecond === seconds) return;
     displayedSecond = seconds;
     timer.textContent = `MATCHING ${mode} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-    fallback.hidden = seconds < 10;
+    fallback.hidden = seconds < (events.fallbackAfterSeconds ?? 10);
     fallback.textContent = mode === '2V2' ? 'TRY 1V1' : 'PLAY 1V BOT';
   }
 
@@ -136,7 +138,7 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
   select(mode);
   modes.querySelectorAll('button').forEach((button) => (button.onclick = () => select(button.textContent as Mode)));
   play.onclick = () => {
-    events.onPlay?.();
+    events.onPlay?.(mode);
     begin(mode);
   };
   find('.matching button').onclick = cancel;
@@ -168,6 +170,8 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
   return {
     tick,
     cancel,
+    /** Leave the menu for a match without a click, for launch parameters. */
+    enter,
     get queueing() {
       return !!queue;
     },

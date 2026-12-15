@@ -104,6 +104,8 @@ export function createThrowArc(camera: THREE.Camera) {
       if (next.impact) {
         landing.position.copy(next.impact.point).addScaledVector(next.impact.normal, 0.03);
         landing.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), next.impact.normal);
+        // Keep the ring a marker: a throw into something close would otherwise fill the screen.
+        landing.scale.setScalar(THREE.MathUtils.clamp(next.impact.point.distanceTo(camera.position) / 8, 0.25, 1.4));
       }
       layout();
     },

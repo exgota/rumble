@@ -34,7 +34,7 @@ export function deathCam(host: HTMLElement, events: { onSwap: (picks: WeaponPair
   const drain = find('.drain i');
   const slots = [...root.querySelectorAll<HTMLButtonElement>('.filled .tile')];
   const choices = [...root.querySelectorAll<HTMLButtonElement>('.choices .tile')];
-  let picks: WeaponPair = ['rocket_launcher', 'kinetic_rifle'];
+  let picks: WeaponPair = ['rocket_launcher', 'kinetic_carbine'];
   let editing = 0;
   let duration = 2.5;
   let remaining = 0;

@@ -58,7 +58,7 @@ const builders: Record<WeaponId, () => Model> = {
     tube(breech, brass, 0, 0.004, 0.115, 0.04, 0.066);
     return assemble(body, breech);
   },
-  kinetic_rifle() {
+  kinetic_carbine() {
     const body = new VoxelMesh();
     const breech = new VoxelMesh();
     body.box(gunmetal, 0, 0, 0.02, 0.066, 0.092, 0.25);
@@ -174,6 +174,21 @@ export function createFirstPersonViewmodel() {
   show(current);
 
   return {
+    /** The holder and weapon meshes, for hosts that draw them with their own renderer. */
+    scene,
+    /** Vertical field of view the holder was framed for, in degrees. */
+    fieldOfView: camera.fov,
+    /** The model on screen now; it trails `equipped` until the draw reaches its lowest point. */
+    get shown() {
+      return current;
+    },
+    /** Offset from the rest pose: draw, sway, recoil and reload. */
+    pose() {
+      return {
+        offset: holder.position.clone().sub(rest),
+        rotation: new THREE.Quaternion().setFromEuler(new THREE.Euler(holder.rotation.x, holder.rotation.y - 0.055, holder.rotation.z)),
+      };
+    },
     get equipped() {
       return pending ?? current;
     },

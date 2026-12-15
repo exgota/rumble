@@ -462,8 +462,16 @@
 .rumble-combat.sandbox .slot {
   padding: 0 calc(7 * var(--u));
 }
+.rumble-combat.sandbox .slots {
+  gap: calc(5 * var(--u));
+}
+.rumble-combat.sandbox .slot {
+  gap: calc(3 * var(--u));
+  padding: 0 calc(5 * var(--u));
+  font-size: calc(14 * var(--u));
+}
 .rumble-combat.sandbox .slot svg {
-  width: calc(40 * var(--u));
+  width: calc(30 * var(--u));
 }
 .rumble-combat .charges {
   position: relative;

@@ -41,7 +41,7 @@ export function loadoutPicker(host: HTMLElement, events: PickerEvents) {
       <div class="tiles">${tiles}</div>
       <div class="spec"><p class="edged"></p><div class="stats edged"></div></div>
       <button class="wedge lock">LOCK IN</button>
-      <div class="built-in edged">BUILT-IN: <kbd>RMB</kbd> LEFT-ARM GRAPPLE · <kbd>G</kbd> 2× C4</div>
+      <div class="built-in edged">BUILT-IN: <kbd>RMB</kbd> GRAPPLE · <kbd>G</kbd> 2× C4</div>
     </div>`,
   );
   const buttons = [...root.querySelectorAll<HTMLButtonElement>('.tile')];

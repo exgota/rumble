@@ -1,4 +1,5 @@
 import { bootLoader } from './bootLoader';
+import { pointerCaptureDisabled } from '../../shared/pointer_lock';
 
 const stage = document.getElementById('stage')!;
 const progress = bootLoader(stage);
@@ -70,7 +71,7 @@ async function start() {
   function cursor(needed: boolean) {
     if (automation) return;
     if (needed) document.exitPointerLock();
-    else if (!document.pointerLockElement) renderer.domElement.requestPointerLock()?.catch?.(() => {});
+    else if (!document.pointerLockElement && !pointerCaptureDisabled()) renderer.domElement.requestPointerLock()?.catch?.(() => {});
   }
 
   function leave() {

@@ -436,9 +436,9 @@ export function createMatchFlow(deps: FlowDependencies) {
     cooldown = entry.interval;
     if (entry.magazine !== null) ammo.set(id, ammo.get(id)! - 1);
     deps.onPerformed('BLAST');
-    viewmodel.fire(id === 'kinetic_rifle' ? 0.45 : id === 'thermal_cutter' ? 0.12 : 1);
+    viewmodel.fire(id === 'kinetic_carbine' ? 0.45 : id === 'thermal_cutter' ? 0.12 : 1);
     const aim = forward();
-    if (id === 'kinetic_rifle' || id === 'thermal_cutter') {
+    if (id === 'kinetic_carbine' || id === 'thermal_cutter') {
       const cutting = id === 'thermal_cutter';
       const hit = cast(camera.position, aim, cutting ? 9 : 90);
       const end = hit?.point ?? camera.position.clone().addScaledVector(aim, cutting ? 9 : 90);
@@ -598,7 +598,7 @@ export function createMatchFlow(deps: FlowDependencies) {
       if (!sandbox && (opponent.fireIn -= seconds) <= 0) {
         opponent.fireIn = 2.2;
         effects.beam(root.position.clone().add(new THREE.Vector3(0, 1.3, 0)), inView(0.1, -0.3, -0.7), 0xffe6b0, 0.01, 0.07);
-        hurt(18, root.position, 'damage', 'kinetic_rifle');
+        hurt(18, root.position, 'damage', 'kinetic_carbine');
       }
     }
     rival.update(seconds, { grappling: opponent.airborne });
@@ -805,7 +805,7 @@ export function createMatchFlow(deps: FlowDependencies) {
       camera.rotation.set(pitch, yaw, 0, 'YXZ');
     },
     hurt(amount: number, cause: KnockoutCause = 'damage') {
-      hurt(amount, rival.body.root.position, cause, 'kinetic_rifle');
+      hurt(amount, rival.body.root.position, cause, 'kinetic_carbine');
     },
     knockOut(cause: KnockoutCause, speed?: number) {
       if (!opponent.alive) standRival();

@@ -121,7 +121,7 @@ try {
   assert.ok(await hint.isHidden());
   const pickerTile = (id) => page.locator(`.rumble-picker .tile[data-id="${id}"]`);
   await pickerTile('rocket_launcher').click();
-  await pickerTile('kinetic_rifle').click();
+  await pickerTile('kinetic_carbine').click();
   await page.locator('.rumble-picker .lock').click();
   await advance(10);
   await capture('SPAWN / FIRST VISIT');

@@ -69,6 +69,8 @@ struct Frame {
   sunFootprint: vec4<f32>,
   tracks: vec4<f32>,
   smokeCarves: array<vec4<f32>, ${C.maxSmokeCarves * 2}>,
+  meshShadowViewProj: mat4x4<f32>,
+  meshShadowInfo: vec4<f32>,
 };
 
 struct Entity {
@@ -593,6 +595,76 @@ fn carBodyNormal(x: f32, y: f32, z: f32) -> vec3<f32> {
   return normalize(roofNormal * roofWeight + planNormal * planWeight);
 }
 `;
+
+/** Smooth triangle meshes (dummies, props, viewmodels) written into the voxel G-buffer. */
+export function meshShader(): string {
+  return /* wgsl */ `
+${FRAME_STRUCT}
+struct MeshInstance {
+  model: mat4x4<f32>,
+  previousModel: mat4x4<f32>,
+  normalModel: mat4x4<f32>,
+  color: vec4<f32>,   // linear rgb, opacity
+  surface: vec4<f32>, // roughness, metalness, emissive, textured
+};
+@group(0) @binding(1) var<storage, read> instances: array<MeshInstance>;
+@group(0) @binding(2) var albedoSampler: sampler;
+@group(1) @binding(0) var albedoMap: texture_2d<f32>;
+
+struct MeshOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) normal: vec3<f32>,
+  @location(1) uv: vec2<f32>,
+  @location(2) color: vec3<f32>,
+  @location(3) previousClip: vec4<f32>,
+  @location(4) @interpolate(flat) instance: u32,
+};
+struct MeshTargets {
+  @location(0) albedo: vec4<f32>,
+  @location(1) normal: vec4<f32>,
+  @location(2) material: vec4<f32>,
+  @location(3) motion: vec4<f32>,
+};
+
+@vertex
+fn vsMesh(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) uv: vec2<f32>,
+          @location(3) color: vec3<f32>, @builtin(instance_index) instance: u32) -> MeshOut {
+  let m = instances[instance];
+  var o: MeshOut;
+  o.pos = frame.viewProj * (m.model * vec4<f32>(position, 1.0));
+  o.normal = (m.normalModel * vec4<f32>(normal, 0.0)).xyz;
+  o.uv = uv;
+  o.color = color;
+  o.previousClip = frame.prevViewProj * (m.previousModel * vec4<f32>(position, 1.0));
+  o.instance = instance;
+  return o;
+}
+
+@fragment
+fn fsMesh(i: MeshOut, @builtin(front_facing) front: bool) -> MeshTargets {
+  let m = instances[i.instance];
+  let texel = textureSample(albedoMap, albedoSampler, i.uv).rgb;
+  if (m.color.a < 1.0) {
+    let noise = fract(52.9829189 * fract(dot(i.pos.xy + vec2<f32>(5.588 * (frame.frameInfo.x % 64.0)), vec2<f32>(0.06711056, 0.00583715))));
+    if (noise >= m.color.a) { discard; }
+  }
+  let albedo = m.color.rgb * i.color * select(vec3<f32>(1.0), texel, m.surface.w > 0.5);
+  let normal = normalize(i.normal) * select(-1.0, 1.0, front);
+  var o: MeshTargets;
+  o.albedo = vec4<f32>(sqrt(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
+  o.normal = vec4<f32>(normal, 16.0 + clamp(m.surface.z, 0.0, 15.0));
+  o.material = vec4<f32>(39.0 / 255.0, m.surface.x, m.surface.y, 0.0);
+  let previousUv = i.previousClip.xy / max(1e-5, i.previousClip.w) * vec2<f32>(0.5, -0.5) + 0.5 - frame.jitter.zw;
+  o.motion = vec4<f32>(previousUv - (i.pos.xy * frame.resolution.zw - frame.jitter.xy), i.previousClip.w, 1.0);
+  return o;
+}
+
+@vertex
+fn vsMeshShadow(@location(0) position: vec3<f32>, @builtin(instance_index) instance: u32) -> @builtin(position) vec4<f32> {
+  return frame.meshShadowViewProj * (instances[instance].model * vec4<f32>(position, 1.0));
+}
+`;
+}
 
 export function gbufferShader(): string {
   return /* wgsl */ `
@@ -1319,6 +1391,21 @@ ${TRACE_FN}
 @group(2) @binding(1) var normalTex: texture_2d<f32>;
 @group(2) @binding(2) var sunVisOut: texture_storage_2d<rgba8unorm, write>;
 @group(2) @binding(3) var materialTex: texture_2d<f32>;
+@group(2) @binding(12) var meshShadowMap: texture_depth_2d;
+
+fn meshVisibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
+  if (frame.meshShadowInfo.x < 0.5) { return 1.0; }
+  let c = frame.meshShadowViewProj * vec4<f32>(p + n * 0.02, 1.0);
+  if (any(abs(c.xy) > vec2<f32>(0.999)) || c.z < 0.0 || c.z > 1.0) { return 1.0; }
+  let uv = c.xy * vec2<f32>(0.5, -0.5) + 0.5;
+  let texel = 1.0 / f32(textureDimensions(meshShadowMap).x);
+  var lit = 0.0;
+  for (var k = 0; k < 4; k++) {
+    let jitter = vec2<f32>(f32(k & 1) - 0.5, f32(k >> 1u) - 0.5) * texel * 1.5;
+    lit += textureSampleCompareLevel(meshShadowMap, hitShadowSampler, uv + jitter, c.z - 0.0006);
+  }
+  return lit * 0.25;
+}
 
 ${PANE_INTERIOR_WGSL}
 // The front surface of a window reflects the street. Its transmitted ray
@@ -1387,6 +1474,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   } else {
     vis = sunVisibility(wp, nw.xyz, select(0.14, 0.035, entity));
   }
+  vis *= meshVisibility(wp, nw.xyz);
   textureStore(sunVisOut, p, select(vec4<f32>(vis), vec4<f32>(vis, transmitted), pane));
 }
 `;

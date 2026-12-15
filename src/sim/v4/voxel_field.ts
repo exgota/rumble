@@ -10,7 +10,7 @@
  * Every structure voxel belongs to at most one structural member (foundation, slab, wall,
  * post, pile or roof). Members are what the support graph in `fracture.ts` reasons about.
  */
-import { SF_WORLD_BOUNDS, VOXEL_CHUNK_DIM, VOXEL_SIZE_M, VoxelMat, type Vec3 } from '../../shared/v4_protocol.ts';
+import { SF_WORLD_BOUNDS, VOXEL_CHUNK_DIM, VOXEL_SIZE_M, VoxelMat, type Vec3, type VoxelCarveOp } from '../../shared/v4_protocol.ts';
 import { hashUnit3 } from './deterministic_random.ts';
 import {
   BAY_SEAWALL_Z,
@@ -136,6 +136,24 @@ export interface StructuralMemberDef {
   indestructible: boolean;
   /** Members sharing a group detach together as one compound island (Transamerica tiers). -1 for none. */
   group: number;
+  /** Tighter box for the static physics collider when `box` covers much air (porches, bays). */
+  colliderBox?: Int32Array;
+}
+
+/**
+ * The structures of a city: which voxels exist in the untouched city and which structural member
+ * owns each. `StructureGenerator` below derives them from a procedural layout; a city with authored
+ * voxels derives them from its own data.
+ */
+export interface StructureSource {
+  readonly volumes: readonly { indestructible: boolean }[];
+  readonly members: StructuralMemberDef[];
+  /** 1 when a member has detached into a dynamic island (its voxels read as air). */
+  readonly detached: Uint8Array;
+  lastBuilding: number;
+  lastMember: number;
+  classify(ix: number, iy: number, iz: number): number;
+  memberAt(ix: number, iy: number, iz: number): number;
 }
 
 export interface BuildingVolume {
@@ -176,7 +194,7 @@ const memberPost = (story: number, corner: number) => 2 + story * STORY_MEMBER_C
  * Pure pristine-city voxel generator. `classify` returns the material at a world voxel and
  * records the owning building and member in `lastBuilding` / `lastMember`.
  */
-export class StructureGenerator {
+export class StructureGenerator implements StructureSource {
   readonly volumes: BuildingVolume[] = [];
   readonly members: StructuralMemberDef[] = [];
   /** 1 when a member has detached into a dynamic island (its voxels read as air). */
@@ -658,7 +676,10 @@ export class VoxelField {
   voxelsRemoved = 0;
   voxelsStamped = 0;
 
-  constructor(readonly generator: StructureGenerator) {}
+  constructor(readonly generator: StructureSource) {}
+
+  /** Called once a carve op has removed its voxels, for stores that keep finer detail. */
+  afterCarve(_op: VoxelCarveOp) {}
 
   get materializedChunkCount() {
     return this.chunks.size;

@@ -174,6 +174,8 @@ export interface V4PlayerRuntime {
   c4HoldTicks: number;
   /** This G hold already detonated, so releasing it throws nothing. */
   c4HoldSpent: boolean;
+  /** A charge was already out when this G hold began, so holding it detonates. */
+  c4DetonateIntent: boolean;
   lastDamager: number;
   lastDamagerTick: number;
   portalFlingCredit: number;

@@ -141,8 +141,9 @@ export function settingsOverlay(
     events.onClose?.();
   }
   find('.close').onclick = close;
+  // Leaving must not run `onClose`: that resumes play and would capture the mouse over the menu.
   find('.leave').onclick = () => {
-    close();
+    root.hidden = true;
     events.onLeave?.();
   };
   select(current);

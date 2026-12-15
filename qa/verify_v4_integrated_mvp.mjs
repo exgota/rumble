@@ -1,0 +1,448 @@
+// End-to-end check of the integrated game in headless, muted Chromium, against `vite preview` of the
+// production bundle. Build first (`npm run build`), then `node qa/verify_v4_integrated_mvp.mjs`.
+//
+// The match is driven by an in-page autopilot: it aims at the bot and, when a duel stalls, moves the
+// local player next to it through the simulation's `placePlayer`. The death camera is forced the same
+// way, by putting the player into the bay. Everything else goes through the page's own mouse, keys and
+// buttons. `?inspect` exposes `window.rumble` for aim and for reading state.
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+import { preview } from 'vite';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const framesDirectory = join(root, 'artifacts/v4_integrated_frames');
+const proofPath = join(root, 'artifacts/v4_integrated_mvp_proof.png');
+const viewport = { width: 1600, height: 900 };
+
+if (!existsSync(join(root, 'dist/index.html'))) {
+  console.error('dist/index.html is missing. Run `npm run build` first.');
+  process.exit(1);
+}
+rmSync(framesDirectory, { recursive: true, force: true });
+mkdirSync(framesDirectory, { recursive: true });
+
+const results = [];
+function check(name, passed, detail = '') {
+  results.push({ name, passed: Boolean(passed) });
+  console.log(`${passed ? 'PASS' : 'FAIL'}  ${name}${detail ? `  (${detail})` : ''}`);
+}
+
+const frames = new Map();
+async function capture(page, name, caption) {
+  const path = join(framesDirectory, `${name}.png`);
+  await page.screenshot({ path });
+  frames.set(name, { path, caption });
+}
+
+const server = await preview({ root, logLevel: 'error', preview: { host: '127.0.0.1', port: 0, strictPort: false } });
+const origin = server.resolvedUrls.local[0];
+const browser = await chromium.launch({
+  headless: true,
+  channel: 'chromium',
+  args: ['--mute-audio', '--enable-unsafe-webgpu', '--enable-gpu', '--ignore-gpu-blocklist', '--use-angle=metal', '--autoplay-policy=no-user-gesture-required'],
+});
+
+const consoleErrors = [];
+const pageErrors = [];
+async function openPage(label) {
+  const context = await browser.newContext({ viewport });
+  // On macOS the native pointer lock takes the real mouse, headless or not. Never let a test reach it.
+  await context.addInitScript(() => {
+    window.blockedPointerLockRequests = 0;
+    Element.prototype.requestPointerLock = () => {
+      window.blockedPointerLockRequests++;
+      return Promise.resolve();
+    };
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(30000);
+  page.on('console', (message) => {
+    if (message.type() === 'error') consoleErrors.push(`[${label}] ${message.text()}`);
+    else if (message.type() === 'warning') console.log(`      console warning [${label}] ${message.text().slice(0, 200)}`);
+  });
+  page.on('pageerror', (error) => pageErrors.push(`[${label}] ${error.stack ?? error.message}`));
+  return page;
+}
+
+const state = (page) => page.evaluate(() => window.rumble.state());
+const waitFor = (page, expression, timeout = 15000) => page.waitForFunction(expression, null, { timeout, polling: 30 });
+/** True when the expression turns true in time; false instead of throwing when it does not. */
+const reached = (page, expression, timeout) => waitFor(page, expression, timeout).then(() => true, () => false);
+const aim = (page, yaw, pitch) => page.evaluate(([y, p]) => window.rumble.controls.look(y, p), [yaw, pitch]);
+const hudState = (page) => page.evaluate(() => window.rumble.simulation().hud(0));
+
+async function click(page, button = 'left', holdMs = 60) {
+  // Over the canvas, not over whichever button was clicked last.
+  await page.mouse.move(viewport.width / 2, viewport.height / 2);
+  await page.mouse.down({ button });
+  await page.waitForTimeout(holdMs);
+  await page.mouse.up({ button });
+}
+
+async function boot(page, query) {
+  await page.goto(`${origin}?inspect${query}`);
+  await page.waitForFunction(() => window.rumble, null, { timeout: 120000 });
+  await page.waitForTimeout(1500);
+}
+
+async function play(page, mode) {
+  await page.locator('nav[aria-label="Mode"] button', { hasText: mode }).click();
+  await page.locator('button.play').click();
+}
+
+// ------------------------------------------------------------------ Solo Sandbox
+async function verifySolo(page) {
+  await page.goto(`${origin}?inspect`);
+  await page.waitForTimeout(600);
+  await capture(page, '01_boot_assembly', 'Boot A: city assembly tied to stream progress');
+  await page.waitForFunction(() => window.rumble, null, { timeout: 120000 });
+  await page.waitForTimeout(2500);
+  const lobby = await state(page);
+  check('WebGPU backend boots into the lobby', lobby.backend === 'webgpu' && lobby.stage === 'menu', `${lobby.backend}, ${lobby.stage}`);
+  await capture(page, '02_lobby', 'Live California St lobby, limp dummy on the champagne Cybercab');
+
+  await play(page, 'SOLO');
+  await page.waitForTimeout(1100);
+  check('PLAY on SOLO starts the one-take drop', (await state(page)).stage === 'drop');
+  await capture(page, '03_drop_in', 'One-take drop: flop off the hood toward first person');
+  check('drop-in lands in first person', await reached(page, () => window.rumble.state().stage === 'play', 10000));
+  await page.waitForTimeout(900);
+  await capture(page, '04_solo_spawn', 'Solo Sandbox: 6 weapons, 5 toys, unlimited C4');
+  const pristine = await state(page);
+
+  // Rocket into the right-hand facades.
+  await aim(page, -0.9, 0.1);
+  await page.waitForTimeout(250);
+  await click(page);
+  check('rocket explodes', await reached(page, `window.rumble.state().explosions > ${pristine.explosions}`, 6000));
+  await page.waitForTimeout(40);
+  await capture(page, '05_rocket_fireball', 'Rocket impact: blackbody fireball, soot and dust');
+  await page.waitForTimeout(2800);
+  const cratered = await state(page);
+  check(
+    'rocket carves live voxels',
+    cratered.voxelsRemoved > pristine.voxelsRemoved && cratered.solidVoxels < pristine.solidVoxels,
+    `${cratered.voxelsRemoved} removed, renderer field ${pristine.solidVoxels} -> ${cratered.solidVoxels}`
+  );
+  check('procedural audio cues fire', Object.keys(cratered.sounds).length > 0, Object.keys(cratered.sounds).join(', '));
+  await capture(page, '06_voxel_crater', 'The crater stays in the voxel world');
+
+  // Right-click grapple. Spawn sits in an intersection, so aim at a corner facade within its 35 m reach.
+  await aim(page, 0.9, 0.3);
+  await page.waitForTimeout(250);
+  const before = await page.evaluate(() => [...window.rumble.simulation().players[0].mover.position]);
+  await page.mouse.move(viewport.width / 2, viewport.height / 2);
+  await page.mouse.down({ button: 'right' });
+  check('RMB grapple latches', await reached(page, () => window.rumble.state().grappleVisible, 3000));
+  await page.waitForTimeout(220);
+  await capture(page, '07_grapple', 'RMB grapple from the lower left, no hands');
+  await page.waitForTimeout(400);
+  await page.mouse.up({ button: 'right' });
+  const after = await page.evaluate(() => [...window.rumble.simulation().players[0].mover.position]);
+  check('grapple moves the player', Math.hypot(after[0] - before[0], after[1] - before[1], after[2] - before[2]) > 1);
+
+  // C4: aim with G held, release to throw, hold G again to detonate.
+  await page.keyboard.press('KeyR');
+  await page.waitForTimeout(1200);
+  // Throw down the middle of the street, wherever the grapple left the player.
+  const [x] = await page.evaluate(() => [...window.rumble.simulation().players[0].mover.position]);
+  await aim(page, Math.atan2(x, 12), -0.04);
+  await page.waitForTimeout(300);
+  await page.keyboard.down('KeyG');
+  await page.waitForTimeout(700);
+  check('holding G with nothing armed shows the throw arc', (await state(page)).arcVisible);
+  await capture(page, '08_c4_throw_arc', 'G held: dashed amber throw arc');
+  await page.keyboard.up('KeyG');
+  check('releasing G throws one charge', await reached(page, () => window.rumble.simulation().snapshot().charges.length === 1, 3000));
+  await page.waitForTimeout(1500);
+  const armed = await state(page);
+  await page.keyboard.down('KeyG');
+  await page.waitForTimeout(220);
+  await capture(page, '09_c4_detonate_ring', 'Armed charge: holding G fills the detonate ring');
+  const detonated = await reached(page, `window.rumble.state().explosions > ${armed.explosions}`, 3000);
+  await page.waitForTimeout(50);
+  await capture(page, '10_c4_detonation', 'C4 detonation');
+  await page.keyboard.up('KeyG');
+  await page.waitForTimeout(300);
+  const chargesLeft = await page.evaluate(() => window.rumble.simulation().snapshot().charges.length);
+  check('holding G detonates without throwing another', detonated && chargesLeft === 0, `${chargesLeft} charges left`);
+
+  // Tap G also throws.
+  await page.keyboard.press('KeyG', { delay: 90 });
+  check('tapping G throws a charge', await reached(page, () => window.rumble.simulation().snapshot().charges.length === 1, 3000));
+
+  // R restores the city exactly.
+  await page.waitForTimeout(600);
+  await page.keyboard.press('KeyR');
+  await page.waitForTimeout(1500);
+  const reset = await state(page);
+  check(
+    '[R] restores the city exactly',
+    reset.voxelsRemoved === 0 && reset.craters === 0 && reset.solidVoxels === pristine.solidVoxels,
+    `${reset.solidVoxels} solid voxels, ${reset.voxelsRemoved} removed, ${reset.craters} craters`
+  );
+  await capture(page, '11_city_reset', '[R]: the city is whole again');
+
+  // All eleven sandbox weapons hot-swap and fire.
+  const weapons = [
+    ['Digit1', 'rocket_launcher'], ['Digit2', 'kinetic_carbine'], ['Digit3', 'thermal_cutter'], ['Digit4', 'frag_mortar'],
+    ['Digit5', 'gravity_sling'], ['Digit6', 'portal_projector'], ['Digit7', 'deep_bore'], ['Digit8', 'faultline'],
+    ['Digit9', 'winch'], ['Digit0', 'vortex_core'], ['Minus', 'airstrike'],
+  ];
+  const wrong = [];
+  for (const [index, [key, id]] of weapons.entries()) {
+    await page.keyboard.press(key);
+    await page.waitForTimeout(500);
+    const active = (await hudState(page)).activeWeapon;
+    if (active !== id) wrong.push(`${key} gave ${active}, wanted ${id}`);
+    await aim(page, -0.9 + index * 0.17, 0.08);
+    await page.waitForTimeout(120);
+    await click(page, 'left', 350);
+    await page.waitForTimeout(350);
+    if (id === 'vortex_core') await capture(page, '12_sandbox_toys', 'Sandbox bonus toys: Vortex');
+  }
+  check('all 6 weapons and 5 toys equip', wrong.length === 0, wrong.join('; '));
+  await page.waitForTimeout(2500);
+  await capture(page, '13_sandbox_destruction', 'Sandbox after firing all eleven');
+
+  // ESC opens the drawer; leave from there.
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(500);
+  check('ESC opens the settings drawer', (await state(page)).drawerOpen);
+  await capture(page, '14_settings_drawer', 'ESC: volume, field of view, sensitivity, weather, graphics');
+  const asked = (await state(page)).captureRequests;
+  await page.locator('.rumble-drawer button.leave').click();
+  check('LEAVE TO LOBBY returns to the menu', await reached(page, () => window.rumble.state().stage === 'menu', 15000));
+  await page.waitForTimeout(1500);
+  check('leaving to the lobby does not ask for the mouse', (await state(page)).captureRequests === asked);
+}
+
+// ------------------------------------------------------------------ 1V1 against the bot
+async function installAutopilot(page) {
+  await page.evaluate(() => {
+    let lastHealth = null;
+    let stalledSince = performance.now();
+    let side = 0;
+    window.autopilot = {
+      enabled: true,
+      stage(reach = 1) {
+        const simulation = window.rumble.simulation();
+        const bot = simulation.players[1].mover.position;
+        const offsets = [[0, 8], [0, -8], [3, 6], [-3, 6], [3, -6], [-3, -6]];
+        const [dx, dz] = offsets[side++ % offsets.length];
+        const x = Math.max(-7, Math.min(7, bot[0] + dx * reach));
+        const z = bot[2] + dz * reach;
+        simulation.placePlayer(0, [x, simulation.groundHeightAt(x, z) + 0.05, z], Math.atan2(-(bot[0] - x), -(bot[2] - z)));
+      },
+      face() {
+        const simulation = window.rumble.simulation();
+        const eye = simulation.snapshot().players[0].eye;
+        const target = simulation.players[1].mover.position;
+        const [dx, dy, dz] = [target[0] - eye[0], target[1] + 1.05 - eye[1], target[2] - eye[2]];
+        window.rumble.controls.look(Math.atan2(-dx, -dz), Math.atan2(dy, Math.hypot(dx, dz)));
+      },
+    };
+    setInterval(() => {
+      const simulation = window.rumble.simulation();
+      const [me, bot] = simulation?.players ?? [];
+      if (!window.autopilot.enabled || !me?.alive || !bot?.alive || simulation.hud(0).phase !== 'live') {
+        stalledSince = performance.now();
+        return;
+      }
+      window.autopilot.face();
+      const health = bot.hp + bot.shield;
+      if (health !== lastHealth) {
+        lastHealth = health;
+        stalledSince = performance.now();
+      } else if (performance.now() - stalledSince > 1100) {
+        window.autopilot.stage();
+        window.autopilot.face();
+        stalledSince = performance.now();
+      }
+    }, 16);
+  });
+}
+
+const autopilot = (page, enabled) => page.evaluate((value) => (window.autopilot.enabled = value), enabled);
+const botAlive = () => {
+  const [me, bot] = window.rumble.simulation().players;
+  return me.alive && bot.alive && window.rumble.simulation().hud(0).phase === 'live';
+};
+
+async function verifyDuel(page) {
+  // 2V2 queues in place and offers the 1v1 fallback.
+  await play(page, '2V2');
+  const fallback = page.locator('button.fallback');
+  await fallback.waitFor({ state: 'visible', timeout: 8000 });
+  check('2V2 queue offers TRY 1V1', (await fallback.textContent())?.includes('TRY 1V1'));
+  await page.locator('.matching button[aria-label="Cancel"]').click();
+
+  await play(page, '1V1');
+  await page.waitForTimeout(900);
+  await capture(page, '15_queue_shudder', '1V1 queue in place, the dummy shudders awake');
+  await fallback.waitFor({ state: 'visible', timeout: 8000 });
+  check('1V1 queue offers PLAY 1V BOT', (await fallback.textContent())?.includes('PLAY 1V BOT'));
+  await capture(page, '16_play_bot_offer', 'No matchmaker: PLAY 1V BOT');
+  await fallback.click();
+  check('match pop opens the Pick-2 picker', await reached(page, () => window.rumble.state().stage === 'picking', 15000));
+  await page.waitForTimeout(600);
+  const pickerText = await page.evaluate(() => document.body.innerText);
+  check('picker footer names the RMB grapple', /RMB\s+GRAPPLE/.test(pickerText) && !/LEFT-ARM/i.test(pickerText));
+  // The death camera has tiles of its own; only the picker's carry a pressed state.
+  await page.locator('button.tile[aria-pressed][data-id="rocket_launcher"]').click();
+  await page.locator('button.tile[aria-pressed][data-id="kinetic_carbine"]').click();
+  await capture(page, '17_picker', 'Frozen spawn: pick 2 of 6');
+  await page.locator('button.lock').click();
+  check('locking in starts a live round', await reached(page, () => window.rumble.state().stage === 'play' && window.rumble.state().phase === 'live', 20000));
+
+  await installAutopilot(page);
+  await autopilot(page, false);
+  await page.waitForFunction(botAlive, null, { timeout: 10000 });
+  await page.evaluate(() => (window.autopilot.stage(0.6), window.autopilot.face()));
+  await page.waitForTimeout(180);
+  await capture(page, '18_bot_in_world', 'Red-orange Hybrid III bot in the city');
+
+  await page.keyboard.press('Digit2');
+  await page.waitForTimeout(500);
+  await autopilot(page, true);
+  await page.mouse.move(viewport.width / 2, viewport.height / 2);
+  await page.mouse.down();
+  await page.waitForTimeout(260);
+  await capture(page, '19_carbine_exchange', '1v1 combat: tracers, damage numbers, HUD');
+  await page.mouse.up();
+
+  // A rocket into the street at the bot's feet.
+  await autopilot(page, false);
+  await page.keyboard.press('Digit1');
+  await waitFor(page, () => window.rumble.simulation().hud(0).activeWeapon === 'rocket_launcher', 10000);
+  await page.waitForFunction(botAlive, null, { timeout: 10000 });
+  await page.evaluate(() => {
+    window.autopilot.stage();
+    window.autopilot.face();
+  });
+  await page.evaluate(() => window.rumble.controls.look(window.rumble.controls.yaw, window.rumble.controls.pitch - 0.1));
+  await page.waitForTimeout(250);
+  const calm = await state(page);
+  const armed = await hudState(page);
+  await click(page, 'left', 120);
+  const exploded = await reached(page, `window.rumble.state().explosions > ${calm.explosions}`, 5000);
+  await page.waitForTimeout(120);
+  await capture(page, '20_duel_destruction', '1v1 combat: rocket destruction');
+  check('rockets explode during the match', exploded, exploded ? '' : JSON.stringify({ phase: armed.phase, ammo: armed.slotAmmo, state: await state(page) }));
+
+  // Death camera: drop the player into the bay beyond the seawall, then look at the loadout swap.
+  await page.waitForFunction(botAlive, null, { timeout: 10000 });
+  await page.evaluate(() => window.rumble.simulation().placePlayer(0, [0, -3, -106], 0));
+  const died = await reached(page, () => window.rumble.state().death, 8000);
+  await page.waitForTimeout(500);
+  if (died) {
+    await page.keyboard.press('KeyM');
+    await page.waitForTimeout(350);
+    await capture(page, '21_death_cam_swap', 'Death camera with the [M] loadout swap');
+    await page.keyboard.press('KeyM');
+  }
+  check('a bay-dunk KO opens the death camera', died);
+  check('respawn follows the death camera', await reached(page, () => window.rumble.simulation().players[0].alive && !window.rumble.state().death, 10000));
+
+  // Play it out: first to 5.
+  await autopilot(page, true);
+  await page.keyboard.press('Digit2');
+  const started = Date.now();
+  let ended = false;
+  while (!ended && Date.now() - started < 240000) {
+    await page.mouse.move(viewport.width / 2, viewport.height / 2);
+    await page.mouse.down();
+    ended = await reached(page, () => window.rumble.state().endShown, 2400);
+    await page.mouse.up();
+    if (!ended) await page.waitForTimeout(100);
+  }
+  await autopilot(page, false);
+  const summary = await hudState(page);
+  check('the match ends at 5 KOs', ended && Math.max(summary.scoreSelf, summary.scoreEnemy) >= 5, `${summary.scoreSelf} - ${summary.scoreEnemy}, ${summary.winnerLabel}`);
+  await page.waitForTimeout(900);
+  await capture(page, '22_match_end', `${summary.winnerLabel ?? 'Match end'} and one-click REMATCH`);
+  await page.locator('button.rematch').click();
+  const rematched = await reached(page, () => !window.rumble.state().endShown && ['countdown', 'live'].includes(window.rumble.state().phase), 10000);
+  await page.waitForTimeout(600);
+  const fresh = await hudState(page);
+  check('REMATCH restarts at 0 - 0', rematched && fresh.scoreSelf === 0 && fresh.scoreEnemy === 0, `${fresh.scoreSelf} - ${fresh.scoreEnemy}`);
+  await capture(page, '23_rematch', 'Rematch: fresh round, restored city');
+}
+
+// ------------------------------------------------------------------ smoke boots
+const checkMouseUntouched = async (page, label) =>
+  check(`${label}: automation never reaches the native pointer lock`, (await page.evaluate(() => window.blockedPointerLockRequests)) === 0);
+
+async function verifyDirectBot(page) {
+  await boot(page, '&bot=1');
+  await play(page, '1V1');
+  check('?bot=1 goes straight to the bot match', await reached(page, () => window.rumble.state().stage === 'picking', 12000));
+}
+
+async function verifyWebGl2(page) {
+  await boot(page, '&backend=webgl2');
+  const lobby = await state(page);
+  check('WebGL2 backend boots into the lobby', lobby.backend === 'webgl2' && lobby.stage === 'menu', `${lobby.backend}, ${lobby.stage}`);
+  await capture(page, '24_webgl2_lobby', 'WebGL2 fallback: lobby');
+  await play(page, 'SOLO');
+  check('WebGL2 drop-in lands', await reached(page, () => window.rumble.state().stage === 'play', 20000));
+  await page.waitForTimeout(1200);
+  const before = await state(page);
+  await aim(page, -0.72, 0.1);
+  await page.waitForTimeout(300);
+  await click(page, 'left', 120);
+  check('WebGL2 rocket carves voxels', await reached(page, `window.rumble.state().voxelsRemoved > ${before.voxelsRemoved}`, 10000));
+  await page.waitForTimeout(1500);
+  await capture(page, '25_webgl2_crater', 'WebGL2 fallback: rocket crater');
+}
+
+async function composeProofBoard() {
+  const selection = [
+    '01_boot_assembly', '02_lobby', '03_drop_in', '05_rocket_fireball', '06_voxel_crater', '07_grapple',
+    '08_c4_throw_arc', '10_c4_detonation', '17_picker', '18_bot_in_world', '20_duel_destruction', '22_match_end',
+  ];
+  const panels = selection
+    .filter((name) => frames.has(name))
+    .map((name) => {
+      const { path, caption } = frames.get(name);
+      return `<figure><img src="data:image/png;base64,${readFileSync(path).toString('base64')}"><figcaption>${caption}</figcaption></figure>`;
+    });
+  const page = await browser.newPage({ viewport: { width: 2440, height: 1400 } });
+  await page.setContent(`<style>
+    body{margin:0;padding:12px;background:#141210;color:#f4efe2;font:600 22px system-ui;display:grid;grid-template-columns:repeat(3,800px);gap:8px}
+    figure{margin:0}img{display:block;width:800px;height:450px}figcaption{padding:8px 4px 12px}
+  </style>${panels.join('')}`);
+  await page.screenshot({ path: proofPath, fullPage: true });
+  await page.close();
+}
+
+try {
+  const main = await openPage('webgpu');
+  await verifySolo(main);
+  await verifyDuel(main);
+  await checkMouseUntouched(main, 'solo and duel');
+  await main.context().close();
+  const direct = await openPage('webgpu ?bot=1');
+  await verifyDirectBot(direct);
+  await checkMouseUntouched(direct, '?bot=1');
+  await direct.context().close();
+  const fallback = await openPage('webgl2');
+  await verifyWebGl2(fallback);
+  await checkMouseUntouched(fallback, 'WebGL2');
+  await fallback.context().close();
+  await composeProofBoard();
+} catch (error) {
+  check('run completes', false, error.stack ?? error.message);
+} finally {
+  check('no console errors', consoleErrors.length === 0, consoleErrors.slice(0, 5).join(' | '));
+  check('no uncaught page errors', pageErrors.length === 0, pageErrors.slice(0, 5).join(' | '));
+  await browser.close();
+  await server.close();
+}
+
+const failed = results.filter((result) => !result.passed).length;
+console.log(`\n${results.length - failed}/${results.length} checks passed`);
+console.log(`frames: ${framesDirectory}\nproof board: ${proofPath}`);
+process.exit(failed ? 1 : 0);

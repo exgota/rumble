@@ -20,7 +20,7 @@ import { carveBeam, carveSphere, type RemovedVoxelSample, type VoxelCarveResultE
 import { mulberry32 } from '../../voxel/noise';
 import type { WireSpan } from '../../voxel/city_layout';
 import { RAIL_TERMINUS_Z } from '../../voxel/city_ground';
-import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend, type RenderBackendKind } from './backend';
+import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type MeshDraw, type RenderBackend, type RenderBackendKind } from './backend';
 import { findVolumeChange, meshBrick, partitionIntoBricks, reachesBrick, type CellBox } from './architectural_geometry';
 import {
   ENTITY_FLAG_ARCHITECTURAL,
@@ -64,6 +64,8 @@ import type { GpuTiming } from './gpu_timing';
 import { loadSurfaceMaps } from './surface_maps';
 import { WebGpuBackend } from './webgpu_backend';
 import { WebGl2Backend } from './webgl2_backend';
+import { MeshRegistry, type MeshInstance, type TriangleMeshData } from './mesh_registry';
+import type { MeshTextureSource } from './mesh_webgpu';
 
 export interface RumbleV4RendererOptions {
   /** Force a backend (default: WebGPU when navigator.gpu yields an adapter, else WebGL2). */
@@ -278,6 +280,7 @@ export class RumbleV4Renderer {
   private outputHeight = 0;
   private resetHistoryNext = true;
   private wiresUploaded = false;
+  private readonly triangleMeshes = new MeshRegistry();
   private regionBounds: Float32Array;
   private readonly statsState = {
     lastChunkRebuildMs: 0,
@@ -755,6 +758,15 @@ export class RumbleV4Renderer {
     this.viewmodelIds.add(id);
   }
 
+  /** Move the viewmodel already set, for recoil and reload, without meshing it again. */
+  setViewmodelPose(cameraOffset: Vec3, cameraRotation: Quat): void {
+    for (const id of this.viewmodelIds) {
+      const e = this.entities.get(id)!;
+      e.viewOffset = cameraOffset;
+      e.viewRotation = cameraRotation;
+    }
+  }
+
   // ---------------------------------------------------------------- fine architecture
 
   /** Publish fine architecture: drop volumes that left the world, re-mesh and re-upload the
@@ -950,6 +962,32 @@ export class RumbleV4Renderer {
 
   clearDebris(): void {
     this.debris.length = 0;
+  }
+
+  // ------------------------------------------------------ triangle meshes
+
+  /** Upload a static triangle mesh. Returns the id instances refer to. */
+  registerTriangleMesh(data: TriangleMeshData): number {
+    const { id, vertices, indices } = this.triangleMeshes.addMesh(data);
+    this.backend.uploadTriangleMesh(id, vertices, indices);
+    return id;
+  }
+
+  releaseTriangleMesh(id: number): void {
+    this.triangleMeshes.removeMesh(id);
+    this.backend.releaseTriangleMesh(id);
+  }
+
+  /** Upload an sRGB albedo map. Returns the id instances refer to; 0 is plain white. */
+  registerMeshTexture(source: MeshTextureSource): number {
+    const id = this.triangleMeshes.addTexture();
+    this.backend.uploadTexture(id, source);
+    return id;
+  }
+
+  /** The smooth meshes to draw from the next frame on. The list is read at render time. */
+  setMeshInstances(instances: readonly MeshInstance[]): void {
+    this.triangleMeshes.instances = instances;
   }
 
   setOverheadWires(spans: WireSpan[], segments = 18): void {
@@ -1314,6 +1352,10 @@ export class RumbleV4Renderer {
       else { D.copyWithin(o + 12, o, o + 8); d.previousPose = new Float32Array(8); }
       d.previousPose.set(D.subarray(o, o + 8));
     }
+    const meshFrame = this.triangleMeshes.build(this.frameIndex, this.weather.sunDir, (min, max) => this.inView(viewProj, min, max));
+    const meshDraws: MeshDraw[] = meshFrame.draws;
+    this.frame[FRAME.meshShadowInfo] = meshFrame.shadowViewProj ? 1 : 0;
+    if (meshFrame.shadowViewProj) this.frame.set(meshFrame.shadowViewProj, FRAME.meshShadowViewProj);
     const visible = this.frustumRegions(viewProj);
     this.statsState.visibleRegions = visible.length;
     const shadowRegions = this.sunInvalid ? this.frustumRegions(this.frame.subarray(FRAME.sunViewProj, FRAME.sunViewProj + 16)) : [];
@@ -1344,6 +1386,9 @@ export class RumbleV4Renderer {
       drawDistrict: !!this.world?.road,
       canopy: this.canopy.select(this.camPos, this.camTarget, this.fovDeg, this.outputWidth / this.outputHeight, this.settings.leaves),
       leafCubes: this.canopy.count,
+      meshDraws,
+      meshInstances: meshFrame.instances,
+      meshInstanceCount: meshFrame.count,
     });
     this.sunInvalid = false;
     this.shadowRect = null;

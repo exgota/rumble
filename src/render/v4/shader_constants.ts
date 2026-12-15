@@ -47,6 +47,15 @@ export const f = (v: number): string => {
   return s.includes('.') || s.includes('e') ? s : `${s}.0`;
 };
 
+export const MAX_SMOKE_CARVES = 4;
+/** Triangle-mesh instances cast into their own tight sun map, so contact shadows stay sharp. */
+export const MESH_SHADOW_MAP_SIZE = 2048;
+/** Model, previous model and normal matrices, then colour and surface vectors. */
+export const MESH_INSTANCE_FLOATS = 56;
+/** Position, normal, texture coordinate and vertex colour. */
+export const MESH_VERTEX_FLOATS = 11;
+export const MAX_MESH_INSTANCES = 2048;
+
 /**
  * Frame uniform block layout (std140-compatible, 16-byte aligned vec4/mat4 only).
  * Offsets in floats.
@@ -79,6 +88,7 @@ export const FRAME = {
   sunFootprint: 140 + MAX_EXPLOSIONS * 8, // NDC rectangle invalidated by a carve
   tracks: 144 + MAX_EXPLOSIONS * 8, // slot centres, rail terminus and the cable channel half-width
   smokeCarves: 148 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
+  meshShadowViewProj: 148 + MAX_EXPLOSIONS * 8 + MAX_SMOKE_CARVES * 8,
+  meshShadowInfo: 164 + MAX_EXPLOSIONS * 8 + MAX_SMOKE_CARVES * 8, // x: a mesh casts this frame
 } as const;
-export const MAX_SMOKE_CARVES = 4;
-export const FRAME_FLOATS = FRAME.smokeCarves + MAX_SMOKE_CARVES * 8;
+export const FRAME_FLOATS = FRAME.meshShadowInfo + 4;

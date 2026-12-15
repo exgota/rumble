@@ -5,6 +5,15 @@ import type { OccupancyUploads, VoxelOccupancyGrid } from '../../voxel/occupancy
 
 export type RenderBackendKind = 'webgpu' | 'webgl2';
 
+/** One triangle-mesh instance to rasterise; `instance` is its row in the instance data. */
+export interface MeshDraw {
+  mesh: number;
+  texture: number;
+  instance: number;
+  castsShadow: boolean;
+  visible: boolean;
+}
+
 export interface FrameSubmission {
   frameIndex: number;
   /** FRAME_FLOATS floats (see shader_constants FRAME). */
@@ -32,6 +41,10 @@ export interface FrameSubmission {
   drawDistrict: boolean;
   canopy?: Float32Array;
   leafCubes: number;
+  meshDraws: MeshDraw[];
+  /** MESH_INSTANCE_FLOATS floats per instance. */
+  meshInstances: Float32Array;
+  meshInstanceCount: number;
 }
 
 export const ENTITY_FLOATS = 60; // two transforms, bounds and previous local-to-world
@@ -49,6 +62,9 @@ export interface RenderBackend {
   setEntityMesh(meshId: number, words: Uint32Array): void;
   deleteEntityMesh(meshId: number): void;
   setWires(vertices: Float32Array): void;
+  uploadTriangleMesh(id: number, vertices: Float32Array, indices: Uint32Array): void;
+  releaseTriangleMesh(id: number): void;
+  uploadTexture(id: number, source: HTMLCanvasElement | ImageBitmap | OffscreenCanvas): void;
   render(submission: FrameSubmission): void;
   readonly timings: GpuTimings;
   readonly irradiance?: { readonly pending: number; readonly lastUpdate: number; readonly updated: number };

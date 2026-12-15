@@ -1,0 +1,270 @@
+/**
+ * One voxel store for the renderer and the simulation. The renderer's `VoxelWorld` (20 cm cells
+ * plus the fine facade and lamp volumes) is the only copy of the city: the simulation reads it,
+ * carves it and stamps rubble into it, so what a player sees is what stops a rocket.
+ *
+ * Two views differ from the raw world:
+ * - Ground cells are invisible to the simulation, which keeps its smooth analytic street and
+ *   crater field. Craters excavate the matching ground cells so the pit is visible.
+ * - A 20 cm cell mostly filled by fine facade cells counts as solid, because the generator
+ *   removed the coarse front those cells replace.
+ */
+import { SF_WORLD_BOUNDS, VOXEL_SIZE_M, VoxelMat, type Vec3, type VoxelCarveOp } from '../../shared/v4_protocol.ts';
+import { streetElevationAt } from '../../sim/v4/terrain.ts';
+import {
+  carveArchitecturalDetails,
+  primeArchitecturalDetails,
+  settleArchitecturalDetails,
+  type ArchitecturalDetail,
+} from '../../voxel/architectural_detail.ts';
+import { VOXEL_FLAG_SCORCHED, VOXEL_MATERIAL_MASK } from '../../voxel/materials.ts';
+import { CHUNK_VOLUME, GRID_X, GRID_Y, GRID_Z, chunkCoordsOf, chunkIndexOf, localIndex, type VoxelWorld } from '../../voxel/world.ts';
+
+/** A cell center this far above the street still belongs to the ground layer. */
+const GROUND_TOLERANCE_M = 0.11;
+/** Share of a 20 cm cell that fine cells must fill before the cell blocks players and shots. */
+const FINE_FILL_FRACTION = 0.15;
+const REMOVED_SAMPLE_LIMIT = 1500;
+
+/** Renderer materials above the simulation's table, mapped to the closest gameplay material. */
+const EXTENDED_MATERIALS: Record<number, VoxelMat> = {
+  39: VoxelMat.MetalGunmetal,
+  41: VoxelMat.WoodPlank,
+  56: VoxelMat.CybercabGold,
+  57: VoxelMat.DummyBlack,
+  58: VoxelMat.CybercabLightbarWarm,
+};
+
+export function simulationMaterial(raw: number): number {
+  const material = raw & VOXEL_MATERIAL_MASK;
+  return material <= VoxelMat.WaterBay ? material : (EXTENDED_MATERIALS[material] ?? VoxelMat.Sidewalk);
+}
+
+export interface RemovedVoxel {
+  position: Vec3;
+  material: number;
+}
+
+const cellKey = (i: number, j: number, k: number) => i + GRID_X * (j + GRID_Y * k);
+const centerX = (i: number) => SF_WORLD_BOUNDS.minX + (i + 0.5) * VOXEL_SIZE_M;
+const centerY = (j: number) => SF_WORLD_BOUNDS.minY + (j + 0.5) * VOXEL_SIZE_M;
+const centerZ = (k: number) => SF_WORLD_BOUNDS.minZ + (k + 0.5) * VOXEL_SIZE_M;
+const indexX = (x: number) => Math.floor((x - SF_WORLD_BOUNDS.minX) / VOXEL_SIZE_M + 1e-9);
+const indexY = (y: number) => Math.floor((y - SF_WORLD_BOUNDS.minY) / VOXEL_SIZE_M + 1e-9);
+const indexZ = (z: number) => Math.floor((z - SF_WORLD_BOUNDS.minZ) / VOXEL_SIZE_M + 1e-9);
+
+interface FineCell {
+  material: number;
+  detail: ArchitecturalDetail;
+}
+
+export class SharedVoxelStore {
+  /** Cells removed since the last drain, for cosmetic debris. */
+  removedSamples: RemovedVoxel[] = [];
+  /** Fine volumes edited since the last drain, for the renderer to re-mesh. */
+  readonly changedDetails = new Set<ArchitecturalDetail>();
+  /** Ground depth below the street at a world column; the crater field installs it. */
+  craterDepthAt: (x: number, z: number) => number = () => 0;
+  private readonly pristineChunks = new Map<number, Uint8Array>();
+  private readonly pristineDetails = new Map<ArchitecturalDetail, Uint8Array>();
+  private readonly fine = new Map<number, FineCell>();
+  private readonly pristineFine = new Map<number, FineCell>();
+  private readonly fineKeys = new Map<ArchitecturalDetail, number[]>();
+
+  constructor(readonly world: VoxelWorld) {
+    for (const detail of world.architecturalDetails) {
+      this.pristineDetails.set(detail, detail.volume.data.slice());
+      this.downsample(detail);
+    }
+    for (const [key, cell] of this.fine) this.pristineFine.set(key, cell);
+  }
+
+  get modifiedChunkCount() {
+    return this.pristineChunks.size;
+  }
+
+  isGround(i: number, j: number, k: number) {
+    const x = centerX(i),
+      z = centerZ(k);
+    return centerY(j) < streetElevationAt(x, z) - this.craterDepthAt(x, z) + GROUND_TOLERANCE_M;
+  }
+
+  /** What the simulation sees now. */
+  material(i: number, j: number, k: number): number {
+    const raw = this.world.get(i, j, k);
+    const material = raw ? simulationMaterial(raw) : (this.fine.get(cellKey(i, j, k))?.material ?? VoxelMat.Air);
+    return material !== VoxelMat.Air && this.isGround(i, j, k) ? VoxelMat.Air : material;
+  }
+
+  /** What the simulation saw before anything was destroyed. */
+  pristineMaterial(i: number, j: number, k: number): number {
+    const chunk = this.pristineChunks.get(chunkIndexOf(i >> 4, j >> 4, k >> 4));
+    const raw = chunk ? chunk[localIndex(i & 15, j & 15, k & 15)] : this.world.get(i, j, k);
+    const material = raw ? simulationMaterial(raw) : (this.pristineFine.get(cellKey(i, j, k))?.material ?? VoxelMat.Air);
+    const x = centerX(i),
+      z = centerZ(k);
+    return material !== VoxelMat.Air && centerY(j) < streetElevationAt(x, z) + GROUND_TOLERANCE_M ? VoxelMat.Air : material;
+  }
+
+  private write(i: number, j: number, k: number, value: number) {
+    const index = chunkIndexOf(i >> 4, j >> 4, k >> 4);
+    if (!this.pristineChunks.has(index)) {
+      this.pristineChunks.set(index, this.world.chunks[index]?.voxels.slice() ?? new Uint8Array(CHUNK_VOLUME));
+    }
+    this.world.set(i, j, k, value);
+  }
+
+  private sample(i: number, j: number, k: number, material: number) {
+    if (this.removedSamples.length < REMOVED_SAMPLE_LIMIT) {
+      this.removedSamples.push({ position: [centerX(i), centerY(j), centerZ(k)], material });
+    }
+  }
+
+  /** Remove one cell, coarse and fine. */
+  clear(i: number, j: number, k: number) {
+    const material = this.material(i, j, k);
+    if (material === VoxelMat.Air) return;
+    this.sample(i, j, k, material);
+    if (this.world.get(i, j, k)) this.write(i, j, k, VoxelMat.Air);
+    this.clearFine(i, j, k);
+  }
+
+  place(i: number, j: number, k: number, material: number) {
+    this.write(i, j, k, material);
+  }
+
+  private clearFine(i: number, j: number, k: number) {
+    const key = cellKey(i, j, k);
+    const cell = this.fine.get(key);
+    if (!cell) return;
+    this.fine.delete(key);
+    const { volume, origin } = cell.detail;
+    const size = volume.voxelSizeM;
+    const low = [SF_WORLD_BOUNDS.minX + i * VOXEL_SIZE_M, SF_WORLD_BOUNDS.minY + j * VOXEL_SIZE_M, SF_WORLD_BOUNDS.minZ + k * VOXEL_SIZE_M];
+    const dims = [volume.sx, volume.sy, volume.sz];
+    const range = low.map((value, axis) => [
+      Math.max(0, Math.ceil((value - origin[axis]) / size - 0.5)),
+      Math.min(dims[axis], Math.ceil((value + VOXEL_SIZE_M - origin[axis]) / size - 0.5)),
+    ]);
+    for (let z = range[2][0]; z < range[2][1]; z++)
+      for (let y = range[1][0]; y < range[1][1]; y++)
+        for (let x = range[0][0]; x < range[0][1]; x++) volume.data[x + volume.sx * (y + volume.sy * z)] = 0;
+    this.changedDetails.add(cell.detail);
+  }
+
+  /** Rebuild the 20 cm occupancy that one fine volume contributes. */
+  private downsample(detail: ArchitecturalDetail) {
+    for (const key of this.fineKeys.get(detail) ?? []) if (this.fine.get(key)?.detail === detail) this.fine.delete(key);
+    const { volume, origin } = detail;
+    const size = volume.voxelSizeM;
+    const { sx, sy, sz, data } = volume;
+    const cellsAlong = (count: number, start: number, toIndex: (value: number) => number) =>
+      Int32Array.from({ length: count }, (_, cell) => toIndex(start + (cell + 0.5) * size));
+    const ix = cellsAlong(sx, origin[0], indexX),
+      iy = cellsAlong(sy, origin[1], indexY),
+      iz = cellsAlong(sz, origin[2], indexZ);
+    const ni = ix[sx - 1] - ix[0] + 1,
+      nj = iy[sy - 1] - iy[0] + 1,
+      nk = iz[sz - 1] - iz[0] + 1;
+    const counts = new Uint16Array(ni * nj * nk);
+    const materials = new Uint8Array(ni * nj * nk);
+    let cursor = 0;
+    for (let z = 0; z < sz; z++)
+      for (let y = 0; y < sy; y++)
+        for (let x = 0; x < sx; x++) {
+          const value = data[cursor++];
+          if (!value) continue;
+          const slot = ix[x] - ix[0] + ni * (iy[y] - iy[0] + nj * (iz[z] - iz[0]));
+          counts[slot]++;
+          materials[slot] = simulationMaterial(value);
+        }
+    const threshold = Math.max(1, Math.ceil(FINE_FILL_FRACTION * (VOXEL_SIZE_M / size) ** 3));
+    const keys: number[] = [];
+    for (let slot = 0; slot < counts.length; slot++) {
+      if (counts[slot] < threshold) continue;
+      const i = ix[0] + (slot % ni),
+        j = iy[0] + (Math.floor(slot / ni) % nj),
+        k = iz[0] + Math.floor(slot / (ni * nj));
+      if (i < 0 || j < 0 || k < 0 || i >= GRID_X || j >= GRID_Y || k >= GRID_Z) continue;
+      const key = cellKey(i, j, k);
+      this.fine.set(key, { material: materials[slot], detail });
+      keys.push(key);
+    }
+    this.fineKeys.set(detail, keys);
+  }
+
+  private refreshFine(details: readonly ArchitecturalDetail[]) {
+    for (const detail of details) {
+      this.downsample(detail);
+      this.changedDetails.add(detail);
+    }
+  }
+
+  /** Fine craters and soot for a carve the 20 cm cells have already received. */
+  finishCarve(op: VoxelCarveOp) {
+    this.refreshFine(carveArchitecturalDetails(this.world, op).changed);
+    if (op.kind === 'sphere' && op.strength >= 1.5) this.scorch(op.center, op.radiusM * 1.45, op.seed);
+  }
+
+  /** Drop fine pieces whose support was removed by a collapse rather than by a carve. */
+  settle() {
+    this.refreshFine(settleArchitecturalDetails(this.world).changed);
+  }
+
+  /** Char the solid cells around a blast. Appearance only: the material is unchanged. */
+  private scorch(center: Vec3, radius: number, seed: number) {
+    for (let k = indexZ(center[2] - radius); k <= indexZ(center[2] + radius); k++)
+      for (let j = indexY(center[1] - radius); j <= indexY(center[1] + radius); j++)
+        for (let i = indexX(center[0] - radius); i <= indexX(center[0] + radius); i++) {
+          const raw = this.world.get(i, j, k);
+          if (!raw || raw & VOXEL_FLAG_SCORCHED) continue;
+          const distance = Math.hypot(centerX(i) - center[0], centerY(j) - center[1], centerZ(k) - center[2]) / radius;
+          const noise = (((Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(k, 83492791) ^ seed) >>> 0) % 1000) / 1000;
+          if (distance < 1 && noise > distance * distance) this.write(i, j, k, raw | VOXEL_FLAG_SCORCHED);
+        }
+  }
+
+  /** Excavate one ground column down to a crater depth, keeping the lowest ground cell. */
+  excavate(x: number, z: number, depth: number) {
+    const i = indexX(x),
+      k = indexZ(z);
+    const street = streetElevationAt(centerX(i), centerZ(k));
+    const floor = street - depth + GROUND_TOLERANCE_M;
+    let j = indexY(street + GROUND_TOLERANCE_M);
+    for (; j > 0 && centerY(j) >= floor; j--) {
+      if (!this.world.get(i, j - 1, k)) break;
+      const raw = this.world.get(i, j, k);
+      if (!raw) continue;
+      if (j % 2 === 0) this.sample(i, j, k, simulationMaterial(raw));
+      this.write(i, j, k, VoxelMat.Air);
+    }
+    const bed = this.world.get(i, j, k);
+    if (bed) this.write(i, j, k, bed | VOXEL_FLAG_SCORCHED);
+  }
+
+  /** Restore the untouched city. */
+  reset() {
+    for (const [index, voxels] of this.pristineChunks) {
+      const [cx, cy, cz] = chunkCoordsOf(index);
+      for (let n = 0; n < CHUNK_VOLUME; n++) {
+        this.world.set((cx << 4) + (n & 15), (cy << 4) + ((n >> 4) & 15), (cz << 4) + (n >> 8), voxels[n]);
+      }
+    }
+    this.pristineChunks.clear();
+    for (const [detail, data] of this.pristineDetails) {
+      detail.volume.data.set(data);
+      this.changedDetails.add(detail);
+    }
+    this.fine.clear();
+    for (const [key, cell] of this.pristineFine) this.fine.set(key, cell);
+    primeArchitecturalDetails(this.world);
+    this.removedSamples = [];
+  }
+
+  /** Visit changed chunks in ascending order, for state hashing. */
+  forEachModifiedChunk(visit: (key: number, chunk: Uint8Array) => void) {
+    for (const key of [...this.pristineChunks.keys()].sort((a, b) => a - b)) {
+      visit(key, this.world.chunks[key]?.voxels ?? new Uint8Array(CHUNK_VOLUME));
+    }
+  }
+}

@@ -146,17 +146,29 @@ export function decodeSpawn(bytes: Uint8Array) {
   return { world, layout, occupancy, assets, spawn: decodeMeshes(meshBytes, world.road) };
 }
 
-async function download(url: URL) {
+async function download(url: URL, onFraction?: (fraction: number) => void) {
   const response = await fetch(url);
   if (!response.ok || !response.body) throw new Error(`City stream failed (${response.status})`);
-  const decompressed = response.body.pipeThrough(new DecompressionStream('gzip'));
-  return { data: new Uint8Array(await new Response(decompressed).arrayBuffer()), size: Number(response.headers.get('Content-Length')) };
+  const size = Number(response.headers.get('Content-Length'));
+  let body = response.body;
+  if (onFraction && size > 0) {
+    let received = 0;
+    body = body.pipeThrough(new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+      transform(chunk, controller) {
+        received += chunk.byteLength;
+        onFraction(Math.min(1, received / size));
+        controller.enqueue(chunk);
+      },
+    }));
+  }
+  const decompressed = body.pipeThrough(new DecompressionStream('gzip'));
+  return { data: new Uint8Array(await new Response(decompressed).arrayBuffer()), size };
 }
 
 /** Request the spawn corridor before the surrounding blocks. The first packet
  * contains the whole mutable world, so offscreen shadows and collisions work. */
-export async function loadSanFranciscoCity(): Promise<CityStream> {
-  const first = await download(new URL('./city_data/san_francisco_spawn.bin', import.meta.url));
+export async function loadSanFranciscoCity(onSpawnBytes?: (fraction: number) => void): Promise<CityStream> {
+  const first = await download(new URL('./city_data/san_francisco_spawn.bin', import.meta.url), onSpawnBytes);
   const blocks = download(new URL('./city_data/san_francisco_blocks.bin', import.meta.url));
   const city = decodeSpawn(first.data);
   const stream: CityStream = {

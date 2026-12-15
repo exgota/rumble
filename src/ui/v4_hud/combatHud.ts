@@ -1,12 +1,14 @@
 import { layer, write } from './layer';
-import { grappleGlyph, weapon, type WeaponId } from './weaponCatalog';
+import type { V4WeaponId } from '../../shared/v4_protocol';
+import { grappleGlyph, weaponGlyph } from './weaponCatalog';
 
-export type KnockoutCause = 'airshot' | 'wall' | 'cybercab_crush' | 'derailed' | 'bay_dunk' | 'damage';
+export type KnockoutCause = 'airshot' | 'wall' | 'facade' | 'cybercab_crush' | 'derailed' | 'bay_dunk' | 'damage';
 export type Side = 'you' | 'rival';
 
 export function knockoutLabel(cause: KnockoutCause, speed?: number) {
   if (cause === 'airshot') return 'AIRSHOT';
   if (cause === 'wall') return speed === undefined ? 'WALL' : `WALL · ${Math.round(speed)} m/s`;
+  if (cause === 'facade') return 'FACADE CRUSH';
   if (cause === 'cybercab_crush') return 'CYBERCAB CRUSH';
   if (cause === 'derailed') return 'DERAILED';
   if (cause === 'bay_dunk') return 'BAY DUNK';
@@ -21,8 +23,8 @@ export interface CombatHudState {
   clockSeconds: number;
   health: number;
   shield: number;
-  /** Match: the two picks. Sandbox: all six. */
-  weapons: readonly WeaponId[];
+  /** Match: the two picks. Sandbox: the six weapons and the five toys. */
+  weapons: readonly V4WeaponId[];
   activeIndex: number;
   ammo: number | null;
   magazine: number | null;
@@ -40,7 +42,7 @@ export interface Knockout {
   cause: KnockoutCause;
   speed?: number;
   attacker: Side;
-  weapon?: WeaponId;
+  weapon?: V4WeaponId;
 }
 
 const ringLength = 2 * Math.PI * 27;
@@ -110,7 +112,7 @@ export function combatHud(host: HTMLElement) {
   function buildSlots(state: CombatHudState) {
     slots.innerHTML =
       state.weapons
-        .map((id, index) => `<span class="slot" data-weapon="${id}">${index + 1}${weapon(id).glyph}</span>`)
+        .map((id, index) => `<span class="slot" data-weapon="${id}">${'1234567890-'[index]}${weaponGlyph(id)}</span>`)
         .join('') +
       `<span class="slot hook">RMB${grappleGlyph}</span>
       <span class="charges"><svg viewBox="0 0 64 64">
@@ -158,7 +160,7 @@ export function combatHud(host: HTMLElement) {
       slots.querySelector('.hook')!.classList.toggle('live', state.grappling);
       if (glyph.dataset.weapon !== active) {
         glyph.dataset.weapon = active;
-        glyph.innerHTML = weapon(active).glyph;
+        glyph.innerHTML = weaponGlyph(active);
       }
       const ammoMarkup =
         state.ammo === null ? '∞' : state.magazine === null ? `${state.ammo}<small>%</small>` : `${state.ammo}<small>/${state.magazine}</small>`;
@@ -227,7 +229,7 @@ export function combatHud(host: HTMLElement) {
       const victim = attacker === 'you' ? 'RIVAL' : 'YOU';
       const line = document.createElement('div');
       line.className = 'edged';
-      line.innerHTML = `<span class="${attacker}">${attacker.toUpperCase()}</span>${used ? weapon(used).glyph : '✕'}<span class="${
+      line.innerHTML = `<span class="${attacker}">${attacker.toUpperCase()}</span>${used ? weaponGlyph(used) : '✕'}<span class="${
         attacker === 'you' ? 'rival' : 'you'
       }">${victim}</span>`;
       feed.prepend(line);

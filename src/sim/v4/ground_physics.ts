@@ -12,12 +12,13 @@ import type { CraterField } from './voxel_field.ts';
 const TILE_SIZE_M = 8;
 const TILE_CELLS = 20; // 0.4 m resolution
 const TILE_ORIGIN_X = SF_WORLD_BOUNDS.minX;
-const TILE_ORIGIN_Z = BAY_SEAWALL_Z;
 const TILES_X = Math.ceil((SF_WORLD_BOUNDS.maxX - SF_WORLD_BOUNDS.minX) / TILE_SIZE_M);
-const TILES_Z = Math.ceil((SF_WORLD_BOUNDS.maxZ + 6 - BAY_SEAWALL_Z) / TILE_SIZE_M);
 
 export class GroundPhysics {
-  private readonly tiles: (R.Collider | null)[] = new Array(TILES_X * TILES_Z).fill(null);
+  // The seawall belongs to the installed terrain profile, so the Z extent is read per instance.
+  private readonly originZ = BAY_SEAWALL_Z;
+  private readonly tilesZ = Math.ceil((SF_WORLD_BOUNDS.maxZ + 6 - BAY_SEAWALL_Z) / TILE_SIZE_M);
+  private readonly tiles: (R.Collider | null)[] = new Array(TILES_X * this.tilesZ).fill(null);
   private readonly dirty = new Set<number>();
   private readonly heights = new Float32Array((TILE_CELLS + 1) * (TILE_CELLS + 1));
   tileRebuilds = 0;
@@ -29,7 +30,7 @@ export class GroundPhysics {
   ) {}
 
   build() {
-    for (let tz = 0; tz < TILES_Z; tz++) for (let tx = 0; tx < TILES_X; tx++) this.buildTile(tx, tz);
+    for (let tz = 0; tz < this.tilesZ; tz++) for (let tx = 0; tx < TILES_X; tx++) this.buildTile(tx, tz);
     const width = SF_WORLD_BOUNDS.maxX - SF_WORLD_BOUNDS.minX + 40;
     const bayDepth = BAY_SEAWALL_Z - SF_WORLD_BOUNDS.minZ + 20;
     const seabed = this.world.createCollider(
@@ -57,7 +58,7 @@ export class GroundPhysics {
       this.world.removeCollider(previous, true);
     }
     const x0 = TILE_ORIGIN_X + tx * TILE_SIZE_M,
-      z0 = TILE_ORIGIN_Z + tz * TILE_SIZE_M;
+      z0 = this.originZ + tz * TILE_SIZE_M;
     const step = TILE_SIZE_M / TILE_CELLS;
     // Heights matrix is (rows along Z) x (columns along X), stored column-major.
     for (let column = 0; column <= TILE_CELLS; column++) {
@@ -82,8 +83,8 @@ export class GroundPhysics {
   markDirty(x: number, z: number, radius: number) {
     const tx0 = Math.max(0, Math.floor((x - radius - 0.4 - TILE_ORIGIN_X) / TILE_SIZE_M)),
       tx1 = Math.min(TILES_X - 1, Math.floor((x + radius + 0.4 - TILE_ORIGIN_X) / TILE_SIZE_M));
-    const tz0 = Math.max(0, Math.floor((z - radius - 0.4 - TILE_ORIGIN_Z) / TILE_SIZE_M)),
-      tz1 = Math.min(TILES_Z - 1, Math.floor((z + radius + 0.4 - TILE_ORIGIN_Z) / TILE_SIZE_M));
+    const tz0 = Math.max(0, Math.floor((z - radius - 0.4 - this.originZ) / TILE_SIZE_M)),
+      tz1 = Math.min(this.tilesZ - 1, Math.floor((z + radius + 0.4 - this.originZ) / TILE_SIZE_M));
     for (let tz = tz0; tz <= tz1; tz++) for (let tx = tx0; tx <= tx1; tx++) this.dirty.add(tx + tz * TILES_X);
   }
 

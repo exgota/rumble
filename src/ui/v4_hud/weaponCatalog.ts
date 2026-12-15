@@ -1,7 +1,7 @@
-import type { PrimaryWeaponId, SecondaryWeaponId } from '../../shared/v4_protocol';
+import type { PvpWeaponId, ToyboxWeaponId, V4WeaponId } from '../../shared/v4_protocol';
 
 /** The six full weapons of the pick-any-two sandbox, keyed by the shared protocol ids. */
-export type WeaponId = PrimaryWeaponId | Exclude<SecondaryWeaponId, 'structural_winch'>;
+export type WeaponId = PvpWeaponId;
 export type WeaponPair = [WeaponId, WeaponId];
 
 export interface Weapon {
@@ -38,7 +38,7 @@ export const WEAPONS: readonly Weapon[] = [
     ),
   },
   {
-    id: 'kinetic_rifle',
+    id: 'kinetic_carbine',
     name: 'CARBINE',
     line: 'HITSCAN · FIVE BODY HITS DROP A DUMMY',
     stats: [['HIT', 3], ['SPEED', 5], ['CHAOS', 1]],
@@ -115,6 +115,41 @@ export const grappleGlyph = svg(
     accent('M83.5 13H91L93 15V25L91 27H83.5L81.5 25V15Z'),
 );
 
-export const DEFAULT_PAIR: WeaponPair = ['rocket_launcher', 'kinetic_rifle'];
+/** The five Solo Sandbox toys, which never appear in the loadout picker. */
+export const TOYS: readonly { id: ToyboxWeaponId; name: string; glyph: string }[] = [
+  {
+    id: 'deep_bore',
+    name: 'DEEP BORE',
+    glyph: svg(shell('M8 13H62V27H8ZM62 9H72V31H62ZM72 12L116 20L72 28Z') + accent('M20 13H28V27H20ZM40 13H48V27H40Z')),
+  },
+  {
+    id: 'faultline',
+    name: 'FAULTLINE',
+    glyph: svg(shell('M6 30L36 12L54 24L78 6L96 18L114 10V17L96 26L79 15L55 33L37 21L6 39Z') + accent('M6 4H114V9H6Z')),
+  },
+  {
+    id: 'winch',
+    name: 'WINCH',
+    glyph: svg(
+      shell('M14 8H52V32H14ZM52 18H88V22H52ZM88 12H96V28H108V22H114V34H88Z') + accent('M22 8H28V32H22ZM38 8H44V32H38Z'),
+    ),
+  },
+  {
+    id: 'vortex_core',
+    name: 'VORTEX',
+    glyph: svg(
+      shell('M60 2A18 18 0 1 1 42 20H49A11 11 0 1 0 60 9ZM60 14A6 6 0 1 1 54 20H59V19H60Z') + accent('M14 17H34V22H14ZM86 18H106V23H86Z'),
+    ),
+  },
+  {
+    id: 'airstrike',
+    name: 'STRIKE',
+    glyph: svg(shell('M55 2H65V24H73L60 34L47 24H55Z') + accent('M24 33H96V38H24Z')),
+  },
+];
+
+export const DEFAULT_PAIR: WeaponPair = ['rocket_launcher', 'kinetic_carbine'];
 
 export const weapon = (id: WeaponId) => WEAPONS.find((entry) => entry.id === id)!;
+
+export const weaponGlyph = (id: V4WeaponId) => (WEAPONS.find((entry) => entry.id === id) ?? TOYS.find((entry) => entry.id === id))!.glyph;

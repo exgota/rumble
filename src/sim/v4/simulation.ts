@@ -63,9 +63,9 @@ import {
   type V4SimEvent,
   type V4Telemetry,
 } from './simulation_types.ts';
-import { BAY_WATER_SURFACE_Y, createCityLayout, flythroughCameraAt, isBayWater, type CityLayout, type SpawnPoint } from './terrain.ts';
+import { BAY_WATER_SURFACE_Y, createCityLayout, flythroughCameraAt, installTerrainProfile, isBayWater, type CityLayout, type SpawnPoint, type TerrainProfile } from './terrain.ts';
 import { CABLE_CAR_DIMENSIONS, CYBERCAB_DIMENSIONS, TrafficSystem, type TrafficEvent } from './traffic_ragdoll.ts';
-import { CraterField, StructureGenerator, VoxelField } from './voxel_field.ts';
+import { CraterField, StructureGenerator, VoxelField, type StructureSource } from './voxel_field.ts';
 import {
   FIXED_STEP_SEC,
   TICKS_PER_SECOND,
@@ -133,6 +133,15 @@ export interface V4SimulationOptions {
   autoBegin?: boolean;
   /** Bots act on their own (default true). */
   botsEnabled?: boolean;
+  /** A city with authored voxels. Without one the procedural California Street slice is built. */
+  city?: CityDefinition;
+}
+
+/** Everything the simulation reads about the city it runs on. */
+export interface CityDefinition {
+  terrain: TerrainProfile;
+  createLayout(seed: number): CityLayout;
+  createVoxels(layout: CityLayout): { generator: StructureSource; field: VoxelField; craters: CraterField };
 }
 
 export type V4InputProvider = (tick: number) => readonly (V4PlayerInput | undefined)[];
@@ -191,7 +200,7 @@ export class V4Simulation implements CombatHost, MatchHost {
   readonly seed: number;
   readonly mode: V4MatchMode;
   readonly layout: CityLayout;
-  readonly generator: StructureGenerator;
+  readonly generator: StructureSource;
   readonly field: VoxelField;
   readonly craters: CraterField;
   readonly registry = new ColliderRegistry();
@@ -241,10 +250,17 @@ export class V4Simulation implements CombatHost, MatchHost {
     this.seed = options.seed | 0;
     this.mode = options.mode;
     this.botsEnabled = options.botsEnabled ?? true;
-    this.layout = createCityLayout(this.seed);
-    this.generator = new StructureGenerator(this.layout);
-    this.field = new VoxelField(this.generator);
-    this.craters = new CraterField();
+    const city = options.city;
+    installTerrainProfile(city?.terrain);
+    if (city) {
+      this.layout = city.createLayout(this.seed);
+      ({ generator: this.generator, field: this.field, craters: this.craters } = city.createVoxels(this.layout));
+    } else {
+      this.layout = createCityLayout(this.seed);
+      this.generator = new StructureGenerator(this.layout);
+      this.field = new VoxelField(this.generator);
+      this.craters = new CraterField();
+    }
     this.trafficEmitter = { tick: 0, emit: (event) => this.pushEvent(event) };
     this.movementEnvironment = {
       isSolidVoxel: (ix, iy, iz) => this.field.isSolidVoxel(ix, iy, iz),
@@ -381,6 +397,7 @@ export class V4Simulation implements CombatHost, MatchHost {
       c4Slots: this.emptyChargeSlots(),
       c4HoldTicks: 0,
       c4HoldSpent: false,
+      c4DetonateIntent: false,
       lastDamager: -1,
       lastDamagerTick: -100000,
       portalFlingCredit: -1,
@@ -1205,7 +1222,7 @@ export class V4Simulation implements CombatHost, MatchHost {
       c4ChargesAvailable: this.mode === 'solo' ? charge.slots : player.c4Slots.filter((slot) => slot.chargeId < 0 && slot.rechargeTicks === 0).length,
       c4Cooldowns: player.c4Slots.map((slot) => slot.rechargeTicks / TICKS_PER_SECOND),
       c4ArmedPositions: this.combat.charges.filter((candidate) => candidate.owner === player.index && candidate.armed).map((candidate) => copyVec3(candidate.position)),
-      c4DetonateHoldProgress: clamp(player.c4HoldTicks / ticksFor(charge.holdSec), 0, 1),
+      c4DetonateHoldProgress: player.c4DetonateIntent ? clamp(player.c4HoldTicks / ticksFor(charge.holdSec), 0, 1) : 0,
       c4Events: this.combat.c4Events.filter((event) => this.tick - event.tick <= TICKS_PER_SECOND),
       damageNumbers: player.damageEvents.filter((event) => this.tick - event.tick <= DAMAGE_NUMBER_TICKS),
       hitmarkerKind: hitmarker && this.tick - hitmarker.tick <= HITMARKER_TICKS ? hitmarker.kind : null,

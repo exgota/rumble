@@ -145,12 +145,12 @@ try {
   assert.equal(await text('.rumble-picker .clock'), '0:30');
   assert.ok(await page.locator('.rumble-picker .lock').isDisabled());
   await tile('rocket_launcher').click();
-  await tile('kinetic_rifle').click();
+  await tile('kinetic_carbine').click();
   await tile('thermal_cutter').click();
-  assert.deepEqual((await match()).picker.picks, ['thermal_cutter', 'kinetic_rifle'], 'a third pick replaces the oldest');
+  assert.deepEqual((await match()).picker.picks, ['thermal_cutter', 'kinetic_carbine'], 'a third pick replaces the oldest');
   await tile('thermal_cutter').click();
   await tile('rocket_launcher').click();
-  assert.deepEqual((await match()).picker.picks, ['rocket_launcher', 'kinetic_rifle']);
+  assert.deepEqual((await match()).picker.picks, ['rocket_launcher', 'kinetic_carbine']);
   const frozen = (await lobby()).eye;
   await advance(1);
   assert.deepEqual((await lobby()).eye, frozen);
@@ -170,7 +170,7 @@ try {
   assert.equal(await page.locator('.rumble-combat .pips.you i').count(), 5);
   assert.deepEqual(
     await page.locator('.rumble-combat .slot[data-weapon]').evaluateAll((slots) => slots.map((slot) => slot.dataset.weapon)),
-    ['rocket_launcher', 'kinetic_rifle'],
+    ['rocket_launcher', 'kinetic_carbine'],
   );
   await flow('aimAtRival', 1.2);
   await fire(0.4);
@@ -270,7 +270,7 @@ try {
   await advance(3.1);
   let state = await match();
   assert.deepEqual([state.phase, state.score, state.rivalScore], ['live', 0, 0]);
-  assert.deepEqual(state.picks, ['frag_mortar', 'kinetic_rifle'], 'a rematch keeps the kit');
+  assert.deepEqual(state.picks, ['frag_mortar', 'kinetic_carbine'], 'a rematch keeps the kit');
 
   check('time limit decides an unequal score');
   await flow('knockOut', 'damage');
@@ -298,7 +298,7 @@ try {
   await advance(31);
   state = await match();
   assert.deepEqual([state.phase, state.scoreTarget], ['live', 8]);
-  assert.deepEqual(state.picks, ['rocket_launcher', 'kinetic_rifle']);
+  assert.deepEqual(state.picks, ['rocket_launcher', 'kinetic_carbine']);
   assert.equal(await page.locator('.rumble-combat .pips.rival i').count(), 8);
 
   check('in-game settings apply immediately');
@@ -352,7 +352,7 @@ try {
   assert.equal(await page.locator('.rumble-combat .slot[data-weapon]').count(), 6);
   assert.ok(await page.locator('.rumble-combat .score').isHidden());
   assert.ok(await page.locator('.rumble-combat .reset').isVisible());
-  for (const [index, id] of ['rocket_launcher', 'kinetic_rifle', 'thermal_cutter', 'frag_mortar', 'gravity_sling', 'portal_projector'].entries()) {
+  for (const [index, id] of ['rocket_launcher', 'kinetic_carbine', 'thermal_cutter', 'frag_mortar', 'gravity_sling', 'portal_projector'].entries()) {
     await page.keyboard.press(String(index + 1));
     await advance(0.4);
     assert.equal((await match()).viewmodel, id);
