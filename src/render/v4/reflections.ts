@@ -73,7 +73,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let z = textureLoad(depthTex, p, 0);
   let nw = textureLoad(normalTex, p, 0);
   let n = normalize(nw.xyz);
-  let rough = max(0.08, textureLoad(materialTex, p, 0).g);
+  let rough = max(0.055, textureLoad(materialTex, p, 0).g);
   let wp = reconstructWorld(vec2<f32>(p) + 0.5, z);
   let view = normalize(frame.camPos.xyz - wp);
   let origin = wp + n * select(0.14, 0.035, nw.w >= 16.0);
@@ -129,7 +129,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   if (any(p >= resolution)) { return; }
   let mt = textureLoad(materialTex, p, 0);
   if (!wantsReflection(mt)) { textureStore(resolved, p, vec4<f32>(0.0)); return; }
-  let rough = max(mt.g, 0.08);
+  let rough = max(mt.g, 0.055);
   let n = normalize(textureLoad(normalTex, p, 0).xyz);
   let wp = pointAt(p, textureLoad(depthTex, p, 0));
   let view = normalize(frame.camPos.xyz - wp);

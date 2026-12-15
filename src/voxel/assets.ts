@@ -51,13 +51,13 @@ export interface CrashDummyPart {
 
 export type ViewmodelWeaponId = 'rocket_launcher' | 'structural_winch' | 'gravity_sling' | 'portal_projector';
 
-/** Cybercab, 5 cm traffic / 2.5 cm silver hero, 1.75 x 1.40 x 4.25 m. */
+/** Cybercab, 5 cm traffic / 2 cm silver hero, 1.75 x 1.40 x 4.25 m. */
 export function buildCybercabAsset(finish: 'gold' | 'silver' = 'gold'): HeroVoxelAsset {
-  const built = finish === 'silver' ? buildCybercabVolume(0.025, Appearance.Silver) : buildCybercabVolume(0.05);
+  const built = finish === 'silver' ? buildCybercabVolume(0.02, Appearance.Silver) : buildCybercabVolume(0.05);
   return { name: 'cybercab', volume: built.volume, pivot: built.pivot };
 }
 
-/** Double-ended California Street cable car, 5 cm voxels, 2.4 x 3.1 x 9.2 m. */
+/** Double-ended California Street cable car, 2.5 cm voxels, 2.4 x 3.1 x 9.2 m below the bell. */
 export function buildCableCarAsset(): HeroVoxelAsset {
   const built = buildCableCarVolume();
   return { name: 'cable_car', volume: built.volume, pivot: built.pivot };
@@ -68,7 +68,7 @@ export function buildCrashTestDummyParts(): CrashDummyPart[] {
   return buildCrashTestDummyPartList();
 }
 
-/** First-person weapon viewmodel (2.5 cm voxels), pivot at the main grip. */
+/** First-person weapon viewmodel (1.5 cm launcher, 2.5 cm other tools), pivot at the main grip. */
 export function buildWeaponViewmodelAsset(id: ViewmodelWeaponId): HeroVoxelAsset {
   const built = buildWeaponViewmodelVolume(id);
   return { name: id, volume: built.volume, pivot: built.pivot };

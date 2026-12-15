@@ -478,6 +478,8 @@ function buildStreetFurniture(ctx: CityContext): WireSpan[] {
       }
     }
   }
+  // A tree shades the east corner, between the final lamp and the crosswalk.
+  buildStreetTree(ctx, treeX, 29.8, 302);
   // Parallel streets.
   for (const [zLo, zHi] of [SEGMENTS.blockA, SEGMENTS.blockB]) {
     for (const side of [-1, 1] as const) {

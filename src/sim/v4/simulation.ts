@@ -307,7 +307,7 @@ export class V4Simulation implements CombatHost, MatchHost {
     this.ground = new GroundPhysics(this.world, this.registry, this.craters);
     this.ground.build();
     this.traffic = new TrafficSystem(this.world, this.registry, this.layout, this.seed);
-    this.traffic.spawnInitial();
+    this.traffic.spawnInitial(this.mode === 'solo');
   }
 
   /** Restore the pristine city: voxels, craters, rails, islands, traffic. Used on rematch and reset. */

@@ -19,7 +19,7 @@ import type { PvpWeaponId, V4HudState, V4MatchMode, V4WeaponId, Vec3 } from '../
 import { loadSanFranciscoCity } from '../../voxel/city_stream';
 import { bootLoader } from '../../ui/v4_shell/bootLoader';
 import { lobbyShell, type Match } from '../../ui/v4_shell/lobbyShell';
-import { LobbyChoreography } from '../../ui/v4_shell/lobbyChoreography';
+import { LobbyChoreography, lobbyCabPosition, lobbyCabYaw, lobbyCableCarZ, menuFieldOfView, trackCenter } from '../../ui/v4_shell/lobbyChoreography';
 import { combatHud } from '../../ui/v4_hud/combatHud';
 import { loadoutPicker } from '../../ui/v4_hud/loadoutPicker';
 import { deathCam, matchEnd } from '../../ui/v4_hud/matchOverlays';
@@ -27,7 +27,7 @@ import { loadSettings, settingsOverlay, type GameSettings } from '../../ui/v4_hu
 import { weapon as catalogWeapon, WEAPONS, type WeaponPair } from '../../ui/v4_hud/weaponCatalog';
 
 /** The lobby's road frame sits on the flat crossing, looking down California Street. */
-const LOBBY_ANCHOR: Vec3 = [0, SAN_FRANCISCO_TERRAIN.elevationAt(0, 38), 38];
+const LOBBY_ANCHOR: Vec3 = [0, SAN_FRANCISCO_TERRAIN.elevationAt(0, 34.2), 34.2];
 /** Live traffic this close to the lobby stays out of the menu shot. */
 const LOBBY_CLEARING_M = 14;
 const PICK_SECONDS = 30;
@@ -97,8 +97,16 @@ export async function startGameClient(host: HTMLElement) {
 
   // ---------------------------------------------------------------- views
   const camera = new THREE.PerspectiveCamera(68, innerWidth / innerHeight, 0.05, 400);
-  const lobbyCamera = new THREE.PerspectiveCamera(37, innerWidth / innerHeight, 0.05, 400);
+  const lobbyCamera = new THREE.PerspectiveCamera(menuFieldOfView(innerWidth / innerHeight), innerWidth / innerHeight, 0.05, 400);
   const lobby = new LobbyChoreography(lobbyCamera);
+  // The cast shares the exact voxel volumes, pivots and lighting used by live traffic.
+  const lobbyVolumes = [
+    [lobby.cab, renderer.addVoxelEntity(presenter.champagne.volume, { pivot: presenter.champagne.pivot })],
+    [lobby.cableCar, renderer.addVoxelEntity(city.assets.cableCar.volume, { pivot: city.assets.cableCar.pivot })],
+    [lobby.ghost, renderer.addVoxelEntity(city.assets.cableCar.volume, { pivot: city.assets.cableCar.pivot })],
+    [lobby.prop, renderer.addVoxelEntity(lobby.propAsset.volume, { pivot: lobby.propAsset.pivot, viewmodel: true, castsShadow: true })],
+  ] as const;
+  const worldPosition = new THREE.Vector3();
   const lobbyFrame = new THREE.Matrix4().makeTranslation(...LOBBY_ANCHOR);
   const firstPerson = createFirstPerson(renderer, camera);
   const hud = combatHud(host);
@@ -266,16 +274,16 @@ export async function startGameClient(host: HTMLElement) {
     firstPerson.show(false);
     controls.release();
     sound.reset();
-    lobby.reset();
     resetLobbyProps();
+    lobby.reset();
     shell.reset();
     await createSimulation('solo');
   }
 
   function resetLobbyProps() {
-    lobby.cab.position.set(3.05, 0, -0.32);
-    lobby.cab.rotation.set(0, 0.08, 0);
-    lobby.cableCar.position.set(1.6, 0, -12.55);
+    lobby.cab.position.copy(lobbyCabPosition);
+    lobby.cab.rotation.set(0, lobbyCabYaw, 0);
+    lobby.cableCar.position.set(trackCenter, 0, lobbyCableCarZ);
     lobby.cableCar.rotation.set(0, 0, 0);
     setOnStreet(lobby.cableCar);
     lobby.cab.visible = lobby.cableCar.visible = lobby.prop.visible = true;
@@ -286,8 +294,8 @@ export async function startGameClient(host: HTMLElement) {
   function departLobbyProps(seconds: number) {
     if (departing < 0) return;
     departing += seconds;
-    lobby.cab.position.z = -0.32 + 1.5 * departing * departing;
-    lobby.cableCar.position.z = -12.55 - 2.2 * departing - 0.3 * departing * departing;
+    lobby.cab.position.z = lobbyCabPosition.z + 1.5 * departing * departing;
+    lobby.cableCar.position.z = lobbyCableCarZ - 2.2 * departing - 0.3 * departing * departing;
     setOnStreet(lobby.cab);
     setOnStreet(lobby.cableCar);
     lobby.cab.visible = lobby.cab.position.z < 45;
@@ -382,7 +390,7 @@ export async function startGameClient(host: HTMLElement) {
   function resize() {
     renderer.resize(innerWidth * renderScale, innerHeight * renderScale);
     camera.aspect = lobbyCamera.aspect = innerWidth / innerHeight;
-    lobby.lobbyFieldOfView = Math.max(37, Math.min(64, 37 / camera.aspect));
+    lobby.lobbyFieldOfView = menuFieldOfView(camera.aspect);
     if (!lobby.arrived && lobby.actor.motion !== 'lobby_drop_in') lobbyCamera.fov = lobby.lobbyFieldOfView;
     camera.updateProjectionMatrix();
     lobbyCamera.updateProjectionMatrix();
@@ -561,7 +569,10 @@ export async function startGameClient(host: HTMLElement) {
 
     const snapshot = sim.snapshot();
     const inMenu = stage === 'menu' || stage === 'drop';
+    const highResolution = settings.graphics === 'high' || settings.graphics === 'ultra';
+    renderer.setResolutionFloor(highResolution ? (stage === 'menu' && renderer.backendKind === 'webgpu' ? 1 : 0.75) : 0);
     if (inMenu) {
+      snapshot.dummies = [];
       const clear = (vehicle: { position: Vec3 }) => Math.hypot(vehicle.position[0] - LOBBY_ANCHOR[0], vehicle.position[2] - LOBBY_ANCHOR[2]) > LOBBY_CLEARING_M;
       snapshot.cybercabs = snapshot.cybercabs.filter(clear);
       snapshot.cableCars = snapshot.cableCars.filter(clear);
@@ -576,8 +587,16 @@ export async function startGameClient(host: HTMLElement) {
     // Lobby set pieces live in the road frame.
     const transform = lobbyFrame;
     if (!lobby.arrived) meshes.add(lobby.actor.body.root, { transform });
-    for (const object of [lobby.cab, lobby.cableCar, lobby.ghost]) meshes.add(object, { transform });
-    if (!lobby.arrived) meshes.add(lobby.prop, { transform });
+    if (lobby.ghost.visible) setOnStreet(lobby.ghost);
+    lobby.prop.visible = !lobby.arrived;
+    for (const [object, entity] of lobbyVolumes) {
+      renderer.setEntityVisible(entity, object.visible);
+      if (object.visible) {
+        if (object === lobby.ghost) renderer.setEntityOpacity(entity, lobby.ghostOpacity);
+        const position = worldPosition.copy(object.position).applyMatrix4(transform);
+        renderer.setEntityTransform(entity, position.toArray(), object.quaternion.toArray());
+      }
+    }
 
     const forward = camera.getWorldDirection(new THREE.Vector3());
     firstPerson.update(

@@ -39,6 +39,7 @@ export const enum Appearance {
   ChampagneSatin = 56,
   TyreRubber = 57,
   TailLamp = 58,
+  MachinedChampagne = 59,
 }
 
 /** Exfoliating London plane bark on street tree trunks. Unlike `Appearance` it is world occupancy.
@@ -89,13 +90,13 @@ export const VOXEL_MATERIALS: readonly VoxelMaterialRenderSpec[] = [
   M(VoxelMat.RoofSlate, 'Roof Slate', [80, 76, 80], 0.78, 0, 0, 1.2, 2000),
   M(VoxelMat.TransamericaStone, 'Transamerica Quartz', [226, 222, 212], 0.66, 0, 0, 3.5, 2400),
   M(VoxelMat.TransamericaGlass, 'Transamerica Glass', [52, 56, 58], 0.08, 0, 0, 0.4, 2500, SurfaceFlag.Glass),
-  M(VoxelMat.CableCarVermilion, 'Cable Car Vermilion', [196, 37, 21], 0.42, 0, 0, 1.6, 700),
-  M(VoxelMat.CableCarCream, 'Cable Car Cream', [236, 222, 192], 0.5, 0, 0, 1.6, 700),
-  M(VoxelMat.CybercabGold, 'Cybercab Champagne Gold', [214, 190, 151], 0.28, 0.54, 0, 3.0, 2700),
-  M(VoxelMat.CybercabGlass, 'Cybercab Glass', [23, 22, 21], 0.04, 0, 0, 0.6, 2500, SurfaceFlag.Glass),
+  M(VoxelMat.CableCarVermilion, 'Cable Car Vermilion', [180, 39, 22], 0.325, 0, 0, 1.6, 700),
+  M(VoxelMat.CableCarCream, 'Cable Car Cream', [249, 229, 187], 0.39, 0, 0, 1.6, 700),
+  M(VoxelMat.CybercabGold, 'Cybercab Champagne Gold', [233, 205, 153], 0.275, 0.58, 0, 3.0, 2700),
+  M(VoxelMat.CybercabGlass, 'Cybercab Glass', [15, 18, 19], 0.055, 0, 0, 0.6, 2500, SurfaceFlag.Glass),
   M(VoxelMat.CybercabLightbarWarm, 'Cybercab Warm Lightbar', [232, 214, 178], 0.26, 0, 0.85, 1.0, 1200, 0, [255, 206, 150]),
-  M(VoxelMat.FoliageOlive, 'Foliage Olive', [98, 120, 58], 0.9, 0, 0, 0.15, 300, SurfaceFlag.Foliage),
-  M(VoxelMat.FoliageDeep, 'Foliage Deep', [52, 82, 40], 0.9, 0, 0, 0.15, 300, SurfaceFlag.Foliage),
+  M(VoxelMat.FoliageOlive, 'Foliage Olive', [96, 115, 54], 0.9, 0, 0, 0.15, 300, SurfaceFlag.Foliage),
+  M(VoxelMat.FoliageDeep, 'Foliage Deep', [43, 68, 31], 0.9, 0, 0, 0.15, 300, SurfaceFlag.Foliage),
   M(VoxelMat.DummyYellow, 'Dummy Yellow', [236, 186, 26], 0.55, 0, 0, 1.2, 900),
   M(VoxelMat.DummyBlack, 'Dummy Black', [26, 26, 28], 0.5, 0, 0, 1.2, 900),
   M(VoxelMat.MetalGunmetal, 'Matte Gunmetal', [70, 72, 74], 0.48, 0.75, 0, 4.0, 7800),
@@ -104,8 +105,9 @@ export const VOXEL_MATERIALS: readonly VoxelMaterialRenderSpec[] = [
   M(VoxelMat.WaterBay, 'Bay Water', [30, 52, 56], 0.04, 0, 0, 0.0, 1000, SurfaceFlag.Wet),
   M(Appearance.Silver, 'Cybercab Silver', [222, 220, 215], 0.24, 0.24, 0, 3, 2700),
   M(PLANE_BARK_MATERIAL, 'Plane Tree Bark', [96, 80, 66], 0.86, 0, 0, 1.4, 600),
-  M(Appearance.ChampagneSatin, 'Cybercab Satin Champagne Gold', [243, 219, 150], 0.31, 0.43, 0, 3, 2700),
+  M(Appearance.ChampagneSatin, 'Cybercab Satin Champagne Gold', [237, 202, 133], 0.254, 0.46, 0, 3, 2700),
   M(Appearance.TyreRubber, 'Cybercab Tyre Rubber', [31, 29, 27], 0.86, 0, 0, 1.2, 1100),
+  M(Appearance.MachinedChampagne, 'Machined Champagne', [250, 220, 162], 0.23, 0.73, 0, 3, 2700),
   M(Appearance.TailLamp, 'Cybercab Tail Lamp', [206, 46, 30], 0.24, 0, 0.6, 1.0, 1200, 0, [255, 58, 30]),
 ];
 

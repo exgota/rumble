@@ -1,8 +1,8 @@
 /**
- * Double-ended California Street cable car (visdev_1 / visdev_2, visdev_3 #05) at 5 cm voxels.
+ * Double-ended California Street cable car (visdev_1 / visdev_2, visdev_3 #05) at 2.5 cm voxels.
  *
- * Cable Car Museum roster: 30 ft 3 in x 8 ft x 10 ft 2 in (9.22 x 2.44 x 3.10 m). On the 5 cm
- * lattice the car is 9.2 x 2.4 x 3.1 m. Layout along Z (symmetric fore and aft):
+ * Cable Car Museum roster: 30 ft 3 in x 8 ft x 10 ft 2 in (9.22 x 2.44 x 3.10 m). On the 2.5 cm
+ * lattice the car is 9.2 x 2.4 x 3.1 m below the bell. Layout along Z (symmetric fore and aft):
  *   |z| < 2.1      enclosed centre cabin: inset lower panels, brass belt rail, framed sash windows
  *   2.1 .. 4.3     open-sided end sections: slatted benches, timber posts, steel grab poles
  *   4.3 .. 4.6     bowed end bulkheads: divided arched windows, gilded dash, headlamp, bumper, pilot
@@ -27,12 +27,13 @@ import {
   shapeFromPredicate,
 } from './assets_geometry';
 
-export const CABLE_CAR_VOXEL_SIZE_M = 0.05;
+export const CABLE_CAR_VOXEL_SIZE_M = 0.025;
 export const CABLE_CAR_LENGTH_M = 9.2;
 export const CABLE_CAR_WIDTH_M = 2.4;
 export const CABLE_CAR_HEIGHT_M = 3.1;
 
-const CELL = CABLE_CAR_VOXEL_SIZE_M;
+// Timber courses use a 5 cm module. The finish, castings and trim use half courses.
+const CELL = 2 * CABLE_CAR_VOXEL_SIZE_M;
 
 /** Shape authored in the +x/+z quadrant, folded to all four quadrants. */
 const quadrant = (shape: BoundedShape): BoundedShape => mirrorSymmetricShape(shape, true, true);
@@ -64,20 +65,6 @@ const endFace = (x0: number, y0: number, x1: number, y1: number, depth: number, 
     const offset = k - (88 - endBow(i));
     return offset >= depth && offset < depth + thickness;
   });
-
-/** Gilded dash ornament, top row first; column 0 sits next to the headlamp. */
-const DASH_ORNAMENT = [
-  '.##########',
-  '.##########',
-  '......####.',
-  '.....####..',
-  '....###....',
-  '...###.....',
-  '..####.....',
-  '.####......',
-  '##########.',
-  '.########..',
-];
 
 /** Cabin sash modules per quarter: jamb, seven-cell light, jamb, pier. */
 const CABIN_WINDOWS = [0, 1, 2, 3].map((n) => 1 + 10 * n);
@@ -188,8 +175,13 @@ function addCabin(model: ImplicitVoxelModel): void {
 /** Open end section: slatted benches, central spine, posts, grab poles, overhead rail and gong. */
 function addOpenSection(model: ImplicitVoxelModel): void {
   // Outward-facing bench: seamed timber seat and backrest over iron brackets and a recessed apron.
-  model.add(cells(9, 22, 42, 21, 23, 86), (x) => (cellIndex(x) === 20 ? VoxelMat.WoodStud : VoxelMat.WoodPlank));
-  model.add(cells(9, 23, 42, 11, 33, 86), (_x, y) => (cellIndex(y) % 3 === 2 ? VoxelMat.WoodPlank : VoxelMat.WoodStud));
+  for (let x = 9; x < 21; x += 3) {
+    model.add(cells(x, 22, 42, x + 2, 23, 86), x === 9 ? VoxelMat.WoodPlank : VoxelMat.WoodStud);
+    model.add(cells(x + 2, 21, 42, x + 3, 22, 86), VoxelMat.WoodPlank);
+  }
+  for (const z of BENCH_SUPPORTS) model.add(cells(9, 21, z, 21, 22, z + 1), VoxelMat.WoodPlank);
+  model.add(cells(9, 23, 42, 10, 33, 86), VoxelMat.WoodPlank);
+  for (let y = 23; y < 33; y += 3) model.add(cells(10, y, 42, 11, y + 2, 86), VoxelMat.WoodStud);
   model.add(cells(11, 14, 42, 12, 22, 86), VoxelMat.CableCarVermilion);
   for (const z of BENCH_SUPPORTS) model.add(cells(18, 14, z, 20, 22, z + 1), VoxelMat.MetalGunmetal);
   // Spine wall, open above the backrests.
@@ -229,17 +221,18 @@ function addOpenSection(model: ImplicitVoxelModel): void {
 function addEndBulkheads(model: ImplicitVoxelModel): void {
   model.add(endFace(0, 14, 22, 50, -1, 2), (_x, y) => {
     const j = cellIndex(y);
-    return j < 33 || j >= 48 ? VoxelMat.CableCarVermilion : VoxelMat.CableCarCream;
+    return j < 16 || j >= 30 ? VoxelMat.CableCarVermilion : VoxelMat.CableCarCream;
   });
   model.paint(endFace(20, 33, 22, 48, -1, 2), VoxelMat.CableCarVermilion);
 
   // Dash: inset gilt frame, mirrored ornament and a blank number plate.
   for (const y of [15, 29]) model.add(endFace(0, y, 20, y + 1, 1), VoxelMat.MetalBrass);
   model.add(endFace(19, 16, 20, 29, 1), VoxelMat.MetalBrass);
-  model.add(
-    cellsWhere([6, 17, 83], [17, 27, 92], (i, j, k) => DASH_ORNAMENT[26 - j]?.[i - 6] === '#' && k === 89 - endBow(i)),
-    VoxelMat.MetalBrass,
-  );
+  // Enamel fields recessed into the ivory dashboard, with a raised pinstriped surround.
+  model.subtract(endFace(8, 19, 17, 27, 0));
+  model.paint(endFace(8, 19, 17, 27, -1), VoxelMat.CableCarVermilion);
+  for (const y of [18, 27]) model.add(endFace(7, y, 18, y + 1, 0), VoxelMat.MetalBrass);
+  for (const x of [7, 17]) model.add(endFace(x, 19, x + 1, 27, 0), VoxelMat.MetalBrass);
   model.add(endFace(0, 25, 5, 28, 1), (x, y) => (cellIndex(y) === 26 && cellIndex(x) < 4 ? VoxelMat.MetalGunmetal : VoxelMat.MetalBrass));
 
   // Headlamp: gunmetal can, brass bezel and a warm lens proud of the dash.
@@ -250,21 +243,28 @@ function addEndBulkheads(model: ImplicitVoxelModel): void {
       return offset >= depth && offset < depth + thickness && lampRadius(i, j) <= radius;
     });
   model.add(lamp(1, 2, 4.2), VoxelMat.MetalGunmetal);
-  model.add(lamp(3, 1, 3.8), (x, y) => (lampRadius(cellIndex(x), cellIndex(y)) > 2.7 ? VoxelMat.MetalBrass : VoxelMat.SteelRail));
-  model.paint(lamp(3, 1, 2), VoxelMat.CybercabLightbarWarm);
+  model.add(lamp(3, 1, 3.8), (x, y) => {
+    const distance = Math.hypot(x, y - 1);
+    if (distance < 0.096) return VoxelMat.CybercabLightbarWarm;
+    if (distance < 0.124) return VoxelMat.SteelRail;
+    if (distance < 0.15) return VoxelMat.MetalGunmetal;
+    return VoxelMat.MetalBrass;
+  });
 
   model.add(endFace(0, 30, 22, 31, 1), VoxelMat.MetalBrass);
   model.add(endFace(0, 31, 22, 32, 1), VoxelMat.CableCarVermilion);
 
-  // Three arched lights: divided glazing set back one cell inside proud timber architraves.
+  // Three open lights with timber transoms. Sunlight passes through to the benches.
   const windows: Array<[number, number, number]> = [
     // [first glazed column, end column, muntin column]
     [0, 5, 1],
     [9, 16, 12],
   ];
   for (const [first, end, muntin] of windows) {
-    model.subtract(endFace(first, 34, end, 46, 0));
-    model.paint(endFace(first, 34, end, 46, -1), (x, y) => (cellIndex(x) === muntin || cellIndex(y) === 41 ? VoxelMat.WoodStud : VoxelMat.GlassDark));
+    model.subtract(endFace(first, 33, end, 47, -1, 2));
+    model.add(endFace(first, 43, end, 44, -1, 2), VoxelMat.WoodStud);
+    model.add(endFace(muntin, 44, muntin + 1, 47, -1, 2), VoxelMat.WoodStud);
+    model.add(endFace(first, 32, end, 33, 1), VoxelMat.CableCarCream);
     model.add(endFace(end - 1, 45, end, 46, 0), VoxelMat.WoodStud);
     model.add(endFace(end, 33, end + 1, 47, 1), VoxelMat.WoodStud);
     if (first > 0) {
@@ -275,6 +275,16 @@ function addEndBulkheads(model: ImplicitVoxelModel): void {
     model.add(endFace(jamb, 46, end + 1, 47, 1), VoxelMat.WoodStud);
     model.add(endFace(jamb, 33, end + 1, 34, 1), VoxelMat.WoodStud);
   }
+  // Quarter-round sash corners, narrow varnished mullions and the brass sill flashing.
+  for (const [first, end] of windows) {
+    for (const x of [end - 1, ...(first === 0 ? [] : [first])]) {
+      model.add(cells(x, 44.5, 88 - endBow(x), x + 1, 46, 89 - endBow(x)), VoxelMat.WoodPlank);
+    }
+    const face = 89 - endBow(end - 1);
+    model.add(cells(first, 32, face, end, 32.5, face + 1.5), VoxelMat.MetalBrass);
+    if (first > 0) model.add(cells(first - 0.5, 33, face + 1, first, 46, face + 1.5), VoxelMat.MetalBrass);
+    model.add(cells(end, 33, face + 1, end + 0.5, 46, face + 1.5), VoxelMat.MetalBrass);
+  }
   // Corner posts with brass capitals and a steel pole on each corner.
   model.add(endFace(20, 14, 22, 50, 1), VoxelMat.CableCarVermilion);
   for (const y of [14, 30, 48]) model.paint(endFace(20, y, 22, y + 1, 1), VoxelMat.MetalBrass);
@@ -284,11 +294,19 @@ function addEndBulkheads(model: ImplicitVoxelModel): void {
   for (const y of [50, 53]) model.add(endFace(0, y, 23, y + 1, 1), VoxelMat.MetalBrass);
   model.add(endFace(0, 51, 7, 53, 1), VoxelMat.MetalBrass);
 
+  // Recessed route board with timber backing, fine gold fillet and cast corner grabs.
+  model.add(cells(0, 50.5, 89, 14, 53.5, 90), VoxelMat.WoodPlank);
+  model.add(cells(0, 51, 90, 13.5, 53, 90.5), VoxelMat.DummyBlack);
+  for (const y of [50.5, 53]) model.add(cells(0, y, 90, 14, y + 0.5, 91), VoxelMat.MetalBrass);
+  model.add(cells(22.5, 15, 86, 23, 48, 86.5), VoxelMat.MetalBrass);
+  for (const y of [15, 46.5]) model.add(cells(21, y, 86, 23, y + 1.5, 87), VoxelMat.MetalBrass);
+
   // Heavy timber bumper, coupler and the pale pilot slung beneath it.
   model.add(cells(0, 9, 86, 22, 14, 92), VoxelMat.DummyBlack);
   for (const x of [5, 13, 20]) model.paint(cells(x, 11, 91, x + 1, 12, 92), VoxelMat.MetalGunmetal);
   model.add(cells(0, 10, 90, 3, 12, 92), VoxelMat.MetalGunmetal);
   model.add(cells(0, 3, 88, 15, 9, 91), VoxelMat.Sidewalk);
+  for (let x = 2; x < 15; x += 2) model.add(cells(x, 4, 91, x + 0.5, 9, 91.5), VoxelMat.MetalGunmetal);
   model.add(cells(0, 3, 88, 15, 4, 91), VoxelMat.MetalGunmetal);
   model.paint(cells(0, 5, 90, 2, 7, 91), VoxelMat.DummyBlack);
 }
@@ -325,9 +343,15 @@ function addRoof(model: ImplicitVoxelModel): void {
     return i % 4 === 3 ? VoxelMat.WoodPlank : VoxelMat.WoodStud;
   });
   model.add(cells(0, 61, 0, 9, 62, 56), (x) => (cellIndex(x) === 8 ? VoxelMat.MetalBrass : VoxelMat.WoodPlank));
-  // Signal bell: a dark dome on a brass seat.
+  // Cast bell above the clerestory, flared skirt on a dark stanchion.
   model.paint(cells(0, 60, 67, 4, 61, 74), VoxelMat.MetalBrass);
-  model.add(cellsWhere([0, 61, 68], [3, 62, 73], (i, _j, k) => i < 2 || (k > 68 && k < 72)), VoxelMat.DummyBlack);
+  model.add(cells(0, 61, 69, 1, 66, 71), VoxelMat.MetalGunmetal);
+  for (let j = 62; j <= 65; j++) {
+    const radius = [3.9, 2.8, 2.4, 1.6][j - 62] * CELL;
+    model.add(quadrant(shapeFromPredicate([0, j * CELL, 66 * CELL], [4 * CELL, (j + 1) * CELL, 74 * CELL],
+      (x, _y, z) => Math.hypot(x, z - 70 * CELL) < radius)), VoxelMat.MetalBrass);
+  }
+  model.add(cells(0, 66, 69, 1, 67, 71), VoxelMat.MetalGunmetal);
   // Red marker lamps at the roof corners.
   model.add(cells(19, 56, 83, 21, 57, 85), VoxelMat.MetalBrass);
   model.add(cells(19, 57, 83, 21, 58, 85), VoxelMat.CableCarVermilion);

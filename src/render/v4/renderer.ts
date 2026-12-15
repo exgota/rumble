@@ -356,6 +356,10 @@ export class RumbleV4Renderer {
     this.resizeTargets();
   }
 
+  setResolutionFloor(scale: number): void {
+    this.resolution.setFloor(scale);
+  }
+
   private resizeTargets(): void {
     const w = Math.max(1, this.canvas.width);
     const h = Math.max(1, this.canvas.height);
@@ -684,7 +688,7 @@ export class RumbleV4Renderer {
     }
     geometry.references++;
     let flags = 0;
-    if (options.castsShadow !== false && !options.viewmodel) flags |= ENTITY_FLAG_CASTS;
+    if (options.castsShadow ?? !options.viewmodel) flags |= ENTITY_FLAG_CASTS;
     if (options.viewmodel) flags |= ENTITY_FLAG_VIEWMODEL;
     this.entities.set(id, {
       id,
@@ -733,6 +737,14 @@ export class RumbleV4Renderer {
     const e = this.entities.get(id);
     if (!e) return;
     e.flags = visible ? e.flags & ~ENTITY_FLAG_HIDDEN : e.flags | ENTITY_FLAG_HIDDEN;
+  }
+
+  /** The high byte accompanies the material into the raster pass. Zero means fully opaque. */
+  setEntityOpacity(id: number, opacity: number): void {
+    const e = this.entities.get(id);
+    if (!e) return;
+    const fade = Math.round(255 * (1 - Math.max(0, Math.min(1, opacity))));
+    e.flags = (e.flags & 255) | (fade << 8);
   }
 
   removeEntity(id: number): void {

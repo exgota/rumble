@@ -1,8 +1,8 @@
 import type { GpuTiming } from './gpu_timing';
 
 export const QUALITY_PRESETS = {
-  'desktop-ultra': { targetMs: 1000 / 120, minScale: 0.45, maxScale: 1, startHeight: 720, contactRays: 1, volumeSteps: 28, debris: 6144, leaves: 10240, cacheChunks: 512, bloomLevels: 5 },
-  'laptop-high': { targetMs: 1000 / 90, minScale: 0.5, maxScale: 0.75, startHeight: 720, contactRays: 0, volumeSteps: 16, debris: 3072, leaves: 6144, cacheChunks: 128, bloomLevels: 4 },
+  'desktop-ultra': { targetMs: 1000 / 120, minScale: 0.82, maxScale: 1, startHeight: 1080, contactRays: 1, volumeSteps: 28, debris: 6144, leaves: 28672, cacheChunks: 512, bloomLevels: 5 },
+  'laptop-high': { targetMs: 1000 / 90, minScale: 0.75, maxScale: 0.9, startHeight: 900, contactRays: 0, volumeSteps: 16, debris: 3072, leaves: 16384, cacheChunks: 128, bloomLevels: 4 },
   'mobile-webgl2': { targetMs: 1000 / 60, minScale: 0.5, maxScale: 0.6, startHeight: 480, contactRays: 0, volumeSteps: 12, debris: 1024, leaves: 4096, cacheChunks: 32, bloomLevels: 3 },
 } as const;
 export type QualityPreset = keyof typeof QUALITY_PRESETS;
@@ -31,6 +31,7 @@ export class ResolutionController {
   private editingUntil = -1;
   private lastAdjustment = -1;
   private outputPixels = 0;
+  private floor = 0;
   private recoveringUntil = 0;
 
   constructor(
@@ -47,8 +48,19 @@ export class ResolutionController {
     this.scale = fixedScale !== undefined && !enabled ? clamp(requested, 0.4, 1) : clamp(requested, settings.minScale, settings.maxScale);
   }
 
+  /** The lobby can spend more pixels than live play, even on the fallback backend. */
+  setFloor(scale: number) {
+    if (!this.enabled) return;
+    this.floor = clamp(scale, 0, 1);
+    this.scale = clamp(this.scale, this.minimumScale, this.maximumScale);
+  }
+
+  private get minimumScale(): number {
+    return Math.max(this.settings.minScale, this.floor);
+  }
+
   private get maximumScale(): number {
-    const { maxScale } = this.settings;
+    const maxScale = Math.max(this.settings.maxScale, this.floor);
     return this.outputPixels ? clamp(Math.sqrt(HEADROOM_PIXEL_BUDGET / this.outputPixels), maxScale, 1) : maxScale;
   }
 
@@ -60,9 +72,9 @@ export class ResolutionController {
     if (!this.enabled || !this.measuredHeadroom || pixels === previous) return;
     this.outputPixels = pixels;
     if (!previous) return;
-    const { startHeight, minScale, maxScale } = this.settings;
+    const { startHeight, maxScale } = this.settings;
     if (this.scale > maxScale) {
-      const startingScale = clamp(startHeight / height, minScale, maxScale);
+      const startingScale = clamp(startHeight / height, this.minimumScale, this.maximumScale);
       const scale = clamp(this.scale * Math.sqrt(previous / pixels), startingScale, this.maximumScale);
       if (scale !== this.scale) this.changes++;
       this.scale = scale;
@@ -82,7 +94,7 @@ export class ResolutionController {
 
   private adjust(delta: number, frame: number): void {
     if (this.lastAdjustment === frame) return;
-    const scale = clamp(this.scale * (1.0 + delta), this.settings.minScale, this.maximumScale);
+    const scale = clamp(this.scale * (1.0 + delta), this.minimumScale, this.maximumScale);
     if (Math.abs(scale - this.scale) < 0.002) { this.integral = 0; return; }
     if (this.outputPixels && scale < this.scale && this.scale > this.settings.maxScale) this.recoveringUntil = frame + HEADROOM_RECOVERY_FRAMES;
     this.scale = scale;

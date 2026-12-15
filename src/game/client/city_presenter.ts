@@ -68,7 +68,7 @@ export class CityPresenter {
   private readonly islands = new Map<number, number>();
   private readonly dummies: ReturnType<typeof crashDummyFigure>[] = [];
   private readonly players = new Map<number, ActiveRagdoll>();
-  private readonly champagne: HeroVoxelAsset;
+  readonly champagne: HeroVoxelAsset;
 
   constructor(
     private readonly renderer: RumbleV4Renderer,

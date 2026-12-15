@@ -54,6 +54,7 @@ const CAB_ACCEL = 3;
 const CAB_BRAKE = 7.5;
 const CAB_TARGET_COUNTS = [4, 2, 2];
 const MAX_CABS = 14;
+const PARKING_ROUTE = -1;
 
 export type TrafficEvent =
   | { kind: 'cable_car_bell'; carIndex: number; position: Vec3; partialsHz: readonly [number, number, number]; reason: 'departure' | 'crossing' | 'warning'; tick: number }
@@ -214,7 +215,7 @@ export class TrafficSystem {
     this.random = new DeterministicRandom(seed ^ 0x7a11c);
   }
 
-  spawnInitial() {
+  spawnInitial(trainingDummies = true) {
     this.routes.forEach((compiled, routeId) => {
       const count = CAB_TARGET_COUNTS[routeId] ?? 1;
       for (let index = 0; index < count; index++) {
@@ -226,7 +227,12 @@ export class TrafficSystem {
       const z = trackIndex === 0 ? -70 : 66;
       this.spawnCableCar(trackIndex, x, z, trackIndex === 0 ? 1 : -1);
     });
-    this.layout.dummySpawns.forEach((home, index) => this.spawnDummy(index, home, this.random.range(-Math.PI, Math.PI)));
+    for (const { position, yaw } of this.layout.parkedCabs ?? []) {
+      const [x, y, z] = position;
+      const pitch = Math.atan(streetElevationAt(x, z - Math.cos(yaw)) - y);
+      this.placeCab(PARKING_ROUTE, 0, { position, rotation: quatFromYawPitch(yaw, pitch) });
+    }
+    if (trainingDummies) this.layout.dummySpawns.forEach((home, index) => this.spawnDummy(index, home, this.random.range(-Math.PI, Math.PI)));
   }
 
   private cabPose(routeId: number, distance: number) {
@@ -239,7 +245,10 @@ export class TrafficSystem {
   }
 
   spawnCab(routeId: number, distance: number, tick: number) {
-    const pose = this.cabPose(routeId, distance);
+    return this.placeCab(routeId, distance, this.cabPose(routeId, distance));
+  }
+
+  private placeCab(routeId: number, distance: number, pose: Pick<Pose, 'position' | 'rotation'>) {
     const body = this.world.createRigidBody(
       R.RigidBodyDesc.kinematicPositionBased()
         .setTranslation(pose.position[0], pose.position[1], pose.position[2])
@@ -263,7 +272,7 @@ export class TrafficSystem {
       id: this.nextCabId++,
       routeId,
       distance,
-      speed: CAB_CRUISE_SPEED * 0.6,
+      speed: routeId === PARKING_ROUTE ? 0 : CAB_CRUISE_SPEED * 0.6,
       mode: 'driving',
       braking: false,
       body,
@@ -419,6 +428,11 @@ export class TrafficSystem {
   }
 
   private driveCab(cab: Cybercab, env: TrafficEnvironment) {
+    // Parked cars keep the same kinematic body and blast response as stopped traffic.
+    if (cab.routeId === PARKING_ROUTE) {
+      if (env.craterDepthAt(cab.position[0], cab.position[2]) > 0.45) this.wreckCab(cab, [0, -1, 0], 'crater', env);
+      return;
+    }
     const compiled = this.routes[cab.routeId];
     const here = routeSample(compiled, cab.distance);
     // A crater opening under the cab drops it in as a wreck.
@@ -528,7 +542,7 @@ export class TrafficSystem {
   private replenishCabs(env: TrafficEnvironment) {
     this.routes.forEach((compiled, routeId) => {
       const driving = this.cabs.filter((cab) => cab.mode === 'driving' && cab.routeId === routeId);
-      if (driving.length >= (CAB_TARGET_COUNTS[routeId] ?? 1) || this.cabs.length >= MAX_CABS) return;
+      if (driving.length >= (CAB_TARGET_COUNTS[routeId] ?? 1) || this.cabs.length >= MAX_CABS + (this.layout.parkedCabs?.length ?? 0)) return;
       // Spawn at the free point farthest from other cabs and players.
       let bestDistance = 0,
         bestScore = -1;

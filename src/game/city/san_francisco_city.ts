@@ -107,6 +107,10 @@ export function createSanFranciscoSimulationLayout(seed: number, city: SanFranci
       [standing(SIDEWALK_X, 14, Math.PI), standing(-SIDEWALK_X, 24, Math.PI), standing(SIDEWALK_X, -6, Math.PI)],
     ],
     soloSpawn: standing(-SIDEWALK_X, 68, 0),
+    // Two establishing-shot poses sit in the moving lanes. Use only the curbside spaces.
+    parkedCabs: city.placements.cybercabsParked
+      .filter(({ position }) => Math.abs(position[0]) > CYBERCAB_LANE_X + 2)
+      .map(({ position, yawRad }) => standing(position[0], position[2], yawRad - Math.PI)),
     dummySpawns: city.placements.dummies.map((pose) => [...pose.position] as Vec3),
     flythroughKeys: [
       [0, [1.6, crest + 1.7, top], [-19, crest - 5, -40]],

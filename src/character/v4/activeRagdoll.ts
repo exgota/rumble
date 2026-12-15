@@ -150,19 +150,19 @@ export class ActiveRagdoll {
     spring(pelvis, 0, 0, -0.12 * (1 - awake) + impact * 0.58 + run * 0.045 * sin(phase));
     spring(
       torso,
-      mix(-0.865, 0.11 * run, awake) + impact * 0.62 + jolt,
-      run * 0.1 * cos(phase) - 0.2 * (1 - awake),
-      0.336 * (1 - awake) - impact * 0.48,
+      mix(-0.9104, 0.11 * run, awake) + impact * 0.62 + jolt,
+      run * 0.1 * cos(phase) - 0.999 * (1 - awake),
+      0.275 * (1 - awake) - impact * 0.48,
     );
     spring(
       neck,
-      mix(-0.37, -0.05 + run * 0.12 * sin(phase * 2), awake) - jolt * 2,
-      0.43 * (1 - awake),
-      0.224 * (1 - awake),
+      mix(-0.472, -0.05 + run * 0.12 * sin(phase * 2), awake) - jolt * 2,
+      0.85 * (1 - awake),
+      0.295 * (1 - awake),
       15,
       0.39,
     );
-    spring(head, -0.44 * (1 - awake) + flail * 0.33, 0.03 * (1 - awake), run * 0.09 * sin(phase), 20, 0.5);
+    spring(head, -0.333 * (1 - awake) + flail * 0.33, 0.05 * (1 - awake), 0.139 * (1 - awake) + run * 0.09 * sin(phase), 20, 0.5);
 
     for (const { side, shoulder, elbow, wrist, hip, knee, ankle } of limbs) {
       const near = side < 0;
@@ -173,35 +173,35 @@ export class ActiveRagdoll {
       const reach = swing ? (near ? -2.68 : -1.3 + 1.6 * cos(this.swingTime * 9)) : pump * 1.22;
       spring(
         shoulder,
-        mix(near ? 0.81 : 0.09, reach, awake) + jolt + impact * 1.3 + windmill * 1.3,
-        (near ? 0.13 : -0.07) * (1 - awake),
-        side * (mix(near ? 0.62 : 0.4, 0.12 + run * 0.79, awake) + flail * 1.13 + impact * 0.85 + scramble * 0.7),
+        mix(near ? 0.792 : 1.109, reach, awake) + jolt + impact * 1.3 + windmill * 1.3,
+        (near ? 0.099 : -0.057) * (1 - awake),
+        side * (mix(near ? 1.432 : 0.392, 0.12 + run * 0.79, awake) + flail * 1.13 + impact * 0.85 + scramble * 0.7),
       );
       spring(
         elbow,
-        mix(near ? -0.05 + sway : -0.03, -0.13 - run * 1.05 + 0.52 * pump, awake) - jolt * 2 - impact - scramble * 0.5,
-        0,
-        near ? 0 : -0.18 * (1 - awake),
+        mix(near ? -0.238 + sway : 0.058, -0.13 - run * 1.05 + 0.52 * pump, awake) - jolt * 2 - impact - scramble * 0.5,
+        (near ? -0.021 : -0.079) * (1 - awake),
+        (near ? 0.167 : -0.299) * (1 - awake),
       );
       spring(wrist, mix(near ? 0.24 + sway : -0.28, -0.17 + pump * 0.36, awake), 0, side * flail);
       spring(
         hip,
-        mix(near ? -0.92 : -1.81, -0.13 * run - pump * 1.15, awake) -
+        mix(near ? -0.82 : -1.745, -0.13 * run - pump * 1.15, awake) -
           (near ? kick * 1.46 : impact * 0.65) +
           scissor +
           scramble * 0.4 * sin(time * 17 + side),
         side * mix(near ? 0.27 : 0.08, 0.045, awake),
-        side * (mix(near ? 0.79 : 0.49, 0.06, awake) + flail * 0.56 + (near ? -kick * 0.48 : impact * 0.36)),
+        side * (mix(near ? 1.022 : 0.4, 0.06, awake) + flail * 0.56 + (near ? -kick * 0.48 : impact * 0.36)),
       );
       spring(
         knee,
-        mix(0.71, 0.075 + run * (0.64 + 0.57 * side * cos(phase)), awake) +
+        mix(near ? 0.67 : 0.665, 0.075 + run * (0.64 + 0.57 * side * cos(phase)), awake) +
           impact * (near ? 0.18 : 1.37) +
           flail * 0.54,
         0,
-        near ? 0.66 * (1 - awake) * (1 - kick) : 0,
+        near ? 0.719 * (1 - awake) * (1 - kick) : 0,
       );
-      spring(ankle, mix(near ? 1.11 + sway - kick : 0.27, -0.085 + pump * 0.34, awake) + jolt, 0, side * 0.13);
+      spring(ankle, mix(near ? 0.76 + sway - kick : 0.27, -0.085 + pump * 0.34, awake) + jolt, 0, side * 0.13);
     }
   }
 

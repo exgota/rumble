@@ -3,12 +3,12 @@ import { WORDS_PER_QUAD, type WorldMeshCache } from '../../voxel/mesher';
 import { chunkCoordsOf, WORLD_ORIGIN, CHUNK_DIM } from '../../voxel/world';
 
 /** Instance buffer capacity shared with both backends. */
-export const MAX_LEAF_CUBES = 10240;
+export const MAX_LEAF_CUBES = 28672;
 /** Generated clusters retained for reuse. Least recently selected chunks are released first. */
-const MAX_CACHED_LEAVES = 131072;
-/** Farthest distance in metres for the first, second and third cluster of a face
- * at full capacity. Smaller budgets shorten all three, so they contract less often. */
-const REACH_M = [36, 26, 16];
+const MAX_CACHED_LEAVES = 262144;
+/** Farthest distance in metres for the successive clusters of a face
+ * at full capacity. Smaller budgets shorten them, so they contract less often. */
+const REACH_M = [41, 34, 28, 23, 17, 12];
 const MAX_REACH_M = REACH_M[0] * 1.15;
 /** Fraction of its reach over which a cluster shrinks to nothing. */
 const FALLOFF = 0.2;
@@ -48,7 +48,7 @@ interface LeafSet {
   /** Per cluster: displacement from the face along its axis. */
   offsets: Float32Array;
   inverseReach: Float32Array;
-  /** Per cluster: normal id * 4 + rank within the face. */
+  /** Per cluster: normal id * 8 + rank within the face. */
   codes: Uint8Array;
   /** Selection scratch: distance relative to reach, and size multiplier. */
   priorities: Float32Array;
@@ -94,19 +94,22 @@ function buildLeafSet(words: Uint32Array): LeafSet {
       const sign = (face & 1) === 0 ? 1 : -1;
       const plane = cell[axis] + (sign > 0 ? 1 : 0);
       const start = Math.imul(plane, 11617) ^ Math.imul(cell[u], 15401) ^ Math.imul(cell[v], 39397) ^ Math.imul(face, 8999);
-      const count = face === 3 ? 1 : 2 + (random(start) < 0.54 ? 1 : 0);
+      // Stratify four tips across the face, plus two smaller shoots near the edges.
+      const count = face === 3 ? 3 : REACH_M.length;
+      const turn = Math.floor(random(start) * 4);
       for (let rank = 0; rank < count; rank++) {
         const seed = start + 13 * rank;
-        const size = 0.057 + random(seed + 1) * 0.057;
+        const size = (rank < 4 ? 0.045 : 0.031) + random(seed + 1) * 0.038;
+        const quadrant = (turn + rank) % 4;
         const p = [0, 0, 0];
         p[axis] = WORLD_ORIGIN[axis] + plane * VOXEL_SIZE_M;
-        p[u] = WORLD_ORIGIN[u] + (cell[u] + random(seed + 3)) * VOXEL_SIZE_M;
-        p[v] = WORLD_ORIGIN[v] + (cell[v] + random(seed + 4)) * VOXEL_SIZE_M;
-        const light = random(seed + 5) < (olive ? 0.76 : 0.3);
+        p[u] = WORLD_ORIGIN[u] + (cell[u] + ((quadrant & 1) + random(seed + 3)) * 0.5) * VOXEL_SIZE_M;
+        p[v] = WORLD_ORIGIN[v] + (cell[v] + ((quadrant >> 1) + random(seed + 4)) * 0.5) * VOXEL_SIZE_M;
+        const light = random(seed + 5) < (olive ? 0.64 : 0.16) + (face === 2 ? 0.22 : face === 3 ? -0.15 : 0);
         clusters.push(p[0], p[1], p[2], light ? size : -size);
-        offsets.push(sign * size * (0.14 + random(seed + 2) * 0.31));
+        offsets.push(sign * size * (0.09 + random(seed + 2) * 0.4));
         inverseReach.push(1 / (REACH_M[rank] * (0.85 + random(seed + 6) * 0.3)));
-        codes.push(face * 4 + rank);
+        codes.push(face * 8 + rank);
       }
     }
     first[++index] = codes.length;
@@ -292,10 +295,10 @@ export class Canopy {
         }
       }
       // Larger distant clusters make up the coverage of the ranks that have retired.
-      const coverage = 1 + 0.3 * unit((distance - 12) / 14);
+      const coverage = 1 + 0.23 * unit((distance - 12) / 14);
       for (let n = set.first[cell]; n < set.first[cell + 1]; n++) {
         const code = set.codes[n];
-        const weight = !shown ? 0 : (code & 3) === 0 ? coverage : unit((facing[code >> 2] + 0.35) / 0.2);
+        const weight = !shown ? 0 : (code & 7) === 0 ? coverage : unit((facing[code >> 3] + 0.35) / 0.2);
         const priority = weight > 0 ? (distance * set.inverseReach[n]) / range : 1;
         set.weights[n] = weight;
         set.priorities[n] = priority;
@@ -316,7 +319,7 @@ export class Canopy {
       active[o + 1] = set.clusters[n * 4 + 1];
       active[o + 2] = set.clusters[n * 4 + 2];
       // Displacement and edge length scale together, so a shrinking cluster stays attached.
-      active[o + (set.codes[n] >> 3)] += set.offsets[n] * scale;
+      active[o + (set.codes[n] >> 4)] += set.offsets[n] * scale;
       active[o + 3] = set.clusters[n * 4 + 3] * scale;
       count++;
     }

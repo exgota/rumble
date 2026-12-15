@@ -303,6 +303,8 @@ export interface CityLayout {
   teamSpawns: [SpawnPoint[], SpawnPoint[]];
   soloSpawn: SpawnPoint;
   dummySpawns: Vec3[];
+  /** Authored curbside spaces, separate from the circulating fleet. */
+  parkedCabs?: SpawnPoint[];
   /** Fly-through keyframes for the live start overlay: [time s, camera position, look target]. */
   flythroughKeys: [number, Vec3, Vec3][];
 }

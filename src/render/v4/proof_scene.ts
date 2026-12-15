@@ -189,7 +189,7 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
 
   const cab = city?.assets.cab ?? buildCybercabAsset();
   const silver = city?.assets.silver ?? buildCybercabAsset('silver');
-  // The cabs flanking the establishing view wear pale champagne satin over the same 2.5 cm cells,
+  // The cabs flanking the establishing view wear pale champagne satin over the same 2 cm cells,
   // so the stream keeps its contract and the silver finish stays available.
   const champagne: HeroVoxelAsset = { ...silver, volume: new VoxelVolume(silver.volume.sx, silver.volume.sy, silver.volume.sz, silver.volume.voxelSizeM) };
   champagne.volume.data.set(silver.volume.data.map((material) => (material === Appearance.Silver ? Appearance.ChampagneSatin : material)));

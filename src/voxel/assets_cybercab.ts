@@ -1,5 +1,5 @@
 /**
- * Cybercab volume at 5 cm for traffic or 2.5 cm for the foreground finish.
+ * Cybercab volume at 5 cm for traffic or 2 cm for the foreground finish.
  *
  * Canon dimensions (manufacturer rider guide, research/references/cybercab_and_sf): overall width
  * 1,754 mm, overall height 1,408 mm, ground clearance 144 mm, step-in height 414 mm. Length is
@@ -12,7 +12,7 @@
  * plan outline (blunt rounded nose, squarer tail), lateral crown and tumblehome in each section.
  * The solid is hollowed to a 2-voxel skin, materials are assigned from an estimated surface normal
  * plus body-line rules, and the skin is then worked in relief: door shut lines, recessed lamp
- * channels, intake, diffuser fins, a sill ledge and fender cameras. The 2.5 cm build adds what
+ * channels, intake, diffuser fins, a sill ledge and fender cameras. The 2 cm build adds what
  * 5 cm cells are too coarse for: black gaskets around recessed side glass, arch lips, black-backed
  * panel gaps (hatch, hood, rear panel, bumper), roof channels, treaded tyres with rounded shoulders
  * and dished turbine wheel covers. Wheel covers stay champagne gold under every body paint.
@@ -48,12 +48,12 @@ const TYRE_INNER_X = 0.625;
 /** Voxels below this edge length carry the fine detail passes. */
 const FINE_VOXEL_M = 0.04;
 /** Wheel face radii: aero disc, then the bright rim lip (fine build), then tyre to the wheel radius. */
-const DISC_RADIUS = 0.225;
-const RIM_RADIUS = 0.255;
+const DISC_RADIUS = 0.243;
+const RIM_RADIUS = 0.267;
 /** Fine build: shadow gap inside the rim lip, then the raised hub cap and the groove around it. */
-const DISC_GAP_RADIUS = 0.2;
-const HUB_RADIUS = 0.06;
-const HUB_GROOVE_RADIUS = 0.085;
+const DISC_GAP_RADIUS = 0.21;
+const HUB_RADIUS = 0.043;
+const HUB_GROOVE_RADIUS = 0.061;
 
 /** Roof / hood centreline height (z from rear face, metres). */
 const TOP = new MonotoneCubicProfile([
@@ -62,11 +62,11 @@ const TOP = new MonotoneCubicProfile([
   [0.5, 1.13],
   [1.0, 1.26],
   [1.5, 1.355],
-  [1.95, 1.402],
-  [2.2, 1.408],
-  [2.45, 1.385],
-  [2.75, 1.29],
-  [3.0, 1.12],
+  [1.95, 1.407],
+  [2.1, 1.408],
+  [2.45, 1.359],
+  [2.75, 1.234],
+  [3.0, 1.097],
   [3.22, 0.95],
   [3.32, 0.915],
   [3.55, 0.885],
@@ -190,7 +190,7 @@ function inArchCut(ax: number, y: number, z: number): boolean {
 }
 
 /** Station spacing of the shading profile, metres from the rear bumper face. */
-export const CYBERCAB_PROFILE_SPACING_M = 0.125;
+export const CYBERCAB_PROFILE_SPACING_M = 0.0625;
 /** [roof height, roof slope dy/dz, lateral crown, beltline height] per station, for smooth shading normals. */
 export const CYBERCAB_SHADING_PROFILE: ReadonlyArray<readonly [number, number, number, number]> = Array.from(
   { length: Math.round(L / CYBERCAB_PROFILE_SPACING_M) + 1 },
@@ -333,19 +333,24 @@ function wheelMaterial(ax: number, d: number, angle: number, S: number): number 
     // Rounded shoulder, a moulded sidewall ring and two circumferential tread grooves.
     if ((depth === 0 && d > r - 0.035) || (depth === 1 && d > r - 0.008)) return 0;
     if (depth === 0 && d > 0.29 && d < 0.31) return 0;
-    if ((depth === 3 || depth === 6) && d > r - 0.022) return 0;
+    if ((depth === 3 || depth === 7) && d > r - 0.022) return 0;
+    // Alternating shoulder cuts meet each tread channel at a shallow angle.
+    if (d > r - 0.016 && Math.cos(37 * angle + 0.76 * Math.abs(depth - 5)) > 0.72) return 0;
     return Appearance.TyreRubber;
   }
-  // Rim lip proud of a dished cover, separated from it by a black shadow gap.
-  if (d > DISC_RADIUS) return depth === 0 ? VoxelMat.CybercabGold : VoxelMat.MetalGunmetal;
-  if (d > DISC_GAP_RADIUS) return depth === 0 ? 0 : VoxelMat.DummyBlack;
-  if (d < HUB_RADIUS) return VoxelMat.CybercabGold;
+  // A bright rim and centre boss surround a shallow spun dish. Each swept vane is a
+  // solid run over a recessed gunmetal backing, so the gaps survive grazing angles.
+  if (d > DISC_RADIUS) return depth === 0 ? Appearance.MachinedChampagne : VoxelMat.MetalGunmetal;
+  if (d > DISC_GAP_RADIUS) {
+    if (depth === 0) return 0;
+    if (depth > 1) return VoxelMat.DummyBlack;
+    return Math.sin(angle * 16 + (d - DISC_GAP_RADIUS) * 48) > -0.42 ? Appearance.MachinedChampagne : 0;
+  }
+  if (d < HUB_RADIUS) return depth === 0 ? Appearance.MachinedChampagne : VoxelMat.CybercabGold;
   if (d < HUB_GROOVE_RADIUS) return depth === 0 ? 0 : VoxelMat.MetalGunmetal;
-  if (depth === 0) return 0;
-  // Five narrow swept grooves, one cell deep, give the flat cover its relief.
-  const sweep = (angle / (2 * Math.PI)) * 5 + d * 3;
-  if (depth === 1) return sweep - Math.floor(sweep) < 0.13 ? 0 : VoxelMat.CybercabGold;
-  return depth === 2 ? VoxelMat.CybercabGold : VoxelMat.DummyBlack;
+  const face = d < 0.106 ? 2 : 1;
+  if (depth < face) return 0;
+  return depth === face ? VoxelMat.CybercabGold : VoxelMat.MetalGunmetal;
 }
 
 /**
@@ -453,7 +458,8 @@ function sculptExteriorRelief(volume: VoxelVolume, solid: Uint8Array, paint: num
         groove(side, row(3.38));
       }
     for (let k = row(3.38) + 1; k <= row(3.98); k++) for (const i of mirrored(column(0.55))) groove(i, k);
-    for (let k = row(0.2); k <= row(2.3); k++) for (const i of mirrored(column(0.3))) groove(i, k);
+    // Leave the roof glass uninterrupted. The drain channels follow the outside rails.
+    for (let k = row(0.85); k <= row(2.75); k++) for (const i of mirrored(column(0.565))) groove(i, k);
 
     // Tail: the hatch side lines under the lamp and the bumper split they land on.
     const tailGap = (i: number, j: number): void => {
@@ -479,8 +485,8 @@ function sculptExteriorRelief(volume: VoxelVolume, solid: Uint8Array, paint: num
     for (let j = 0; j < sy; j++) {
       const y = cy(j);
       // Deep channels above and below both full-width lamp strips.
-      if ((y > 0.5 && y < 0.55) || (y > 0.6 && y < 0.65)) recess(i, j, 1, (m) => m !== VoxelMat.CybercabLightbarWarm);
-      if ((y > 0.8 && y < 0.85) || (y > 0.9 && y < 0.95)) recess(i, j, -1, (m) => m !== Appearance.TailLamp);
+      if (Math.abs(y - 0.575) < (fine ? 0.043 : 0.075)) recess(i, j, 1, (m) => m !== VoxelMat.CybercabLightbarWarm);
+      if (Math.abs(y - 0.875) < (fine ? 0.043 : 0.075)) recess(i, j, -1, (m) => m !== Appearance.TailLamp);
       // Lower intake: one deep mouth crossed by a single blade, with a slot at each corner.
       if (y > 0.2 && y < 0.38 && Math.abs(x) < 0.54) {
         recess(i, j, 1, acceptAll);
@@ -499,6 +505,14 @@ function sculptExteriorRelief(volume: VoxelVolume, solid: Uint8Array, paint: num
       if (i >= 0 && Math.abs(cx(i)) > 0.6 && inGrid(i + side, j, k)) data[at(i + side, j, k)] = material;
     }
   };
+  // A dark flush release just below the belt.
+  if (fine) for (let k = row(1.69); k <= row(1.84); k++) {
+    const j = row(0.866);
+    for (const side of [-1, 1]) {
+      const i = firstAlong(sx, side > 0, (t) => at(t, j, k));
+      if (i >= 0) data[at(i, j, k)] = VoxelMat.MetalGunmetal;
+    }
+  }
   // Sill ledge between the arches.
   for (let k = row(CYBERCAB_REAR_AXLE_Z_M + ARCH_RADIUS + 0.06); k < row(CYBERCAB_FRONT_AXLE_Z_M - ARCH_RADIUS - 0.06); k++)
     protrude(row(0.22), k, VoxelMat.DummyBlack);
@@ -523,21 +537,24 @@ function classifySkin(x: number, y: number, z: number, nx: number, ny: number, n
   const belt = BELT.at(z);
 
   // Wheel-well liners.
-  if (ax <= FLARE_HALF_WIDTH - 2 * S && archDistance(y, z) < ARCH_RADIUS + 0.1 && y < 0.95) return VoxelMat.DummyBlack;
+  // The fender narrows as it meets the hood. Measure from its local skin, or black
+  // liner cells show through the upper fender as a second, disconnected arch.
+  if (archDistance(y, z) < ARCH_RADIUS + 0.064 && y < 0.95 &&
+      ax < halfWidthAt(z, y) * sectionScale(y, z) - 2 * S) return VoxelMat.DummyBlack;
 
   // Black lip around each wheel arch so the tyre reads against the body colour.
   const arch = archDistance(y, z);
-  if (S < FINE_VOXEL_M && ax > 0.7 && y < 0.95 && Math.abs(nx) > 0.4 && arch >= ARCH_RADIUS && arch < ARCH_RADIUS + 0.035) return VoxelMat.DummyBlack;
+  if (S < FINE_VOXEL_M && ax > 0.7 && y < 0.95 && Math.abs(nx) > 0.4 && arch >= ARCH_RADIUS && arch < ARCH_RADIUS + 0.022) return VoxelMat.DummyBlack;
 
   // Front: full-width warm lightbar along the hood leading edge over a dark recess.
-  if (z > L - 0.6 && y > 0.55 && y < 0.6 && nz > 0.12 && ny < 0.8) return VoxelMat.CybercabLightbarWarm; // wraps the corners
+  if (z > L - 0.53 && Math.abs(y - 0.58) < (S < FINE_VOXEL_M ? 0.019 : 0.03) && nz > 0.1 && ny < 0.8) return VoxelMat.CybercabLightbarWarm; // wraps the corners
   if (z > L - 0.6 && nz > 0.3) {
     if (y > 0.5 && y < 0.55) return VoxelMat.CybercabGlass;
     if (y < 0.33 && ax < 0.72) return VoxelMat.MetalGunmetal;
   }
 
   // Rear: one thin warm-red strip in a dark recess band, gunmetal diffuser below.
-  if (z < 0.35 && y > 0.85 && y < 0.9 && nz < -0.15) return Appearance.TailLamp; // wraps the corners
+  if (z < 0.35 && Math.abs(y - 0.88) < (S < FINE_VOXEL_M ? 0.019 : 0.03) && nz < -0.15) return Appearance.TailLamp; // wraps the corners
   if (z < 0.35 && nz < -0.3) {
     if ((y > 0.8 && y < 0.85) || (y > 0.9 && y < 0.95)) return VoxelMat.CybercabGlass;
     if (y < 0.4) return VoxelMat.MetalGunmetal;
@@ -551,7 +568,7 @@ function classifySkin(x: number, y: number, z: number, nx: number, ny: number, n
   if (y > belt + 0.025 && z < COWL_Z + 0.02) {
     const greenhouseHalf = halfWidthAt(z, y) * sectionScale(y, z);
     // Windshield flowing into the glass roof, framed by slim A-pillars and roof rails.
-    if (y > top - 0.1 && z > ROOF_GLASS_REAR_Z && ax < greenhouseHalf - 0.1 && (ny > 0.2 || nz > 0.25)) return VoxelMat.CybercabGlass;
+    if (y > top - 0.1 && z > ROOF_GLASS_REAR_Z && ax < greenhouseHalf - 0.05 && (ny > 0.2 || nz > 0.25)) return VoxelMat.CybercabGlass;
     // Side glass: one long door window, slanted B-pillar, triangular rear quarter glass.
     const sideFacing = Math.abs(nx) > 0.5 && ny < 0.8;
     if (sideFacing && y < top - 0.05 && z > 0.3) {

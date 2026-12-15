@@ -13,7 +13,7 @@ const nextFrame = () => new Promise(requestAnimationFrame);
 const demoQueueSeconds = Number(query.get('pop') ?? 14);
 
 async function start() {
-  const [THREE, { LobbyChoreography }, { lobbyShell }, { streetChunks, createStreetLighting }, { createMatchFlow }, drawer, rigged] =
+  const [THREE, { LobbyChoreography, menuFieldOfView }, { lobbyShell }, { streetChunks, createStreetLighting }, { createMatchFlow }, drawer, rigged] =
     await Promise.all([
       import('three'),
       import('./lobbyChoreography'),
@@ -35,6 +35,12 @@ async function start() {
   let flow: ReturnType<typeof createMatchFlow>;
   let shell: ReturnType<typeof lobbyShell>;
   const lobby = new LobbyChoreography(camera, {}, { style, modelUrl });
+  const { showcaseVehicles } = await import('./lobbyVehicles');
+  const vehicles = showcaseVehicles(lobby.propAsset);
+  lobby.cab.add(vehicles.cab);
+  lobby.cableCar.add(vehicles.cableCar);
+  lobby.ghost.add(vehicles.ghost);
+  lobby.prop.add(vehicles.prop);
   scene.add(lobby.scene);
 
   const overlay = drawer.settingsOverlay(stage, {
@@ -57,7 +63,7 @@ async function start() {
 
   function resize() {
     camera.aspect = innerWidth / innerHeight;
-    lobby.lobbyFieldOfView = Math.max(37, Math.min(64, 37 / camera.aspect));
+    lobby.lobbyFieldOfView = menuFieldOfView(camera.aspect);
     camera.fov = lobby.arrived ? lobby.gameplayFieldOfView : lobby.lobbyFieldOfView;
     camera.updateProjectionMatrix();
     renderer.setSize(innerWidth, innerHeight, false);
@@ -141,6 +147,7 @@ async function start() {
   function frame(seconds: number) {
     if (pendingMatch && !automation && (queuedSeconds += seconds) >= demoQueueSeconds) pendingMatch();
     flow.tick(seconds);
+    vehicles.ghost.material.opacity = lobby.ghostOpacity;
     shell.hints(flow.phase === 'live' && !overlay.isOpen);
     flow.render();
   }
@@ -165,7 +172,7 @@ async function start() {
   renderer.domElement.addEventListener('contextmenu', (event) => event.preventDefault());
   renderer.domElement.addEventListener('pointerdown', (event) => {
     if (flow.phase !== 'live') return;
-    cursor(false);
+    if (!automation && !pointerCaptureDisabled() && document.pointerLockElement !== renderer.domElement) return cursor(false);
     flow.pointerDown(event.button);
   });
   window.addEventListener('pointerup', (event) => flow.pointerUp(event.button));
@@ -197,7 +204,7 @@ async function start() {
           time: lobby.actor.time,
           spawned: lobby.arrived,
           ghost: lobby.ghost.visible,
-          opacity: lobby.ghost.material.opacity,
+          opacity: lobby.ghostOpacity,
           eye: camera.position.toArray(),
           look: camera.getWorldDirection(new THREE.Vector3()).toArray(),
           fieldOfView: camera.fov,

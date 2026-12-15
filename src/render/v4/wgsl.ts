@@ -774,12 +774,13 @@ fn vsEntity(@location(0) packed: vec2<u32>, @builtin(instance_index) inst: u32) 
       let body = carBodyNormal(metres.x - 0.5 * f32(e.dims.x) * size, metres.y, metres.z);
       if (dot(body, body) > 0.5 && dot(body, face) > -0.2) {
         // Glass is a smooth pane; paint keeps a trace of its voxel faces.
-        let smoothed = normalize(mix(body, face, select(0.1, 0.0, material == 25u)));
+        let smoothed = normalize(mix(body, face, select(0.044, 0.0, material == 25u)));
         o.worldNormal = normalize((e.localToWorld * vec4<f32>(smoothed, 0.0)).xyz);
       }
     }
     o.mat |= 128u; // tells the fragment stage this voxel belongs to a Cybercab
   }
+  o.mat |= u32(e.aabbMin.w) & 0xff00u;
   return o;
 }
 
@@ -882,14 +883,16 @@ fn fsVoxel(i: VsOut) -> GOut {
   var lanePaint = 0.0;
   var roadRoughness = 0.0;
   var railCrown = 0.0;
-  let asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u || m == 5u);
+  let crosswalk = m == 3u && abs(i.worldPos.x) < 8.8 &&
+      (abs(i.worldPos.z - 38.0) < 6.0 || abs(i.worldPos.z + 18.0) < 6.0);
+  let asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u || m == 5u || crosswalk);
   // Broken road edges only: the walls of the wet cable channels keep their own surface.
   let channel = i.worldPos.z >= frame.tracks.z && min(abs(frame.tracks.x - i.worldPos.x), abs(frame.tracks.y - i.worldPos.x)) < frame.tracks.w + 0.02;
   let cutPavement = worldVoxel && axis != 1u && (m == 1u || m == 2u || m == 5u) && !channel;
   var bevel = mix(0.8, 1.0, smoothstep(0.0, 0.075, edge));
   if (i.kind == 2u) { bevel = mix(0.86, 1.0, smoothstep(0.0, 0.1, edge)); }
   var road = vec4<f32>(0.0);
-  if (worldVoxel && axis == 1u && (flags & 16u) != 0u) {
+  if (worldVoxel && axis == 1u && ((flags & 16u) != 0u || crosswalk)) {
     road = textureSampleLevel(street, skySampler, (i.worldPos.xz - ORIGIN.xz) / (GRID.xz * VOXEL), 0.0);
   }
   if (asphaltTop) {
@@ -918,6 +921,10 @@ fn fsVoxel(i: VsOut) -> GOut {
     if (m == 5u) {
       let paint = smoothstep(0.17, 0.31, min(fp.x, 1.0 - fp.x)) * smoothstep(0.52, 0.77, road.r + (grain - 0.5) * 0.52);
       albedo = mix(albedo, p0.rgb * 0.52, paint);
+    }
+    if (crosswalk) {
+      lanePaint = 0.46 * smoothstep(0.25, 0.61, wear.r + 0.2 * road.r - 0.28 * stoneHeight);
+      albedo = mix(albedo, p0.rgb, lanePaint);
     }
     // Worn white lines part the cable lanes from the driving lanes: 3.2 m dashes every 4.6 m,
     // broken where traffic has polished the stone crowns through the paint.
@@ -1078,29 +1085,29 @@ fn fsVoxel(i: VsOut) -> GOut {
     if (anchored) { microNormal = faceRelief(bark.relief, axis); }
   }
   if ((flags & 32u) != 0u) {
-    // A leaf cluster carries one blade a face. The crown voxels behind hold 10 cm blades, in shade.
+    // A leaf cluster carries one blade a face. The crown voxels behind hold 5 cm blades, in shade.
     let cluster = i.kind == 6u;
     var blade = select(vec2<f32>(uv.x, 1.0 - uv.y), uv, axis == 1u);
     var seed = h ^ (i.normalId * 0x9e3779b9u);
     if (!cluster) {
-      seed = hash3i(cell * 8 + vec3<i32>(vec2<i32>(blade * 2.0), i32(i.normalId)));
-      blade = fract(blade * 2.0);
+      seed = hash3i(cell * 8 + vec3<i32>(vec2<i32>(blade * 4.0), i32(i.normalId)));
+      blade = fract(blade * 4.0);
     }
-    let leaf = leafSurface(blade, seed, select(0.1, 0.085, cluster), pixel);
-    albedo *= leaf.tint * select(0.8, 1.0, cluster);
+    let leaf = leafSurface(blade, seed, select(0.05, 0.066, cluster), pixel);
+    albedo *= leaf.tint * select(0.43, 1.0, cluster);
     rough = leaf.roughness;
     bevel = mix(0.9, 1.0, smoothstep(0.0, 0.1, edge));
     if (cluster || worldVoxel) { microNormal = faceRelief(leaf.relief, axis); }
   }
   let wetFlag = (flags & 4u) != 0u;
-  if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
+  if (((flags & 16u) != 0u || crosswalk) && axis == 1u && worldVoxel) {
     // Water fills wheel ruts and cracks first and leaves stone crowns standing proud, so each
     // pool has a ragged aggregate edge. The rest of the pavement stays damp.
-    let level = road.g + (road.b - 0.5) * 0.23 + 0.06 * fissure - 0.60;
+    let level = road.g + (road.b - 0.5) * 0.23 + 0.06 * fissure - 0.548;
     let pool = smoothstep(-0.015, 0.035, level - 0.09 * stoneHeight);
     wet = select(pool * 0.85, mix(0.30, 1.0, pool), asphaltTop);
     let damp = mix(clamp(0.31 + 0.45 * stoneHeight, 0.18, 0.50), 0.42, lanePaint);
-    roadRoughness = mix(damp, 0.07, pool);
+    roadRoughness = mix(damp, 0.045, pool);
   } else if (wetFlag) { wet = 1.0; }
   if (m == 4u && axis == 1u && worldVoxel) {
     // Cable car rail along z: an 8 cm head with a polished running band, the wheel flange
@@ -1114,12 +1121,12 @@ fn fsVoxel(i: VsOut) -> GOut {
     let streak = valueNoise3(vec3<f32>(i.worldPos.x * 70.0, 0.0, i.worldPos.z * 1.7));
     let patina = valueNoise3(vec3<f32>(i.worldPos.x * 9.0, 4.2, i.worldPos.z * 0.9));
     let polished = band * smoothstep(0.18, 0.62, patina);
-    let steel = mix(vec3<f32>(0.11, 0.080, 0.056), vec3<f32>(0.33, 0.265, 0.195), polished) * (0.78 + 0.44 * streak);
+    let steel = mix(vec3<f32>(0.11, 0.080, 0.056), vec3<f32>(0.48, 0.41, 0.32), polished) * (0.78 + 0.44 * streak);
     albedo = mix(vec3<f32>(0.036, 0.030, 0.024) * (0.6 + 0.8 * patina), steel, head);
     albedo = mix(albedo, vec3<f32>(0.011, 0.009, 0.007), groove);
     metal = head;
-    rough = mix(mix(0.62, 0.90, groove), mix(0.46, 0.30, polished) + 0.08 * (streak - 0.5), head);
-    wet = mix(0.20 * (1.0 - groove), 0.30, head);
+    rough = mix(mix(0.62, 0.90, groove), mix(0.31, 0.155, polished) + 0.08 * (streak - 0.5), head);
+    wet = mix(0.20 * (1.0 - groove), 0.54, head);
     // The rounded crown turns only a thin line of the head toward the low sun.
     railCrown = (fp.x - 0.5) * 1.4 * head * clamp(1.5 - 6.0 * edgeWidth, 0.0, 1.0);
     bevel = 1.0;
@@ -1144,7 +1151,8 @@ fn fsVoxel(i: VsOut) -> GOut {
   var emissive = 0.0;
   if (length(p1.rgb) > 0.0) {
     emissive = 0.72 + 0.56 * hashf(hash3i(vec3<i32>(cell.x >> 1, cell.y >> 2, cell.z >> 1)));
-    if (car) { emissive = 1.0; } // lamp strips burn evenly
+    if (m == 26u) { emissive = select(3.9, 3.2, car); }
+    if (car && m == 58u) { emissive = 1.55; }
   }
   // Cinders: a few scorched rim voxels keep glowing specks (4 cm sub-cells), not whole faces.
   let cinderSpeck = hashf(hash3i(vec3<i32>(floor(i.voxelPos * 5.0)) + vec3<i32>(17, 3, 5))) > 0.72 && edge > 0.12;
@@ -1172,7 +1180,7 @@ fn fsVoxel(i: VsOut) -> GOut {
     // Paint and glass are continuous films: no per-voxel speckle, and only a trace of the
     // stair-step occlusion that would stripe them.
     albedo = p0.rgb;
-    occlusion = mix(i.ao, 1.0, 0.65);
+    occlusion = mix(i.ao, 1.0, 0.84);
     if (m == 25u) { bevel = 1.0; }
   }
   albedo *= bevel;
@@ -1190,9 +1198,15 @@ fn fsVoxel(i: VsOut) -> GOut {
   if (cinder) { emisOut = 1.6; }
   let kindFlag = select(select(0.0, 16.0, i.kind != 0u) + select(0.0, 32.0, i.kind == 2u), ${f(ARCHITECTURAL_ALPHA)}, architectural);
   o.albedo = vec4<f32>(sqrt(clamp(albedo, vec3<f32>(0.0), vec3<f32>(1.0))), occlusion);
-  let ripple = select(vec2<f32>(0.0), (road.ba - 0.5) * vec2<f32>(0.032, 0.065), asphaltTop);
+  let ripple = select(vec2<f32>(0.0), (road.ba - 0.5) * vec2<f32>(0.023, 0.044), asphaltTop);
   o.normal = vec4<f32>(normalize(i.worldNormal + microNormal * (1.0 - 0.90 * wet) + vec3<f32>(ripple.x + railCrown, 0.0, ripple.y)), emisOut + kindFlag);
   o.material = vec4<f32>(f32(select(m, 33u, cinder)) / 255.0, rough, metal, wet);
+  // Screen-door fade for the passing streetcar. Keep all derivatives above the discard.
+  let fade = i.mat >> 8u;
+  if (fade != 0u) {
+    let noise = fract(52.9829189 * fract(dot(i.pos.xy + vec2<f32>(5.588 * (frame.frameInfo.x % 64.0)), vec2<f32>(0.06711056, 0.00583715))));
+    if (noise < f32(fade) / 255.0) { discard; }
+  }
   // Static geometry is reconstructed from depth in the temporal pass. A row is
   // tied to the entity, not the table index, so visibility changes cannot swap velocities.
   if (!anchored && i.kind != 6u) {
@@ -1701,13 +1715,15 @@ fn vehicleContact(p: vec3<f32>) -> f32 {
 
 // Screen-space contact shadow supplements the 80 cm cache around steps,
 // tyres and window recesses. Reject samples behind the receiving plane.
-fn contactVisibility(p: vec2<i32>, wp: vec3<f32>, n: vec3<f32>, distanceM: f32, flags: f32, jitter: f32) -> f32 {
+fn contactVisibility(p: vec2<i32>, wp: vec3<f32>, n: vec3<f32>, distanceM: f32, flags: f32, mat: u32, jitter: f32) -> f32 {
   if (distanceM > 62.0) { return 1.0; }
   let radius = select(0.82, 0.095, flags >= 48.0);
   // Adjacent faces of the same 45-degree run are at most half a cell
   // diagonal apart along its normal. Recesses and trim still cast contact shadows.
   let diagonal = isArchitecturalSurface(flags) && onDiagonalPlane(n);
-  let allowance = select(0.0, ${f(FACADE_CELL_M * Math.SQRT1_2)}, diagonal);
+  // One car cell of tolerance prevents a stair from shading its own painted riser.
+  let finish = mat == 24u || mat == 25u || mat == 56u || mat == 59u;
+  let allowance = select(select(0.0, 0.022, finish), ${f(FACADE_CELL_M * Math.SQRT1_2)}, diagonal);
   let projected = min(36.0, radius * frame.resolution.y / (2.0 * frame.camBasis.w * max(distanceM, 0.25)));
   let angle = jitter * 2.0 * PI;
   var direction = vec2<f32>(cos(angle), sin(angle));
@@ -1800,7 +1816,7 @@ fn farField(ro: vec3<f32>, rd: vec3<f32>, col: vec3<f32>) -> vec3<f32> {
     if (denominator < -0.01 && tb > 0.0) {
       let bp = ro + rd * tb;
       let x = bp.x;
-      let y = bp.y;
+      let y = bp.y / 1.18;
       if (x > -165.0 && x < 465.0 && y > 0.0 && y < 185.0) {
         let span = (x + 16.0) / 118.0;
         let along = fract(span);
@@ -1814,7 +1830,7 @@ fn farField(ro: vec3<f32>, rd: vec3<f32>, col: vec3<f32>) -> vec3<f32> {
         let wires = abs(y - cable) < 1.55 || (y < cable && y > 97.0 && truss < 0.065);
         let girder = deck < 5.0 && (deck > 1.5 || abs(truss * 16.0 - 4.0 - (y - 97.0)) < 1.8);
         if (towerLeg || brace || wires || girder) {
-          let air = veil * mix(vec3<f32>(0.90, 0.93, 0.97), vec3<f32>(0.54, 0.52, 0.50), golden);
+          let air = veil * mix(vec3<f32>(0.90, 0.93, 0.97), vec3<f32>(0.36, 0.34, 0.31), golden);
           c = mix(air, vec3<f32>(0.15, 0.12, 0.09), exp(-tb * frame.fogColor.a * 0.66));
         }
       }
@@ -2001,7 +2017,7 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let ndl = max(dot(n, L), 0.0);
     let sunE = frame.sunColor.rgb * frame.sunDir.w;
     // Car glass is a laminated compound pane: two interfaces reflect about twice a single sheet.
-    let f0 = select(mix(vec3<f32>(mix(0.04, 0.021, wet)), albedo, metal), vec3<f32>(0.09), mat == 25u);
+    let f0 = select(mix(vec3<f32>(mix(0.04, 0.021, wet)), albedo, metal), vec3<f32>(0.135), mat == 25u);
     let ndv = clamp(dot(n, V), 0.0, 1.0);
     let F = fresnelSchlick(ndv, f0, rough);
     let kd = (1.0 - metal) * (1.0 - F * 0.5);
@@ -2012,7 +2028,7 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     }
     // A damp pavement carries its water film only in the smooth hollows between matte stone
     // crowns, so both specular lobes are weighted by that area. Standing water covers it all.
-    let asphalt = (mat == 1u || mat == 2u || mat == 5u) && metal < 0.5;
+    let asphalt = (mat == 1u || mat == 2u || (mat == 3u && wet > 0.0) || mat == 5u) && metal < 0.5;
     let standing = select(0.0, smoothstep(0.52, 0.92, wet), asphalt);
     let coverage = select(1.0, mix(mix(0.55, 0.10, smoothstep(0.20, 0.44, rough)), 1.0, standing), asphalt);
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F * coverage;
@@ -2038,15 +2054,23 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
       let specularSky = smoothstep(0.20, 0.92, reflect(-V, n).y);
       c += fill * metal * specularSky * (0.02 + 0.10 * luminance(albedo));
     }
+    if (mat == 22u || mat == 23u || mat == 32u) {
+      let glint = smoothstep(-0.08, 0.48, reflect(-V, n).y);
+      c += (0.18 + 0.23 * glint) * albedo * frame.skyHorizon.rgb * aoTerm;
+    }
     if (mat == 27u || mat == 28u) {
       c += canopyLight(albedo, albedo * kd * sunE * ndl * sunVis, wp, n, rd, L, sunE, dist);
     }
     // Car paint and glass carry a clear top surface: the sky along the mirror ray, the bright
     // horizon drawn across the compound curves and a tight sun glint.
-    if (mat == 24u || mat == 25u || mat == 39u || mat == 56u) {
-      if (mat == 24u || mat == 56u) {
+    if (mat == 24u || mat == 25u || mat == 39u || mat == 56u || mat == 59u) {
+      if (mat == 24u || mat == 56u || mat == 59u) {
         // Champagne metal turns warmer and deeper toward its silhouette.
         c *= mix(vec3<f32>(1.0), vec3<f32>(1.03, 0.93, 0.80), (1.0 - ndv) * (1.0 - ndv));
+        let sky = smoothstep(-0.24, 0.78, reflect(-V, n).y);
+        c += albedo * (0.105 + 0.23 * sky) * frame.skyHorizon.rgb * aoTerm;
+      } else if (mat == 25u) {
+        c *= vec3<f32>(0.67, 0.74, 0.78);
       }
       let mirror = reflect(-V, n);
       let grazing = pow(1.0 - ndv, 3.0);
@@ -2094,7 +2118,7 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
       c = mix(c, distantHaze(bayWater(cam, wp, rd, dist), vec3<f32>(wp.x, 18.0, wp.z), rd, dist), open);
       airWeight = 1.0 - open;
     }
-    color = c * contactVisibility(p, wp, n, dist, flags, ign);
+    color = c * contactVisibility(p, wp, n, dist, flags, mat, ign);
   }
 
   let slices = f32(textureDimensions(aerial).z);

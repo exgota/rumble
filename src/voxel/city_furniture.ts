@@ -76,17 +76,19 @@ export function buildStreetTree(ctx: CityContext, x: number, z: number, salt: nu
   const ci = cellX(x);
   const ck = cellZ(z);
   const g = ctx.terrain.ground(ck);
-  // Planter: rim of light stone, soil-level ground cover inside.
+  // Cut a well one course below the paving. Follow each riser on the steep blocks.
   for (let dk = -2; dk <= 2; dk++)
     for (let di = -2; di <= 2; di++) {
       const rim = Math.abs(di) === 2 || Math.abs(dk) === 2;
-      world.set(ci + di, g - 1, ck + dk, rim ? VoxelMat.TransamericaStone : VoxelMat.FoliageDeep);
+      const paving = ctx.terrain.ground(ck + dk) - 1;
+      world.set(ci + di, paving, ck + dk, rim ? VoxelMat.TransamericaStone : VoxelMat.Air);
+      if (!rim) world.set(ci + di, paving - 1, ck + dk, VoxelMat.WoodPlank);
     }
   const detailed = Math.abs(x) < CALIFORNIA.frontageM;
   const h = ctx.hash(ci, salt, ck, 201);
   const random = (index: number, feature: number): number => ctx.hash(ci + index * 31, salt, ck, feature);
   const seed = (ctx.seed * 13 + salt * 7) | 0;
-  const forkJ = g + 10 + Math.floor(h * 3);
+  const forkJ = g + 9 + Math.floor(h * 4);
 
   const cells = new Map<number, VoxelMat>();
   const grow = (i: number, j: number, k: number, material: VoxelMat): void => {
@@ -102,30 +104,34 @@ export function buildStreetTree(ctx: CityContext, x: number, z: number, salt: nu
 
   // A central mass with overlapping lobes and a crest: one rounded silhouette with a broken edge,
   // held clear of the facades and high enough to walk under.
-  const heart: Vec3 = [ci - Math.round(random(0, 207)), forkJ + 9, ck - Math.round(random(0, 208))];
+  const heart: Vec3 = [ci - Math.round(random(0, 207)), forkJ + (detailed ? 11 : 9), ck - Math.round(random(0, 208))];
   const crowns: LeafCrown[] = [
     { centre: heart, radius: 5.4, height: 5 },
     { centre: [heart[0] + turn, heart[1] + 4, heart[2]], radius: 3.2, height: 2.8 },
   ];
-  const lobeCount = detailed ? 5 : 3;
+  const lobeCount = detailed ? 7 : 3;
   for (let n = 0; n < lobeCount; n++) {
     const angle = h * Math.PI * 2 + (n / lobeCount) * Math.PI * 2 + (random(n, 202) - 0.5) * 0.5;
-    const reach = 3.6 + random(n, 204);
+    const reach = detailed ? 3.2 + 2.45 * random(n, 204) : 3.6 + random(n, 204);
     const radius = (detailed ? 2.8 : 3.4) + random(n, 205) * 0.6;
     crowns.push({
       centre: [
         Math.round(heart[0] + Math.cos(angle) * reach),
-        heart[1] - 2 + (n % 2) * 3 + Math.floor(random(n, 206) * 2),
+        heart[1] + (detailed ? -3 + Math.floor(random(n, 206) * 8) : (n % 2) * 3 - 2),
         Math.round(heart[2] + Math.sin(angle) * reach),
       ],
       radius,
-      height: radius * 0.85,
+      height: radius * (detailed ? 1.15 : 0.85),
     });
   }
   // Limbs leave the trunk at staggered heights and end inside their crowns.
   crowns.forEach(({ centre }, n) => {
     const from: Vec3 = [centre[0] < ci ? ci - 1 : ci, forkJ - (n % 3), centre[2] < ck ? ck - 1 : ck];
-    traceCells(from, centre, (i, j, k) => grow(i, j, k, PLANE_BARK_MATERIAL));
+    const elbow: Vec3 = [Math.round((from[0] + centre[0]) / 2), forkJ + 4 + (n % 3), Math.round((from[2] + centre[2]) / 2)];
+    const branch = (i: number, j: number, k: number) => grow(i, j, k, PLANE_BARK_MATERIAL);
+    if (n < 4) traceCells(from, elbow, branch);
+    else traceCells(heart, elbow, branch);
+    traceCells(elbow, centre, branch);
   });
   for (const { centre, radius, height } of crowns) {
     const across = Math.ceil(radius * 1.6);

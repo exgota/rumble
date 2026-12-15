@@ -25,7 +25,7 @@ export function loadSettings(): GameSettings {
     fieldOfView: 100,
     graphics: 'high',
     volume: 0.8,
-    weather: 0.7,
+    weather: 0.86,
     reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
   };
   try {

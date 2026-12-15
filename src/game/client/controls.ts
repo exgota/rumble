@@ -62,7 +62,8 @@ export function createControls(canvas: HTMLCanvasElement, hooks: ControlHooks) {
   canvas.addEventListener('mousedown', (event) => {
     if (!hooks.playing()) return;
     event.preventDefault();
-    capture();
+    // A desktop click that requests capture belongs to the browser, even if it refuses.
+    if (!pointerCaptureDisabled() && document.pointerLockElement !== canvas) return capture();
     press(`Mouse${event.button}`);
   });
   window.addEventListener('mouseup', (event) => held.delete(`Mouse${event.button}`));

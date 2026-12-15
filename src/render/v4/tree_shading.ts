@@ -40,7 +40,7 @@ fn leafSurface(uv: vec2<f32>, seed: u32, metres: f32, pixel: f32) -> TreeSurface
   // Per blade variation settles to its mean before it can shimmer.
   let resolved = clamp(2.0 - 2.0 * pixel / metres, 0.0, 1.0);
   let tone = pcg(seed);
-  let light = mix(1.08, 0.82 + 0.52 * hashf(tone), resolved);
+  let light = mix(1.0, 0.58 + 0.94 * hashf(tone), resolved);
   let age = mix(0.45, hashf(pcg(tone)), resolved);
   let tilt = vec2<f32>(hashf(pcg(tone ^ 0x5bd1e995u)), hashf(pcg(tone ^ 0x27d4eb2fu))) - 0.5;
   var surface: TreeSurface;
@@ -75,7 +75,7 @@ TreeSurface leafSurface(vec2 uv, uint seed, float metres, float pixel) {
   if ((turn & 1u) != 0u) slope = vec2(-slope.y, slope.x);
   float resolved = clamp(2.0 - 2.0 * pixel / metres, 0.0, 1.0);
   uint tone = pcg(seed);
-  float light = mix(1.08, 0.82 + 0.52 * hashf(tone), resolved);
+  float light = mix(1.0, 0.58 + 0.94 * hashf(tone), resolved);
   float age = mix(0.45, hashf(pcg(tone)), resolved);
   vec2 tilt = vec2(hashf(pcg(tone ^ 0x5bd1e995u)), hashf(pcg(tone ^ 0x27d4eb2fu))) - 0.5;
   TreeSurface surface;
@@ -96,10 +96,10 @@ fn canopyLight(albedo: vec3<f32>, sunlit: vec3<f32>, p: vec3<f32>, n: vec3<f32>,
   let q = p - sun * dot(p, sun);
   let broad = mix(valueNoise3(q * 3.1), 0.5, smoothstep(40.0, 70.0, dist));
   let fine = mix(valueNoise3(q * 8.3 + 19.0), 0.5, smoothstep(16.0, 30.0, dist));
-  let fleck = smoothstep(0.34, 0.68, broad * 0.65 + fine * 0.35);
+  let fleck = smoothstep(0.42, 0.69, broad * 0.55 + fine * 0.45);
   let backlit = pow(max(dot(rd, sun), 0.0), 4.0);
-  let through = albedo * vec3<f32>(1.3, 1.25, 0.45) * sunE * (0.05 + 0.3 * backlit) * (0.25 + 1.5 * fleck);
-  return sunlit * (mix(0.4, 1.55, fleck) - 1.0) + through + albedo * sunE * 0.22 * max(n.y, 0.0) * fleck;
+  let through = albedo * vec3<f32>(1.45, 1.14, 0.45) * sunE * (0.025 + 0.23 * backlit) * (0.11 + 1.64 * fleck) * (0.77 + 0.23 * n.y);
+  return sunlit * (mix(0.33, 1.7, fleck) - 1.0) + through + albedo * sunE * 0.31 * max(n.y, 0.0) * fleck;
 }
 `;
 
@@ -108,9 +108,9 @@ vec3 canopyLight(vec3 albedo, vec3 sunlit, vec3 p, vec3 n, vec3 rd, vec3 sun, ve
   vec3 q = p - sun * dot(p, sun);
   float broad = mix(valueNoise3(q * 3.1), 0.5, smoothstep(40.0, 70.0, dist));
   float fine = mix(valueNoise3(q * 8.3 + 19.0), 0.5, smoothstep(16.0, 30.0, dist));
-  float fleck = smoothstep(0.34, 0.68, broad * 0.65 + fine * 0.35);
+  float fleck = smoothstep(0.42, 0.69, broad * 0.55 + fine * 0.45);
   float backlit = pow(max(dot(rd, sun), 0.0), 4.0);
-  vec3 through = albedo * vec3(1.3, 1.25, 0.45) * sunE * (0.05 + 0.3 * backlit) * (0.25 + 1.5 * fleck);
-  return sunlit * (mix(0.4, 1.55, fleck) - 1.0) + through + albedo * sunE * 0.22 * max(n.y, 0.0) * fleck;
+  vec3 through = albedo * vec3(1.45, 1.14, 0.45) * sunE * (0.025 + 0.23 * backlit) * (0.11 + 1.64 * fleck) * (0.77 + 0.23 * n.y);
+  return sunlit * (mix(0.33, 1.7, fleck) - 1.0) + through + albedo * sunE * 0.31 * max(n.y, 0.0) * fleck;
 }
 `;
