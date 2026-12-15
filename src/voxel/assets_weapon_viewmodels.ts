@@ -1,24 +1,26 @@
 /**
- * First-person weapon viewmodels after visdev_3 (#01-#04) and the visdev_1 foreground launcher.
+ * First-person weapon viewmodels in the design language of the visdev_1 foreground launcher.
  *
  * The six PvP weapons are sculpted on one 1 cm hero lattice and built as rigs: a body plus the
  * moving parts their hand-free animation needs (breech, shutter, bolt, magazine, drum, barrel,
- * latch, ladder sight, claws, rings, fins, indicator lamps, casings). Every part shares the body's
- * lattice and grip pivot, so at rest the parts reassemble the weapon voxel for voxel, and the
- * composite volume (lobby prop, showcase table, turntable) is the stamped union of the parts shown
- * at rest. Lattice indices below are centimetres.
+ * latch, leaf sight, jaws, aperture ring, vent louvres, indicator lamps, casings). Every part
+ * shares the body's lattice and grip pivot, so at rest the parts reassemble the weapon voxel for
+ * voxel, and the composite volume (lobby prop, showcase table, turntable) is the stamped union of
+ * the parts shown at rest. Lattice indices below are centimetres.
  *
- * Unified grounded industrial look in three tones: brushed and matte gunmetal frames, weathered
- * and rubbed brass fittings, copper windings and pipes, terracotta painted cowlings,
- * yellow-black hazard chevrons and warm amber indicators. Every glowing voxel is EmberAmber or
+ * One restrained four-tone family, after visdev_1: long square receivers in stepped plates, with
+ * weathered gunmetal flanks, a warm brushed bronze-tan deck over steel terraces along the top, one
+ * yellow-black chevron panel on the seen flank, and warm amber only where a part works (cutter
+ * vents and filament, sling core, portal ring, lamps). Open rectangular rear sights and crisp front
+ * posts, heavy stepped muzzles, few greebles. Every glowing voxel is EmberAmber or
  * CybercabLightbarWarm: no cool or blue emissive anywhere. No hand or arm is ever part of a
- * viewmodel.
+ * viewmodel, and every grip sits far enough back to hang below the screen at rest.
  *
  * Material ids are chosen for the held-weapon shading branch: RoofSlate is brushed steel,
- * MetalGunmetal and Asphalt are the darker gunmetal tones, MetalBrass is aged brass and
- * CybercabGold its rubbed edges, BrickRed is terracotta paint and copper, PlasterCoral is the
- * bright crown of a copper winding. BrickWarm and PlasterTerracotta are never used here: the
- * viewmodel branch renders them as near-black enamel.
+ * MetalGunmetal and Asphalt are the darker gunmetal tones, MetalBrass with WoodStud patches is the
+ * brushed bronze-tan, SteelRail is machined steel, BrickRed with WoodPlank is dark copper.
+ * BrickWarm and PlasterTerracotta are never used here: the viewmodel branch renders them as
+ * near-black enamel.
  *
  * Local axes are +X right, +Y up and +Z forward (muzzle). Weapons are framed from the lower right,
  * so +X is the flank the camera sees, the top and the rear face the eye, and casings leave to the
@@ -38,8 +40,6 @@ import {
   type PrismOptions,
   ImplicitVoxelModel,
   boxShape,
-  capsuleShape,
-  frustumShape,
   metresToLocalVoxel,
   mirrorSymmetricShape,
   prismShape,
@@ -70,7 +70,7 @@ export interface WeaponRigPart {
   volume: VoxelVolume;
   /** The grip centre in this part's local voxel units. Every part of a rig shares the grip. */
   pivot: Vec3;
-  /** False for parts only an animation shows (hot fins, spent casings, lamps that light up). */
+  /** False for parts only an animation shows (hot vent louvres, spent casings, lamps that light up). */
   restVisible: boolean;
 }
 
@@ -102,9 +102,6 @@ const cellK = (z: number): number => Math.floor(z / V + 1e-7);
 /** Inclusive voxel index ranges to a box (i centred on voxel centres, j and k from corners). */
 const cells = (i0: number, i1: number, j0: number, j1: number, k0: number, k1: number): BoundedShape =>
   boxShape([(i0 - 0.5) * V, j0 * V, k0 * V], [(i1 + 0.5) * V, (j1 + 1) * V, (k1 + 1) * V]);
-
-/** Centre of voxel (i, j, k) in metres. */
-const centre = (i: number, j: number, k: number): Vec3 => [i * V, (j + 0.5) * V, (k + 0.5) * V];
 
 /** A point given in centimetres (x on voxel centres, y and z continuous). */
 const cm = (x: number, y: number, z: number): Vec3 => [x * V, y * V, z * V];
@@ -143,11 +140,6 @@ function bevelCellsY(i0: number, i1: number, j0: number, j1: number, k0: number,
 function rodZShape(ci: number, cj: number, radius: number, k0: number, k1: number, options: PrismOptions = {}): BoundedShape {
   const scaled = { ...options, innerRadius: options.innerRadius === undefined ? undefined : options.innerRadius * V };
   return prismShape('z', [ci * V, (cj + 0.5) * V, 0], radius * V, k0 * V, (k1 + 1) * V, scaled);
-}
-
-/** A round ring band in the XY plane about (0, cyM), radii in voxels, k inclusive. */
-function ringShape(cyM: number, outer: number, inner: number, k0: number, k1: number): BoundedShape {
-  return prismShape('z', [0, cyM, 0], outer * V, k0 * V, (k1 + 1) * V, { innerRadius: inner * V });
 }
 
 /**
@@ -208,18 +200,6 @@ class LatticePart {
   /** Prism along X through voxel centres (cj, ck), radius in voxels, i inclusive. */
   rodX(cj: number, ck: number, radius: number, i0: number, i1: number, material: MaterialField): this {
     return this.add(prismShape('x', [0, (cj + 0.5) * V, (ck + 0.5) * V], radius * V, (i0 - 0.5) * V, (i1 + 0.5) * V), material);
-  }
-
-  /** Prism along Y through voxel centres (ci, ck), radius in voxels, j inclusive. */
-  rodY(ci: number, ck: number, radius: number, j0: number, j1: number, material: MaterialField): this {
-    return this.add(prismShape('y', [ci * V, 0, (ck + 0.5) * V], radius * V, j0 * V, (j1 + 1) * V), material);
-  }
-
-  /** A bent pipe through points given in centimetres, a brass collar at every bend. */
-  pipe(points: readonly Vec3[], radius: number, material: MaterialField, collar?: MaterialField): this {
-    for (let n = 1; n < points.length; n++) this.add(capsuleShape(cm(...points[n - 1]), cm(...points[n]), radius * V), material);
-    if (collar !== undefined) for (let n = 1; n < points.length - 1; n++) this.add(capsuleShape(cm(...points[n]), cm(...points[n]), (radius + 0.7) * V), collar);
-    return this;
   }
 }
 
@@ -301,64 +281,106 @@ function wornFinish(salt: number, base: number, ...patches: ReadonlyArray<readon
 
 type Finish = (x: number, y: number, z: number) => number;
 
-/** Brushed steel: the light gunmetal of the main bodies. */
+/** A fine mottle: patches one cell across and `streak` cells long, for brushed plate faces. */
+function mottledFinish(salt: number, base: number, ...patches: ReadonlyArray<readonly [number, number]>): Finish {
+  return (x, y, z) => {
+    let draw = hash3(cellI(x), cellJ(y), Math.floor(cellK(z) / 3), salt);
+    for (const [material, share] of patches) {
+      draw -= share;
+      if (draw < 0) return material;
+    }
+    return base;
+  };
+}
+
+/** Blued steel: the lighter steel of the upper flanks. */
 const STEEL = wornFinish(301, VoxelMat.RoofSlate, [VoxelMat.MetalGunmetal, 0.2], [VoxelMat.Asphalt, 0.04]);
-/** Matte gunmetal: frames, rails, rings and trim. */
+/** Weathered gunmetal: the flanks, frames, rails and trim. */
 const GUNMETAL = wornFinish(305, VoxelMat.MetalGunmetal, [VoxelMat.RoofSlate, 0.16], [VoxelMat.Asphalt, 0.12]);
-/** Blackened iron for recesses, vent floors and grooves. */
+/** Blackened iron for recesses, seams, bores and panel borders. */
 const DARK_IRON = wornFinish(311, VoxelMat.Asphalt, [VoxelMat.MetalGunmetal, 0.2], [VoxelMat.DummyBlack, 0.12]);
 const RUBBER = wornFinish(395, VoxelMat.DummyBlack, [VoxelMat.Asphalt, 0.2]);
-/** Bright machined steel: bolts, spindles, bolt carriers, teeth. */
-const MACHINED = wornFinish(315, VoxelMat.SteelRail, [VoxelMat.RoofSlate, 0.18]);
-/** Weathered brass: tarnished metal broken by rubbed gold. */
-const BRASS = wornFinish(391, VoxelMat.MetalBrass, [VoxelMat.PlasterOchre, 0.34], [VoxelMat.WoodPlank, 0.05]);
-/** Rubbed bright brass for lips, caps and bolt heads. */
-const BRASS_BRIGHT = wornFinish(393, VoxelMat.PlasterOchre, [VoxelMat.MetalBrass, 0.22]);
-/** Oxidised copper pipes: red-brown copper with rubbed orange and dark patina. */
-const COPPER = wornFinish(381, VoxelMat.BrickRed, [VoxelMat.WoodStud, 0.24], [VoxelMat.WoodPlank, 0.14]);
-/** Painted terracotta housings, chipped to the metal at the edges. */
-const TERRACOTTA = wornFinish(371, VoxelMat.BrickRed, [VoxelMat.WoodPlank, 0.05], [VoxelMat.MetalGunmetal, 0.04]);
-/** Glazed ceramic insulators. */
-const CERAMIC = wornFinish(385, VoxelMat.TransamericaStone, [VoxelMat.CableCarCream, 0.35]);
+/** Bright machined steel, kept to small working faces: bolts, electrodes, primers, pins. */
+const MACHINED = wornFinish(315, VoxelMat.SteelRail, [VoxelMat.RoofSlate, 0.45]);
+/** Warm brushed bronze-tan: the sun-catching deck plates along the top of every receiver. */
+const BRONZE = mottledFinish(401, VoxelMat.WoodStud, [VoxelMat.PlasterCream, 0.07], [VoxelMat.MetalBrass, 0.12], [VoxelMat.RoofSlate, 0.04]);
+/** The terraces stepping down from the deck: steel rubbed through to bronze-tan. */
+const TERRACE = mottledFinish(405, VoxelMat.RoofSlate, [VoxelMat.MetalGunmetal, 0.18], [VoxelMat.WoodStud, 0.12], [VoxelMat.MetalBrass, 0.1]);
+/** Brass worn dark: sling jaw tips, cartridge heads, the portal ring's inner lip. */
+const WORN_BRASS = wornFinish(409, VoxelMat.MetalBrass, [VoxelMat.Asphalt, 0.24], [VoxelMat.WoodStud, 0.06]);
+/** Dark oxidised copper: the sling's induction winding and the cutter's heat-tinted slats. */
+const DARK_COPPER = wornFinish(381, VoxelMat.BrickRed, [VoxelMat.WoodPlank, 0.42], [VoxelMat.Asphalt, 0.16]);
 const HAZARD_YELLOW = wornFinish(351, VoxelMat.LaneYellow, [VoxelMat.DummyYellow, 0.2], [VoxelMat.MetalGunmetal, 0.025]);
 const HAZARD_BLACK = wornFinish(361, VoxelMat.DummyBlack, [VoxelMat.MetalGunmetal, 0.025]);
-const LENS = VoxelMat.GlassDark;
 const EMBER = VoxelMat.EmberAmber;
 const HOT = VoxelMat.CybercabLightbarWarm;
 
-/** A copper winding: a rubbed orange crown on the ridge and darker copper on its flanks. */
-function windingFinish(ci: number, cyCm: number, crown: number): Finish {
-  return (x, y, z) => (Math.hypot(x / V - ci, y / V - cyCm) >= crown ? (hash3(cellI(x), cellJ(y), cellK(z), 383) < 0.55 ? VoxelMat.WoodStud : VoxelMat.BrickRed) : COPPER(x, y, z));
+/** Yellow-black chevrons whose points face the eye: bands along Z bent back about row jc. */
+function chevrons(jc: number, width = 3): Finish {
+  return (x, y, z) => ((Math.floor((cellK(z) - Math.abs(cellJ(y) - jc)) / width) & 1) === 0 ? HAZARD_YELLOW : HAZARD_BLACK)(x, y, z);
 }
 
-/** Diagonal yellow-black stripes `width` voxels wide across the plane of axes u and v. */
-function hazardStripes(u: 0 | 1 | 2, v: 0 | 1 | 2, width = 3): Finish {
-  return (x, y, z) => {
-    const p = [cellI(x), cellJ(y), cellK(z)];
-    return ((Math.floor((p[u] + p[v]) / width) & 1) === 0 ? HAZARD_YELLOW : HAZARD_BLACK)(x, y, z);
-  };
+// -----------------------------------------------------------------------------------------------
+// VisDev 1 kit: the parts every weapon shares
+// -----------------------------------------------------------------------------------------------
+
+/**
+ * One section of a VisDev 1 receiver: upright gunmetal flanks from row j0, then `steps` terraces
+ * that each step one cell in over two rows, then a bronze-tan deck two rows thick ending at row j1.
+ * The lower edges are chamfered two cells and the end faces one, so abutting sections read as
+ * separate stepped blocks. Returns the deck's half width.
+ */
+function deckedSection(p: LatticePart, half: number, j0: number, j1: number, k0: number, k1: number, steps = 2): number {
+  const flankTop = j1 - 2 * steps - 2;
+  p.add(bevelCells(-half, half, j0, flankTop, k0, k1, 0, 2, 1), GUNMETAL);
+  for (let s = 0; s < steps; s++) {
+    const w = half - 1 - s, j = flankTop + 1 + 2 * s;
+    p.add(bevelCells(-w, w, j, j + 1, k0, k1, 0, 0, 1), TERRACE);
+  }
+  const deck = half - 1 - steps;
+  p.add(bevelCells(-deck, deck, j1 - 1, j1, k0, k1, 0, 0, 1), BRONZE);
+  return deck;
 }
 
-/** Chevrons round a tube: stripes along Z that bend back about the row through cyCm. */
-function chevronBand(cyCm: number, width = 3): Finish {
-  return (x, y, z) => {
-    const rise = Math.abs(y / V - cyCm) * 0.9;
-    return ((Math.floor((cellK(z) + rise) / width) & 1) === 0 ? HAZARD_YELLOW : HAZARD_BLACK)(x, y, z);
-  };
+/** A dark seam right round a section at row k: the joint between two plates. */
+function seam(p: LatticePart, k: number, reach = 14): void {
+  p.paint(cells(-reach, reach, -reach, reach, k, k), DARK_IRON);
 }
 
-/** Steel above a row, gunmetal below it. */
-const twoTone = (splitCm: number, upper: Finish = STEEL, lower: Finish = GUNMETAL): Finish => (x, y, z) => (y / V >= splitCm ? upper(x, y, z) : lower(x, y, z));
+/** The hazard panel: chevrons on a plate one cell proud of the flank at column i, in a dark border. */
+function chevronPanel(p: LatticePart, i: number, j0: number, j1: number, k0: number, k1: number, width = 3): void {
+  p.block(i, i, j0, j1, k0, k1, DARK_IRON);
+  p.tint(i, i, j0 + 1, j1 - 1, k0 + 1, k1 - 1, chevrons((j0 + j1) / 2, width));
+}
 
-/** A raised bolt head (one cell) or a 2 x 2 hex head. */
-function bolt(p: LatticePart, i: number, j: number, k: number, material: MaterialField = BRASS_BRIGHT): void {
-  p.block(i, i, j, j, k, k, material);
+/** Three stepped latch lugs along the flank at column i, the first at k0. */
+function latchLugs(p: LatticePart, i: number, j: number, k0: number, pitch = 6): void {
+  for (let n = 0; n < 3; n++) {
+    const k = k0 + n * pitch;
+    p.block(i, i, j - 2, j + 1, k, k + 3, GUNMETAL);
+    p.block(i + 1, i + 1, j - 1, j + 1, k + 1, k + 2, STEEL);
+    p.block(i + 1, i + 1, j + 1, j + 1, k + 1, k + 2, BRONZE);
+  }
+}
+
+/** A tall open rectangular rear aperture sight standing on row j, its frame at k..k+1. */
+function apertureSight(p: LatticePart, j: number, k: number, half: number, height: number): void {
+  p.add(bevelCells(-half + 1, half - 1, j, j + 1, k - 2, k + 3, 0, 0, 1), GUNMETAL);
+  p.block(-half, half, j + 2, j + height, k, k + 1, GUNMETAL).clear(-half + 2, half - 2, j + 4, j + height - 2, k, k + 1);
+  p.tint(-half, half, j + height, j + height, k, k + 1, STEEL);
+}
+
+/** A crisp front post on row j at k: a base block, a three-cell blade and a cap. */
+function frontPost(p: LatticePart, j: number, k: number, height: number): void {
+  p.add(bevelCells(-3, 3, j, j + 1, k - 2, k + 3, 0, 0, 1), GUNMETAL);
+  p.block(-1, 1, j + 2, j + height, k, k + 1, STEEL);
+  p.block(-1, 1, j + height + 1, j + height + 1, k - 1, k + 2, GUNMETAL);
 }
 
 /**
  * Raked pistol grip five voxels wide hanging from (jTop, kRear): ribbed rubber wrap, finger
- * grooves, a brass butt cap and a trigger guard with a brass blade. Returns the grip centre in
- * metres: every rig's pivot.
+ * grooves, a gunmetal butt cap and a trigger guard. It sits behind the balance so that at rest it
+ * hangs below the bottom of the screen. Returns the grip centre in metres: every rig's pivot.
  */
 function pistolGripPart(p: LatticePart, kRear: number, jTop: number, rake = 0.24): Vec3 {
   const hinge: Vec3 = [0, jTop * V, kRear * V];
@@ -366,158 +388,95 @@ function pistolGripPart(p: LatticePart, kRear: number, jTop: number, rake = 0.24
   p.add(raked(bevelCellsY(-2, 2, jTop - 14, jTop, kRear, kRear + 6, 2)), GUNMETAL);
   // Rubber wrap proud of both flanks, grooved every other row.
   p.add(raked(shapeFromPredicate(cm(-3.5, jTop - 13, kRear + 1), cm(3.5, jTop - 1, kRear + 6), (x, y) => Math.abs(x) > 2.5 * V ? (Math.floor((y - hinge[1]) / V + 100) & 1) === 0 : true)), RUBBER);
-  // Finger grooves on the front strap.
   for (const drop of [4, 8, 12]) p.add(raked(cells(-1, 1, jTop - drop - 1, jTop - drop, kRear + 7, kRear + 7)), RUBBER);
-  // Beaver-tail tang and brass butt cap.
   p.add(raked(cells(-2, 2, jTop - 2, jTop, kRear - 2, kRear - 1)), STEEL);
-  p.add(raked(bevelCellsY(-3, 3, jTop - 16, jTop - 15, kRear - 1, kRear + 7, 1)), BRASS);
+  p.add(raked(bevelCellsY(-3, 3, jTop - 16, jTop - 15, kRear - 1, kRear + 7, 1)), GUNMETAL);
   // Trigger guard and blade.
   p.block(-1, 1, jTop - 7, jTop - 6, kRear + 7, kRear + 14, GUNMETAL);
   p.block(-1, 1, jTop - 6, jTop, kRear + 13, kRear + 14, GUNMETAL);
-  p.block(0, 0, jTop - 4, jTop - 1, kRear + 9, kRear + 9, BRASS_BRIGHT);
-  p.block(0, 0, jTop - 4, jTop - 4, kRear + 8, kRear + 8, BRASS_BRIGHT);
+  p.block(0, 0, jTop - 4, jTop - 1, kRear + 9, kRear + 9, MACHINED);
+  p.block(0, 0, jTop - 4, jTop - 4, kRear + 8, kRear + 8, MACHINED);
   const c = Math.cos(rake), s = Math.sin(rake);
   const dy = -7.5 * V, dz = 3.5 * V;
   return [0, hinge[1] + c * dy - s * dz, hinge[2] + s * dy + c * dz];
 }
 
 // -----------------------------------------------------------------------------------------------
-// #01 Rocket Launcher (M7 Demolition Launcher), after visdev_3 #01 and the visdev_1 foreground.
+// #01 Rocket Launcher (M7 Demolition Launcher), after the visdev_1 foreground launcher.
 // -----------------------------------------------------------------------------------------------
 
 /**
- * Stepped cylindrical launcher: a flared exhaust bell and brass breech collar at the back, a rear
- * tube banded in hazard chevrons under a recessed optic, terracotta side cowlings with vent slots,
- * an octagonal middle housing with brass bands and louvres, a forward barrel under a ribbed heat
- * shield, iron sights and a flared muzzle holding the loaded warhead. The breech slides back on
- * every shot and reload, the blast shutter swings open, and the reload throws the spent tube out
- * of the back.
+ * A long square receiver in stepped plates: a bronze-tan deck over three terraces and a gunmetal
+ * flank carrying the yellow-black chevron panel, three latch lugs ahead of it, a taller riser block
+ * with the open rectangular rear sight, a narrower stepped forward housing with the front post, and
+ * a heavy ribbed octagonal muzzle collar holding the loaded warhead. The breech block slides back
+ * on every shot and reload, the blast shutter swings open, and the reload throws the spent liner
+ * out of the back.
  */
 function buildRocketLauncherRig(): WeaponRig {
   const rig = new RigBuilder();
   const body = rig.part('body');
-  const axis: Vec3 = [0, 0.5 * V, 0];
+  const axisY = -1.5 * V;
+  const axis: Vec3 = [0, axisY, 0];
 
-  // Rear tube with stepped rings and a chevron band.
-  body.rodZ(0, 0, 7.5, -58, -15, STEEL);
-  body.rodZ(0, 0, 8.5, -58, -56, GUNMETAL);
-  body.rodZ(0, 0, 8.3, -37, -36, GUNMETAL);
-  body.add(rodZShape(0, 0, 8.2, -52, -41, { innerRadius: 6.5 }), chevronBand(0.5));
-  body.rodZ(0, 0, 8.6, -53, -53, BRASS);
-  body.rodZ(0, 0, 8.6, -40, -40, BRASS);
+  // Rear receiver: the long deck over the chevron flank, split into three plates.
+  deckedSection(body, 9, -10, 7, -46, 4, 3);
+  for (const k of [-30, -13]) body.clear(-5, 5, 7, 7, k, k).tint(-5, 5, 6, 6, k, k, DARK_IRON);
+  chevronPanel(body, 10, -9, -1, -40, -5, 4);
+  // Riser block carrying the rear aperture sight, three latch lugs on its flank.
+  deckedSection(body, 9, -10, 9, 5, 22, 3);
+  latchLugs(body, 10, -5, 7, 5);
+  apertureSight(body, 10, 12, 6, 9);
+  // Narrower forward housing: two plates, the front post near the muzzle.
+  deckedSection(body, 7, -8, 5, 23, 57, 2);
+  seam(body, 40, 8);
+  frontPost(body, 6, 50, 6);
+  // Heavy stepped muzzle block with two raised ribs, the deck's bronze-tan carried over its crown.
+  body.add(bevelCells(-9, 9, -11, 8, 58, 67, 1, 1, 1), GUNMETAL);
+  for (const k of [59, 63]) body.add(bevelCells(-10, 10, -12, 9, k, k + 1, 1, 1), STEEL);
+  body.add(bevelCells(-8, 8, -10, 7, 68, 70, 1, 1), STEEL);
+  body.paint(cells(-5, 5, 6, 9, 58, 70), BRONZE);
+  body.carve(prismShape('z', axis, 5.4 * V, 50 * V, 70 * V));
+  body.paint(prismShape('z', axis, 6.4 * V, 49 * V, 70 * V), DARK_IRON);
+  // Under-rail and the grip, far back so it hangs below the screen.
+  body.add(bevelCells(-3, 3, -12, -11, -26, 18, 0, 1, 1), GUNMETAL);
+  const gripM = pistolGripPart(body, -36, -11);
 
-  // Terracotta side cowlings: gunmetal trim, four vent slots, brass bolts.
-  for (const s of [1, -1]) {
-    const inner = 6 * s, outer = 10 * s;
-    body.add(bevelCells(Math.min(inner, outer), Math.max(inner, outer), -6, 6, -38, -6, 2, 2, 2), TERRACOTTA);
-    body.paint(cells(outer, outer, -6, -6, -38, -6), GUNMETAL);
-    body.paint(cells(outer, outer, 6, 6, -38, -6), GUNMETAL);
-    for (const j of [-3, -1, 1, 3]) {
-      body.clear(outer, outer, j, j, -33, -13);
-      body.tint(outer - s, outer - s, j, j, -33, -13, DARK_IRON);
-    }
-    for (const j of [-4, 4]) for (const k of [-36, -8]) bolt(body, outer + s, j, k);
-  }
-
-  // Octagonal middle housing: brass bands, raised terracotta top panel, louvres on both flats.
-  body.rodZ(0, 0, 10, -14, 17, twoTone(0.5), OCTAGON);
-  for (const k of [-14, 16]) body.rodZ(0, 0, 10.8, k, k + 1, BRASS, OCTAGON);
-  body.block(-5, 5, 11, 11, -10, 12, TERRACOTTA);
-  body.tint(-5, 5, 11, 11, -10, -10, GUNMETAL).tint(-5, 5, 11, 11, 12, 12, GUNMETAL);
-  for (const i of [-4, 4]) for (const k of [-9, 11]) bolt(body, i, 12, k);
-  for (const s of [1, -1])
-    for (let k = -9; k <= 12; k += 3) {
-      body.clear(10 * s, 10 * s, -4, 5, k, k);
-      body.tint(9 * s, 9 * s, -4, 5, k, k, DARK_IRON);
-    }
-  // Diagonal-flat bolts.
-  for (const [i, j] of [[7, 8], [-7, 8], [7, -8], [-7, -8]]) for (const k of [-11, 14]) bolt(body, i, j, k, MACHINED);
-
-  // Forward barrel under a ribbed heat shield, brass band and flared octagonal muzzle.
-  body.rodZ(0, 0, 6.5, 18, 54, STEEL);
-  for (let k = 20; k <= 47; k += 3)
-    body.add(shapeFromPredicate(cm(-8, -1, k), cm(8, 9, k + 1), (x, y) => y / V >= -0.5 && Math.hypot(x / V, y / V - 0.5) <= 8 && Math.hypot(x / V, y / V - 0.5) > 6.4), GUNMETAL);
-  for (const s of [1, -1]) body.block(7 * s, 7 * s, 0, 1, 20, 48, GUNMETAL);
-  body.rodZ(0, 0, 7.4, 50, 52, BRASS);
-  body.add(frustumShape('z', axis, 7.6 * V, 9.2 * V, 53 * V, 62 * V, { ...OCTAGON, innerRadius: 5.6 * V }), STEEL);
-  body.add(prismShape('z', axis, 9.7 * V, 60 * V, 62 * V, { ...OCTAGON, innerRadius: 6.4 * V }), BRASS_BRIGHT);
-  for (let n = 0; n < 4; n++) {
-    const a = (n * Math.PI) / 2 + Math.PI / 4;
-    body.add(prismShape('z', [Math.cos(a) * 9.4 * V, 0.5 * V + Math.sin(a) * 9.4 * V, 0], 1.1 * V, 55 * V, 58 * V), MACHINED);
-  }
-  body.carve(rodZShape(0, 0, 5.6, 45, 62));
-  body.rodZ(0, 0, 5.6, 45, 45, RUBBER);
-
-  // Recessed rear optic on the tube: hooded objective, rubber eyecup with an amber reticle, brass turrets.
-  body.block(-2, 2, 8, 8, -40, -24, GUNMETAL);
-  body.add(bevelCells(-3, 3, 9, 15, -40, -24, 2, 1, 1), GUNMETAL);
-  body.tint(-3, 3, 9, 9, -40, -24, STEEL);
-  body.rodZ(0, 12, 3.6, -23, -19, STEEL, { innerRadius: 2.4 });
-  body.rodZ(0, 12, 3.9, -20, -19, BRASS_BRIGHT, { innerRadius: 2.6 });
-  body.rodZ(0, 12, 2.4, -23, -23, LENS);
-  body.rodZ(0, 12, 3.3, -44, -41, RUBBER, { innerRadius: 2 });
-  body.rodZ(0, 12, 2, -42, -42, LENS);
-  body.block(0, 0, 12, 12, -43, -43, EMBER);
-  body.rodX(12, -32, 1.7, 4, 5, BRASS);
-  body.rodY(0, -32, 1.7, 16, 17, BRASS);
-  body.block(0, 0, 18, 18, -32, -32, MACHINED);
-
-  // Square rear aperture frame on the housing, protected front post on the barrel.
-  body.block(-3, 3, 12, 12, -13, -12, GUNMETAL);
-  body.block(-3, 3, 13, 19, -13, -12, GUNMETAL).clear(-2, 2, 14, 18, -13, -12);
-  body.block(0, 0, 14, 15, -13, -13, MACHINED);
-  body.block(-2, 2, 7, 8, 45, 48, STEEL);
-  body.block(0, 0, 9, 13, 46, 47, GUNMETAL);
-  for (const i of [-2, 2]) body.block(i, i, 9, 12, 45, 48, GUNMETAL);
-
-  // Ribbed foregrip under the housing, under-rail to the trigger frame, raked pistol grip.
-  body.block(-2, 2, -11, -11, 6, 12, GUNMETAL);
-  body.rodY(0, 9, 2.2, -18, -12, RUBBER);
-  for (const j of [-17, -15, -13]) body.rodY(0, 9, 2.6, j, j, GUNMETAL);
-  body.rodY(0, 9, 2.8, -20, -19, BRASS);
-  body.block(-2, 2, -9, -8, -28, -6, GUNMETAL);
-  const gripM = pistolGripPart(body, -17, -10, 0.26);
-
-  // Breech: brass collar with locking lugs and machined bolts, flared exhaust bell.
+  // Breech block: a stepped cap with the exhaust throat and side clamps.
   const breech = rig.part('breech');
-  breech.rodZ(0, 0, 9, -66, -59, BRASS, OCTAGON);
-  breech.rodZ(0, 0, 9.3, -63, -63, DARK_IRON, OCTAGON);
-  for (let n = 0; n < 8; n++) {
-    const a = (n * Math.PI) / 4;
-    breech.add(prismShape('z', [Math.cos(a) * 7.2 * V, 0.5 * V + Math.sin(a) * 7.2 * V, 0], 1.0 * V, -67 * V, -66 * V), MACHINED);
-  }
-  for (const s of [1, -1]) breech.block(Math.min(8 * s, 11 * s), Math.max(8 * s, 11 * s), -2, 3, -62, -58, GUNMETAL);
-  breech.add(frustumShape('z', axis, 9.6 * V, 7.6 * V, -75 * V, -66 * V, { ...OCTAGON, innerRadius: 5.6 * V }), STEEL);
-  breech.add(prismShape('z', axis, 9.9 * V, -75 * V, -73 * V, { ...OCTAGON, innerRadius: 6.6 * V }), BRASS);
-  breech.rodZ(0, 0, 5.6, -67, -66, RUBBER);
-  rig.part('shutter').add(prismShape('z', axis, 5.3 * V, -72 * V, -71 * V), hazardStripes(0, 1, 2));
-  rig.anchor('shutter', [0, 6 * V, -71.5 * V], [1, 0, 0]);
+  deckedSection(breech, 8, -9, 6, -54, -47, 2);
+  seam(breech, -50, 9);
+  for (const s of [1, -1]) breech.block(Math.min(9 * s, 10 * s), Math.max(9 * s, 10 * s), -6, -1, -53, -49, STEEL);
+  breech.carve(prismShape('z', axis, 5 * V, -55 * V, -48 * V));
+  breech.paint(prismShape('z', axis, 6 * V, -55 * V, -47 * V), DARK_IRON);
+  rig.part('shutter').add(boxShape(cm(-5.5, -6.5, -56), cm(5.5, 3.5, -55)), chevrons(-2, 2));
+  rig.anchor('shutter', [0, 3.5 * V, -55.5 * V], [1, 0, 0]);
   const spent = rig.part('spent', false);
-  spent.add(prismShape('z', axis, 5 * V, -76 * V, -62 * V, OCTAGON), STEEL);
-  spent.add(prismShape('z', axis, 5.4 * V, -76 * V, -75 * V, OCTAGON), BRASS);
-  rig.anchor('spent', [0, 0.5 * V, -69 * V]);
+  spent.add(prismShape('z', axis, 4.8 * V, -58 * V, -44 * V, OCTAGON), GUNMETAL);
+  spent.add(prismShape('z', axis, 5.3 * V, -58 * V, -57 * V, OCTAGON), DARK_IRON);
+  rig.anchor('spent', [0, axisY, -51 * V]);
 
-  // Loaded warhead: gunmetal body in the bore, hazard band at the mouth, brass ogive, steel fuse.
+  // Loaded warhead: gunmetal body in the bore, a chevron band, a bronze ogive and a steel fuse.
   rig.part('warhead').add(
-    shapeFromPredicate(cm(-5.2, -5, 46), cm(5.2, 6, 70), (x, y, z) => {
+    shapeFromPredicate(cm(-5, -7, 50), cm(5, 4, 71), (x, y, z) => {
       const k = z / V;
-      const r = k <= 58 ? 5 : 5 * Math.sqrt(Math.max(0, 1 - ((k - 58) / 11.5) ** 2));
-      return Math.hypot(x, y - axis[1]) <= r * V;
+      const r = k <= 62 ? 4.6 : 4.6 * Math.sqrt(Math.max(0, 1 - ((k - 62) / 8.5) ** 2));
+      return Math.hypot(x, y - axisY) <= r * V;
     }),
     (x, y, z) => {
       const k = cellK(z);
-      if (k >= 67) return MACHINED(x, y, z);
-      if (k >= 61) return BRASS_BRIGHT(x, y, z);
-      if (k >= 57) return Math.floor((Math.atan2(y - axis[1], x) / Math.PI) * 4 + 8) % 2 === 0 ? VoxelMat.LaneYellow : VoxelMat.DummyBlack;
+      if (k >= 69) return MACHINED(x, y, z);
+      if (k >= 63) return BRONZE(x, y, z);
+      if (k >= 59) return Math.floor((Math.atan2(y - axisY, x) / Math.PI) * 4 + 8) % 2 === 0 ? HAZARD_YELLOW(x, y, z) : HAZARD_BLACK(x, y, z);
       return GUNMETAL(x, y, z);
     },
   );
-  rig.anchor('muzzle', [0, axis[1], 69 * V]);
+  rig.anchor('muzzle', [0, axisY, 70 * V]);
   return rig.build('rocket_launcher', gripM);
 }
 
 // -----------------------------------------------------------------------------------------------
-// #02 Kinetic Carbine (K-18 Breacher): industrial bullpup.
+// #02 Kinetic Carbine (K-18 Breacher)
 // -----------------------------------------------------------------------------------------------
 
 /** Ammo counter pips on the carbine's rear deck. */
@@ -526,231 +485,149 @@ export const CARBINE_COUNTER_PIPS = 5;
 export const CARBINE_CASING_POOL = 4;
 
 /**
- * Bevelled two-tone receiver with panel seams, a terracotta accent plate and a hazard plate on
- * the seen flank, a machined bolt cycling in an open channel, a milled rail carrying an aperture
- * sight and a compact optic, a perforated barrel shroud with an exposed brass gas tube, a ribbed
- * handguard, a slotted muzzle brake and an angled ribbed magazine with a brass ammo window.
+ * The launcher's receiver at carbine scale: a terraced bronze-tan deck over gunmetal flanks, a
+ * compact chevron strip, an open bolt channel on the seen flank, the ammo counter in the rear deck,
+ * the same open rear aperture and front post, a stepped perforated barrel shroud, a slotted muzzle
+ * brake and an angled steel magazine ahead of the grip.
  */
 function buildKineticCarbineRig(): WeaponRig {
   const rig = new RigBuilder();
   const body = rig.part('body');
-  body.add(bevelCells(-4, 4, -5, 5, -32, 3, 2, 1, 1), twoTone(0.5));
-  // Panel seams along both flanks.
-  for (const s of [1, -1]) {
-    body.clear(4 * s, 4 * s, -1, -1, -31, 2);
-    body.tint(3 * s, 3 * s, -1, -1, -31, 2, DARK_IRON);
-    body.clear(4 * s, 4 * s, -4, 4, -20, -20);
-    body.tint(3 * s, 3 * s, -4, 4, -20, -20, DARK_IRON);
-  }
-  // Ribbed rubber butt pad.
-  body.add(bevelCells(-4, 4, -5, 5, -34, -33, 2, 1), RUBBER);
-  for (let j = -4; j <= 4; j += 2) body.clear(-4, 4, j, j, -34, -34);
-  // Hazard plate, terracotta accent plate with brass bolts on the seen flank; brass plate on the far one.
-  body.block(5, 5, -3, 3, -31, -24, hazardStripes(1, 2, 2));
-  body.block(5, 5, -4, 0, -19, -2, TERRACOTTA);
-  for (const j of [-4, 0]) for (const k of [-19, -2]) bolt(body, 6, j, k);
-  body.block(-5, -5, -4, 0, -19, -8, BRASS);
-  for (const j of [-4, 0]) for (const k of [-19, -8]) bolt(body, -6, j, k, MACHINED);
-  // Open bolt channel on the seen flank; ejection port and brass sill on the far flank.
-  body.clear(3, 4, 1, 3, -16, -2);
-  body.tint(2, 2, 1, 3, -16, -2, DARK_IRON);
-  body.clear(-4, -3, 1, 3, -11, -5);
-  body.tint(-2, -2, 1, 3, -11, -5, DARK_IRON);
-  body.block(-5, -5, 0, 0, -12, -4, BRASS_BRIGHT);
-  // Ammo counter strip on the rear deck: five sockets lit by the pip parts.
-  body.block(-2, 2, 6, 6, -31, -21, RUBBER);
-  for (let n = 0; n < CARBINE_COUNTER_PIPS; n++) body.clear(-1, 1, 6, 6, -30 + 2 * n, -30 + 2 * n);
-  // Milled rail: aperture rear sight, two clamps and a compact optic with an amber reticle.
-  body.block(-2, 2, 6, 6, -19, 2, GUNMETAL);
-  for (let k = -19; k <= 1; k += 3) body.block(-2, 2, 7, 7, k, k + 1, STEEL);
-  body.block(-1, 1, 8, 9, -18, -16, GUNMETAL);
-  body.add(prismShape('z', [0, 12.5 * V, 0], 3.6 * V, -18 * V, -16 * V, { innerRadius: 1.6 * V }), GUNMETAL);
-  body.tint(-3, 3, 15, 16, -18, -16, BRASS);
-  for (const k of [-10, -4]) body.block(-2, 2, 8, 9, k, k + 1, GUNMETAL);
-  body.rodZ(0, 11, 2.6, -12, -1, GUNMETAL);
-  for (const k of [-12, -1]) body.rodZ(0, 11, 3.0, k, k, BRASS_BRIGHT);
-  body.rodZ(0, 11, 1.6, -13, -13, LENS);
-  body.block(0, 0, 11, 11, -13, -13, EMBER);
-  body.rodX(11, -7, 1.2, 3, 3, BRASS);
-  // Perforated barrel shroud, brass end bands, the machined barrel showing through.
-  body.add(
-    shapeFromPredicate(cm(-5, -5, 4), cm(5, 6, 33), (x, y, z) => {
-      const dx = x / V, dy = y / V - 0.5;
-      const r = Math.hypot(dx, dy);
-      if (r > 4.6 || r < 3.2) return false;
-      const k = cellK(z);
-      if (k >= 6 && k <= 29 && (k - 6) % 4 < 2) {
-        const s = (Math.atan2(dy, dx) / (Math.PI * 2)) * 10 + ((k - 6) % 8 < 4 ? 0 : 0.5);
-        if (s - Math.floor(s) > 0.28 && s - Math.floor(s) < 0.72) return false;
-      }
-      return true;
-    }),
-    STEEL,
-  );
-  for (const k of [3, 32]) body.rodZ(0, 0, 5, k, k + 1, BRASS, OCTAGON);
-  body.rodZ(0, 0, 3.2, 4, 4, DARK_IRON);
-  body.rodZ(0, 0, 1.6, 3, 37, MACHINED);
-  // Exposed brass gas tube with clamps, gas block and protected front post.
-  body.rodZ(0, 6, 1.0, 1, 30, BRASS_BRIGHT);
-  for (const k of [9, 19]) body.block(-1, 1, 5, 7, k, k + 1, GUNMETAL);
-  body.add(bevelCells(-2, 2, 3, 8, 30, 33, 1), STEEL);
-  body.block(0, 0, 9, 12, 31, 32, GUNMETAL);
-  for (const i of [-2, 2]) body.block(i, i, 9, 11, 31, 32, GUNMETAL);
-  // Ribbed handguard under the shroud.
-  body.add(bevelCells(-3, 3, -7, -5, 4, 28, 0, 1), GUNMETAL);
-  for (let k = 6; k <= 26; k += 3) body.block(-2, 2, -8, -8, k, k, DARK_IRON);
-  // Slotted muzzle brake with a brass collar.
-  body.rodZ(0, 0, 3.5, 34, 44, STEEL, OCTAGON);
-  body.rodZ(0, 0, 3.9, 34, 35, BRASS, OCTAGON);
-  for (const k of [37, 40]) body.clear(2, 4, -1, 1, k, k + 1).clear(-4, -2, -1, 1, k, k + 1).clear(-1, 1, 2, 4, k, k + 1);
-  body.carve(rodZShape(0, 0, 1.4, 36, 44));
+  deckedSection(body, 6, -6, 6, -30, 4, 2);
+  // Stepped stock and ribbed rubber butt pad.
+  deckedSection(body, 5, -8, 4, -44, -31, 1);
+  body.add(bevelCells(-5, 5, -8, 4, -46, -45, 1, 1), RUBBER);
+  for (let j = -7; j <= 3; j += 2) body.clear(-5, 5, j, j, -46, -46);
+  chevronPanel(body, 7, -4, 0, -29, -14, 2);
+  // Open bolt channel on the seen flank; ejection port on the far flank.
+  body.clear(5, 6, -2, 0, -12, 0);
+  body.tint(4, 4, -2, 0, -12, 0, DARK_IRON);
+  body.clear(-6, -5, -2, 0, -8, -2);
+  body.tint(-4, -4, -2, 0, -8, -2, DARK_IRON);
+  // Ammo counter strip in the rear deck: five sockets lit by the pip parts.
+  body.tint(-2, 2, 6, 6, -29, -19, RUBBER);
+  for (let n = 0; n < CARBINE_COUNTER_PIPS; n++) body.clear(-1, 1, 6, 6, -28 + 2 * n, -28 + 2 * n);
+  apertureSight(body, 7, -4, 4, 7);
+  // Stepped perforated shroud, the barrel showing at its mouth.
+  deckedSection(body, 5, -5, 4, 5, 30, 1);
+  for (const s of [1, -1])
+    for (let k = 8; k <= 25; k += 4) {
+      body.clear(5 * s, 5 * s, -3, -2, k, k + 1);
+      body.tint(4 * s, 4 * s, -3, -2, k, k + 1, DARK_IRON);
+    }
+  seam(body, 17, 6);
+  body.rodZ(0, -1, 1.6, 30, 40, MACHINED);
+  frontPost(body, 5, 26, 5);
+  // Slotted muzzle brake.
+  body.add(bevelCells(-3, 3, -4, 3, 40, 47, 1, 1, 1), STEEL);
+  for (const k of [42, 45]) body.clear(2, 3, -2, 1, k, k).clear(-3, -2, -2, 1, k, k);
+  body.carve(rodZShape(0, -1, 1.5, 38, 47));
   // Magazine well collar.
-  body.add(bevelCells(-4, 4, -7, -6, -29, -15, 0, 1), STEEL);
-  const gripM = pistolGripPart(body, -8, -6);
+  body.add(bevelCells(-5, 5, -8, -7, -11, 1, 0, 1), STEEL);
+  const gripM = pistolGripPart(body, -26, -7);
 
-  // Angled ribbed magazine with a brass cartridge window on the seen flank.
+  // Angled steel magazine, ribbed, with a stepped base plate.
   const magazine = rig.part('magazine');
-  const magHinge: Vec3 = [0, -6 * V, -22 * V];
+  const magHinge: Vec3 = [0, -7 * V, -5 * V];
   const raked = (shape: BoundedShape): BoundedShape => rotatedShape(shape, 'x', -0.22, magHinge);
-  magazine.add(raked(bevelCellsY(-3, 3, -20, -7, -28, -17, 1)), GUNMETAL);
-  for (let j = -19; j <= -9; j += 2) magazine.add(raked(cells(-4, 4, j, j, -27, -18)), DARK_IRON);
-  magazine.carve(raked(cells(3, 4, -17, -9, -24, -21)));
-  magazine.add(raked(cells(3, 3, -17, -9, -24, -21)), (x, y, z) => ((cellJ(y - magHinge[1]) & 1) === 0 ? BRASS_BRIGHT(x, y, z) : DARK_IRON(x, y, z)));
-  magazine.add(raked(bevelCellsY(-4, 4, -22, -21, -29, -16, 1)), RUBBER);
-  magazine.add(raked(cells(-2, 2, -6, -6, -27, -18)), BRASS);
-  rig.anchor('magazine', [0, -14 * V, -22.5 * V]);
+  magazine.add(raked(bevelCellsY(-3, 3, -21, -8, -10, 0, 1)), GUNMETAL);
+  for (let j = -19; j <= -10; j += 3) magazine.add(raked(cells(-4, 4, j, j, -9, -1)), DARK_IRON);
+  magazine.add(raked(bevelCellsY(-4, 4, -23, -22, -11, 1, 1)), STEEL);
+  magazine.add(raked(cells(-2, 2, -7, -7, -9, -1)), WORN_BRASS);
+  rig.anchor('magazine', [0, -15 * V, -5 * V]);
 
-  // Machined bolt carrier in the channel, brass charging handle out of the seen flank.
-  const bolt_ = rig.part('bolt');
-  bolt_.block(0, 3, 1, 3, -14, -4, MACHINED);
-  bolt_.block(3, 3, 2, 2, -13, -5, DARK_IRON);
-  bolt_.block(4, 6, 2, 3, -7, -6, GUNMETAL);
-  bolt_.block(7, 8, 1, 4, -8, -5, BRASS_BRIGHT);
+  // Machined bolt carrier in the channel, a charging handle out of the seen flank.
+  const bolt = rig.part('bolt');
+  bolt.block(3, 5, -2, 0, -11, -1, MACHINED);
+  bolt.block(5, 5, -1, -1, -10, -2, DARK_IRON);
+  bolt.block(6, 7, -1, 0, -5, -4, GUNMETAL);
+  bolt.block(8, 9, -2, 1, -6, -3, STEEL);
 
-  for (let n = 0; n < CARBINE_COUNTER_PIPS; n++) rig.part(`pip${n}`).block(-1, 1, 6, 6, -30 + 2 * n, -30 + 2 * n, EMBER);
+  for (let n = 0; n < CARBINE_COUNTER_PIPS; n++) rig.part(`pip${n}`).block(-1, 1, 6, 6, -28 + 2 * n, -28 + 2 * n, EMBER);
   for (let n = 0; n < CARBINE_CASING_POOL; n++) {
     const casing = rig.part(`casing${n}`, false);
-    casing.block(-4, -3, 1, 2, -9, -7, BRASS_BRIGHT);
-    casing.block(-4, -3, 1, 2, -10, -10, BRASS);
+    casing.block(-6, -5, -2, -1, -6, -4, WORN_BRASS);
+    casing.block(-6, -5, -2, -1, -7, -7, MACHINED);
   }
-  rig.anchor('eject', [-3.5 * V, 2 * V, -8.5 * V]);
-  rig.anchor('muzzle', [0, 0.5 * V, 45 * V]);
+  rig.anchor('eject', [-5.5 * V, -1 * V, -5.5 * V]);
+  rig.anchor('muzzle', [0, -0.5 * V, 48 * V]);
   return rig.build('kinetic_carbine', gripM);
 }
 
 // -----------------------------------------------------------------------------------------------
-// #03 Thermal Cutter: heavy industrial plasma-arc torch.
+// #03 Thermal Cutter: heavy industrial thermal lance.
 // -----------------------------------------------------------------------------------------------
 
-/** Heat-sink fin positions (k) along the cutter's spine. */
-const CUTTER_FINS = [-29, -25, -21, -17, -13, -9, -5];
-/** Rest lean of each fin row away from the spine, radians. */
-const CUTTER_FIN_LEAN = 0.28;
+/** Louvre slat positions (k) in the cutter's dorsal vents. */
+const CUTTER_VENT_SLATS = [-28, -25, -22, -19, -16, -13, -10];
 
 /**
- * A two-tone housing with terracotta cowlings whose vent slots show the amber plasma coil inside,
- * ribbed copper coolant pipes along both flanks, two rows of hinged dorsal heat-sink fins that
- * flare open and glow on overheat, a copper coil chamber, a hazard-striped yoke and twin extended
- * cutter prongs with ceramic and brass insulator rings, and an angled fuel cell underneath.
+ * The family receiver with two rows of flush louvred vents let into the deck, which hinge open and
+ * glow amber on overheat; a chevron panel on the seen flank; a wide stepped yoke; twin machined
+ * emitter rails bending in to the electrodes over an amber filament; and a ribbed coolant cell
+ * under the front.
  */
 function buildThermalCutterRig(): WeaponRig {
   const rig = new RigBuilder();
   const body = rig.part('body');
-  body.add(bevelCells(-5, 5, -6, 7, -33, 0, 3, 2, 1), twoTone(1.5));
-  body.carve(rodZShape(0, 0, 4.4, -28, -4));
+  deckedSection(body, 6, -7, 7, -32, 2, 2);
+  deckedSection(body, 5, -6, 5, -35, -33, 1);
+  // Vent wells either side of the spine: a dark floor two rows down.
   for (const s of [1, -1]) {
-    // Terracotta cowling, its vent slots cut through to the coil.
-    body.block(6 * s, 6 * s, -5, 5, -30, -2, TERRACOTTA);
-    for (const [j, k] of [[-5, -30], [5, -30], [-5, -2], [5, -2]]) body.clear(6 * s, 6 * s, j, j, k, k);
-    for (const k of [-26, -23, -20, -17, -14, -11, -8]) body.clear(Math.min(5 * s, 6 * s), Math.max(5 * s, 6 * s), -3, 3, k, k);
-    for (const j of [-4, 4]) for (const k of [-29, -3]) bolt(body, 7 * s, j, k);
-    // Ribbed copper coolant pipe on brackets, bending into the coil chamber.
-    body.rodZ(8 * s, 5, 1.3, -31, 9, COPPER);
-    for (let k = -30; k <= 8; k += 3) body.rodZ(8 * s, 5, 1.9, k, k, BRASS);
-    for (const k of [-26, -12, 2]) body.block(Math.min(6 * s, 7 * s), Math.max(6 * s, 7 * s), 4, 6, k, k + 1, GUNMETAL);
-    body.pipe([[8 * s, 5.5, 9.5], [6 * s, 4.5, 13]], 1.3, COPPER);
-    body.rodZ(8 * s, 5, 1.8, -32, -32, BRASS_BRIGHT);
+    const [i0, i1] = s > 0 ? [1, 3] : [-3, -1];
+    body.clear(i0, i1, 6, 7, -29, -6);
+    body.tint(i0, i1, 5, 5, -29, -6, DARK_IRON);
   }
-  // Rear plate: grille and bolts.
-  body.block(-4, 4, -5, 6, -34, -34, GUNMETAL);
-  for (let j = -4; j <= 5; j += 2) body.tint(-3, 3, j, j, -34, -34, DARK_IRON);
-  for (const i of [-4, 4]) for (const j of [-5, 6]) bolt(body, i, j, -35, MACHINED);
-  // Dorsal spine between the fin rows with a recessed glowing heat channel.
-  body.block(-1, 1, 8, 8, -31, -2, STEEL);
-  body.block(0, 0, 9, 9, -30, -3, EMBER);
-  for (const i of [-1, 1]) body.block(i, i, 9, 9, -31, -2, BRASS);
-  // Copper coil chamber between bolted steel flanges.
-  body.rodZ(0, 0, 4, 1, 12, DARK_IRON);
-  body.add(helixZShape(0, 0.5, 4, 6.2, 1, 12, 2, 0.55), windingFinish(0, 0.5, 5.4));
-  for (const k of [0, 13]) body.rodZ(0, 0, 7, k, k, STEEL, OCTAGON);
-  for (let n = 0; n < 8; n++) {
-    const a = (n * Math.PI) / 4 + Math.PI / 8;
-    for (const k of [-1, 14]) body.add(prismShape('z', [Math.cos(a) * 6 * V, 0.5 * V + Math.sin(a) * 6 * V, 0], 0.9 * V, k * V, (k + 1) * V), MACHINED);
-  }
-  // Yoke: hazard stripes on the seen face, brass nozzle.
-  body.add(bevelCells(-3, 3, -8, 9, 14, 17, 1, 1, 1), STEEL);
-  body.tint(3, 3, -7, 8, 14, 17, hazardStripes(1, 2, 2));
-  body.rodZ(0, 0, 2, 17, 19, BRASS_BRIGHT, OCTAGON);
-  // Angled fuel cell under the front: brass caps, hazard band, gauge and feed.
-  const fuelHinge: Vec3 = [0, -10 * V, -6 * V];
-  const tilted = (shape: BoundedShape): BoundedShape => rotatedShape(shape, 'x', 0.12, fuelHinge);
-  body.add(tilted(prismShape('z', [0, -10.5 * V, 0], 3.6 * V, -6 * V, 12 * V, OCTAGON)), GUNMETAL);
-  for (const [k0, k1] of [[-7, -5], [11, 13]]) body.add(tilted(prismShape('z', [0, -10.5 * V, 0], 4.1 * V, k0 * V, k1 * V, OCTAGON)), BRASS);
-  body.paint(tilted(prismShape('z', [0, -10.5 * V, 0], 3.8 * V, 2 * V, 5 * V)), hazardStripes(0, 2, 2));
-  body.add(tilted(prismShape('x', [0, -10.5 * V, 8.5 * V], 1.6 * V, 3.5 * V, 4.5 * V)), BRASS_BRIGHT);
-  body.add(tilted(cells(4, 4, -11, -11, 8, 8)), EMBER);
-  body.block(-1, 1, -7, -6, 6, 9, BRASS);
-  const gripM = pistolGripPart(body, -26, -6);
+  chevronPanel(body, 7, -5, 0, -29, -10, 3);
+  // Wide stepped yoke and the nozzle.
+  deckedSection(body, 7, -9, 8, 3, 10, 3);
+  body.rodZ(0, 0, 2.6, 11, 12, DARK_IRON, OCTAGON);
+  // Coolant cell under the front: stepped end caps, ribs and a warm gauge lamp.
+  body.add(bevelCells(-4, 4, -12, -8, -8, 6, 1, 1, 1), STEEL);
+  for (const k of [-9, 7]) body.add(bevelCells(-5, 5, -13, -7, k, k, 1, 1), GUNMETAL);
+  for (const k of [-5, -1]) body.tint(-5, 5, -13, -8, k, k, DARK_IRON);
+  body.block(5, 5, -10, -10, 2, 3, EMBER);
+  const gripM = pistolGripPart(body, -30, -8);
 
-  // Plasma coil glowing inside the housing, seen through the vent slots.
-  const coil = rig.part('plasma_coil');
-  coil.rodZ(0, 0, 2.6, -28, -4, HOT);
-  coil.add(helixZShape(0, 0.5, 2.4, 4.3, -28, -4, 2.5, 0.5), EMBER);
+  // Glow under the vents, shown while the cutter runs hot.
+  const glow = rig.part('vent_glow', false);
+  for (const [i0, i1] of [[1, 3], [-3, -1]]) glow.block(i0, i1, 6, 6, -29, -6, EMBER).tint(i0 === 1 ? 2 : -2, i0 === 1 ? 2 : -2, 6, 6, -27, -8, HOT);
 
-  // Two rows of dorsal heat-sink fins, hinged along the spine. Cool: steel with brass crowns. Hot:
-  // copper with ember crowns, shown while the cutter runs hot.
-  const finRow = (side: 1 | -1, hot: boolean): void => {
-    const part = rig.part(`fins_${side > 0 ? 'right' : 'left'}${hot ? '_hot' : ''}`, !hot);
-    const hinge: Vec3 = [side * 1.5 * V, 9 * V, 0];
-    for (const k of CUTTER_FINS) {
-      const plate = shapeFromPredicate(cm(side > 0 ? 1.5 : -6.5, 9, k), cm(side > 0 ? 6.5 : -1.5, 17, k + 1), (x, y) => {
-        const out = Math.abs(x) / V - 1.5, up = y / V - 9;
-        return out >= 0 && up >= 0 && up <= 7.5 - out * 0.6;
-      });
-      part.add(rotatedShape(plate, 'z', -side * CUTTER_FIN_LEAN, hinge), (x, y, z) => {
-        const out = Math.abs(x) / V, up = y / V - 9;
-        const crown = up + out * 0.35 > 6.2;
-        if (hot) return crown ? (up + out * 0.35 > 7.1 ? HOT : EMBER) : COPPER(x, y, z);
-        return crown ? BRASS_BRIGHT(x, y, z) : STEEL(x, y, z);
-      });
+  // Louvre rows hinged along the spine. Cool: flush bronze-tan slats. Hot: heat-tinted copper slats
+  // with glowing outer edges, shown while the cutter runs hot.
+  const ventRow = (side: 1 | -1, hot: boolean): void => {
+    const name = `vents_${side > 0 ? 'right' : 'left'}`;
+    const part = rig.part(`${name}${hot ? '_hot' : ''}`, !hot);
+    for (const k of CUTTER_VENT_SLATS) {
+      const [i0, i1] = side > 0 ? [1, 3] : [-3, -1];
+      part.block(i0, i1, 7, 7, k, k + 1, hot ? DARK_COPPER : BRONZE);
+      if (hot) part.tint(3 * side, 3 * side, 7, 7, k, k + 1, EMBER);
     }
-    rig.anchor(`fins_${side > 0 ? 'right' : 'left'}`, hinge, [0, 0, 1]);
+    rig.anchor(name, [side * 0.5 * V, 8 * V, 0], [0, 0, 1]);
   };
   for (const hot of [false, true]) {
-    finRow(1, hot);
-    finRow(-1, hot);
+    ventRow(1, hot);
+    ventRow(-1, hot);
   }
 
-  // Twin prongs with ceramic and brass insulator rings, bending in to brass electrodes.
-  const prong = (name: string, side: 1 | -1): void => {
+  // Twin machined emitter rails off the yoke, clamped twice, bending in to the electrodes.
+  const emitter = (name: string, side: 1 | -1): void => {
     const p = rig.part(name);
-    const jc = side > 0 ? 6 : -6;
-    p.rodZ(0, jc, 1.5, 17, 40, STEEL);
-    for (const k of [19, 25, 31]) p.rodZ(0, jc, 2.7, k, k + 1, CERAMIC);
-    for (const k of [22, 28, 34, 37]) p.rodZ(0, jc, 2.2, k, k, BRASS);
-    const row = (j: number): number => j * side;
-    const span = (a: number, b: number): [number, number] => [Math.min(row(a), row(b)), Math.max(row(a), row(b))];
-    p.block(-1, 1, ...span(4, 7), 41, 42, BRASS);
-    p.block(-1, 1, ...span(2, 5), 43, 44, BRASS_BRIGHT);
-    p.block(0, 0, ...span(1, 3), 45, 46, BRASS_BRIGHT);
+    const rows = (a: number, b: number): [number, number] => [Math.min(a * side, b * side), Math.max(a * side, b * side)];
+    p.block(-1, 1, ...rows(5, 7), 11, 33, STEEL);
+    p.tint(-1, 1, ...rows(7, 7), 11, 33, MACHINED);
+    for (const k of [16, 24]) p.block(-2, 2, ...rows(4, 8), k, k + 1, GUNMETAL);
+    p.tint(-1, 1, ...rows(5, 7), 29, 33, DARK_COPPER);
+    p.block(-1, 1, ...rows(3, 6), 34, 35, GUNMETAL);
+    p.block(-1, 1, ...rows(1, 3), 36, 37, MACHINED);
   };
-  prong('prong_upper', 1);
-  prong('prong_lower', -1);
+  emitter('emitter_upper', 1);
+  emitter('emitter_lower', -1);
   // Amber filament with a warm-white core along the beam line.
   const filament = rig.part('filament');
-  filament.rodZ(0, 0, 1.0, 18, 45, EMBER);
-  filament.rodZ(0, 0, 0.5, 19, 44, HOT);
-  rig.anchor('muzzle', [0, 0.5 * V, 46 * V]);
+  filament.rodZ(0, 0, 1.0, 13, 36, EMBER);
+  filament.rodZ(0, 0, 0.5, 14, 35, HOT);
+  rig.anchor('muzzle', [0, 0.5 * V, 37 * V]);
   return rig.build('thermal_cutter', gripM);
 }
 
@@ -762,58 +639,40 @@ function buildThermalCutterRig(): WeaponRig {
 export const MORTAR_CHAMBER_COUNT = 6;
 /** Chamber angles (radians) on the mortar drum, the first under the barrel. */
 const MORTAR_CHAMBERS = Array.from({ length: MORTAR_CHAMBER_COUNT }, (_, n) => Math.PI / 2 + (n * Math.PI * 2) / MORTAR_CHAMBER_COUNT);
-/** Radius of the chamber circle and of each chamber, in voxels. */
+/** Radius of the chamber circle, in voxels. */
 const MORTAR_PITCH_RADIUS = 5.8;
 
 /**
- * A terracotta breech housing with raised gunmetal rails, brass nameplates, a fuse lamp, a flip-up
- * ladder sight and a hinged latch; a half-disc recoil shield low behind an oversized lobed
- * six-chamber drum whose brass shell bases show at the rear; and a break-action barrel on a slim
- * yoke: breech collar, top strap, ribbed recoil collar, a rifled bore that flares to a brass muzzle
- * ring, and an underslung grip.
+ * The family receiver as a breech housing with a chevron cheek panel, a flip-up square leaf sight
+ * and a hinged latch; a recoil shield low behind a heavy gunmetal six-chamber drum; and a
+ * break-action barrel: a bronze-tan breech bridge over the drum, a stubby stepped steel tube with
+ * reinforcing rings and a heavy muzzle collar.
  */
 function buildFragMortarRig(): WeaponRig {
   const rig = new RigBuilder();
   const body = rig.part('body');
-  body.add(bevelCells(-6, 6, -9, 7, -32, -11, 4, 2, 1), TERRACOTTA);
-  body.paint(cells(-6, 6, -9, -8, -32, -11), GUNMETAL);
-  body.paint(cells(-6, 6, -9, 7, -32, -32), GUNMETAL);
-  for (const s of [1, -1]) {
-    body.block(7 * s, 7 * s, 2, 3, -30, -13, GUNMETAL);
-    body.block(7 * s, 7 * s, -6, -2, -27, -17, BRASS);
-    body.tint(7 * s, 7 * s, -4, -4, -25, -19, DARK_IRON);
-    for (const j of [-6, -2]) for (const k of [-27, -17]) bolt(body, 8 * s, j, k, MACHINED);
-  }
-  body.block(-3, 3, 8, 8, -31, -25, hazardStripes(0, 2, 2));
-  body.block(-2, 2, 8, 8, -23, -19, DARK_IRON);
-  // Rear face: a gunmetal back plate framing a brass-rimmed terracotta inset with corner bolts, and
-  // a round ribbed rubber recoil buffer on a brass collar, so the face the player sees is not a slab.
-  body.add(bevelCells(-6, 6, -9, 7, -33, -33, 4, 2), GUNMETAL);
-  body.paint(cells(-4, 4, -7, 5, -33, -33), BRASS);
-  body.paint(cells(-3, 3, -6, 4, -33, -33), TERRACOTTA);
-  for (const i of [-5, 5]) for (const j of [-8, 6]) bolt(body, i, j, -34, BRASS);
-  body.rodZ(0, -1, 3.6, -34, -34, BRASS);
-  body.rodZ(0, -1, 2.8, -36, -34, RUBBER);
-  for (const k of [-36, -34]) body.paint(rodZShape(0, -1, 2.9, k, k, { innerRadius: 1.6 }), DARK_IRON);
-  body.rodZ(0, -1, 1.1, -37, -36, MACHINED);
-  // Half-disc recoil shield low behind the drum, a brass rim and spindle bearing.
+  deckedSection(body, 7, -9, 6, -32, -12, 2);
+  chevronPanel(body, 8, -7, -1, -30, -14, 3);
+  // Rear plate and a ribbed rubber recoil buffer.
+  body.add(bevelCells(-6, 6, -8, 5, -34, -33, 2, 2), GUNMETAL);
+  body.rodZ(0, -1, 2.8, -36, -35, RUBBER);
+  for (const k of [-36]) body.paint(rodZShape(0, -1, 2.9, k, k, { innerRadius: 1.6 }), DARK_IRON);
+  // Half-disc recoil shield low behind the drum.
   const shieldTop = -2;
   body.add(shapeFromPredicate(cm(-10, -10, -11), cm(10, shieldTop, -9), (x, y) => Math.hypot(x / V, y / V - 0.5) <= 9.8), GUNMETAL);
-  body.paint(shapeFromPredicate(cm(-10, -10, -11), cm(10, shieldTop, -9), (x, y) => Math.hypot(x / V, y / V - 0.5) > 8.6), BRASS);
-  body.rodZ(0, 0, 2.8, -11, -9, BRASS);
-  body.block(-2, 2, -1, 1, -11, -9, GUNMETAL);
-  // Lower frame arm under the drum to the brass hinge knuckle.
+  body.paint(shapeFromPredicate(cm(-10, -10, -11), cm(10, shieldTop, -9), (x, y) => Math.hypot(x / V, y / V - 0.5) > 8.8), STEEL);
+  body.rodZ(0, 0, 2.8, -11, -9, STEEL);
+  // Lower frame arm under the drum to the hinge knuckle.
   body.block(-3, 3, -14, -10, -10, 11, GUNMETAL);
   for (let k = -6; k <= 8; k += 4) body.tint(-3, 3, -14, -14, k, k + 1, DARK_IRON);
-  body.rodX(-12, 11, 2.3, -4, 4, BRASS);
-  // Ladder-sight base and latch seat on top.
-  body.block(-3, 3, 8, 8, -17, -13, GUNMETAL);
-  body.block(-2, 2, 8, 8, -11, -7, STEEL);
-  const gripM = pistolGripPart(body, -26, -9);
-  rig.part('lamp').block(-1, 1, 9, 9, -22, -20, EMBER);
+  body.rodX(-12, 11, 2.3, -4, 4, STEEL);
+  // Leaf-sight base and latch seat on the deck.
+  body.block(-3, 3, 7, 7, -17, -14, GUNMETAL);
+  const gripM = pistolGripPart(body, -28, -10);
+  rig.part('lamp').block(-1, 1, 7, 7, -26, -24, EMBER);
 
-  // Lobed six-chamber drum: a tube per chamber round a gunmetal core, brass bands across the
-  // lobes, dark chamber mouths at the front and brass shell bases with primers at the rear.
+  // Six-chamber drum: a steel tube per chamber round a gunmetal core, dark bands across the lobes,
+  // dark chamber mouths at the front and shell heads with primers at the rear.
   const drum = rig.part('drum');
   drum.rodZ(0, 0, 6.2, -7, 9, GUNMETAL);
   MORTAR_CHAMBERS.forEach((angle) => {
@@ -823,16 +682,15 @@ function buildFragMortarRig(): WeaponRig {
     drum.rodZ(ci, cj, 2.9, 9, 9, GUNMETAL);
     drum.carve(rodZShape(ci, cj, 2.2, 5, 9));
     drum.rodZ(ci, cj, 2.2, 5, 5, DARK_IRON);
-    drum.rodZ(ci, cj, 2.7, -8, -8, BRASS, { innerRadius: 2.0 });
-    drum.rodZ(ci, cj, 2.0, -8, -8, BRASS_BRIGHT);
-    drum.rodZ(ci, cj, 0.6, -9, -9, MACHINED);
+    drum.rodZ(ci, cj, 2.7, -8, -8, WORN_BRASS, { innerRadius: 1.0 });
+    drum.rodZ(ci, cj, 0.8, -8, -8, MACHINED);
   });
-  for (const [k0, k1] of [[-5, -4], [6, 7]]) drum.paint(shapeFromPredicate(cm(-10, -10, k0), cm(10, 11, k1 + 1), (x, y) => Math.hypot(x / V, y / V - 0.5) > 7.4), BRASS);
+  for (const [k0, k1] of [[-5, -4], [6, 7]]) drum.paint(shapeFromPredicate(cm(-10, -10, k0), cm(10, 11, k1 + 1), (x, y) => Math.hypot(x / V, y / V - 0.5) > 7.4), DARK_IRON);
   drum.rodZ(0, 0, 1.6, -9, 10, MACHINED);
-  drum.rodZ(0, 0, 2.6, -8, -8, BRASS);
+  drum.rodZ(0, 0, 2.6, -8, -8, GUNMETAL);
   rig.anchor('drum', [0, 0.5 * V, 0], [0, 0, 1]);
 
-  // Break-action barrel on a slim yoke.
+  // Break-action barrel: breech collar, bridge, yoke, stepped tube and muzzle collar.
   const barrel = rig.part('barrel');
   const bj = MORTAR_PITCH_RADIUS;
   const bore: Vec3 = [0, (bj + 0.5) * V, 0];
@@ -843,46 +701,44 @@ function buildFragMortarRig(): WeaponRig {
   }
   barrel.block(-2, 2, -13, 0, 10, 12, GUNMETAL);
   barrel.block(-2, 2, -13, -10, 13, 13, GUNMETAL);
-  barrel.add(bevelCells(-2, 2, 11, 12, -8, 10, 1, 0), STEEL);
-  barrel.block(-2, 2, 10, 12, -9, -9, BRASS);
-  barrel.rodZ(0, bj, 6.2, 12, 32, STEEL);
-  for (const k of [14, 16, 18, 20]) barrel.rodZ(0, bj, 7.2, k, k, GUNMETAL);
-  barrel.rodZ(0, bj, 7.4, 22, 23, BRASS);
-  barrel.paint(rodZShape(0, bj, 6.6, 25, 29), TERRACOTTA);
-  barrel.add(frustumShape('z', bore, 6.2 * V, 8.8 * V, 32 * V, 39 * V), STEEL);
-  barrel.rodZ(0, bj, 9.2, 38, 39, BRASS_BRIGHT, { innerRadius: 5.5 });
-  barrel.carve(rodZShape(0, bj, 4.2, 10, 33));
-  barrel.carve(frustumShape('z', bore, 4.2 * V, 6.4 * V, 33 * V, 40 * V));
+  // The bronze-tan breech bridge over the drum, stepped like the receiver deck.
+  barrel.block(-4, 4, 11, 11, -8, 10, TERRACE);
+  barrel.block(-3, 3, 12, 13, -8, 10, BRONZE);
+  barrel.block(-3, 3, 10, 13, -9, -9, GUNMETAL);
+  barrel.rodZ(0, bj, 6.6, 12, 31, STEEL, OCTAGON);
+  for (const k of [15, 21, 27]) barrel.rodZ(0, bj, 7.4, k, k + 1, GUNMETAL, OCTAGON);
+  barrel.rodZ(0, bj, 8.4, 31, 36, GUNMETAL, OCTAGON);
+  barrel.rodZ(0, bj, 9.0, 32, 33, STEEL, OCTAGON);
+  barrel.rodZ(0, bj, 7.4, 37, 38, STEEL, OCTAGON);
+  barrel.paint(cells(-3, 3, 12, 16, 31, 38), BRONZE);
+  barrel.carve(rodZShape(0, bj, 4.4, 10, 38));
   // Rifling lands spiral down the bore wall.
-  barrel.paint(rodZShape(0, bj, 5.6, 10, 33), (x, y, z) => {
+  barrel.paint(rodZShape(0, bj, 5.6, 10, 38), (x, y, z) => {
     const t = z / V / 9 - (Math.atan2(y - bore[1], x) / (Math.PI * 2)) * 6;
     return t - Math.floor(t) < 0.5 ? DARK_IRON(x, y, z) : GUNMETAL(x, y, z);
   });
   barrel.add(bevelCellsY(-2, 2, -8, -1, 22, 27, 1), RUBBER);
   for (const j of [-7, -5, -3]) barrel.block(-3, 3, j, j, 23, 26, RUBBER);
-  barrel.block(-3, 3, -9, -9, 21, 28, BRASS);
   rig.anchor('barrel', [0, -11.5 * V, 11.5 * V], [1, 0, 0]);
   rig.anchor('muzzle', [0, bore[1], 39 * V]);
 
-  // Hinged latch: lever over the drum that catches the barrel's top strap.
+  // Hinged latch: lever over the drum that catches the bridge.
   const latch = rig.part('latch');
-  latch.block(-1, 1, 9, 9, -12, -7, STEEL);
-  latch.block(-2, 2, 10, 10, -12, -11, BRASS_BRIGHT);
-  latch.block(-1, 1, 10, 11, -8, -7, MACHINED);
-  rig.anchor('latch', [0, 9.5 * V, -11.5 * V], [1, 0, 0]);
+  latch.block(-1, 1, 7, 8, -12, -10, STEEL);
+  latch.block(-2, 2, 9, 10, -12, -11, BRONZE);
+  latch.block(-1, 1, 9, 10, -10, -10, MACHINED);
+  rig.anchor('latch', [0, 7.5 * V, -11.5 * V], [1, 0, 0]);
 
-  // Flip-up ladder sight: two rails, brass rungs, an aperture slide.
-  const ladder = rig.part('ladder');
-  for (const i of [-2, 2]) ladder.block(i, i, 9, 18, -15, -15, GUNMETAL);
-  for (const j of [11, 14]) ladder.block(-2, 2, j, j, -15, -15, BRASS);
-  ladder.block(-2, 2, 18, 18, -15, -15, GUNMETAL);
-  ladder.block(-1, 1, 16, 16, -16, -14, BRASS_BRIGHT);
-  rig.anchor('ladder', [0, 9 * V, -14.5 * V], [1, 0, 0]);
+  // Flip-up square leaf sight with an open aperture.
+  const leaf = rig.part('leaf_sight');
+  leaf.block(-3, 3, 8, 15, -16, -15, GUNMETAL).clear(-1, 1, 10, 13, -16, -15);
+  leaf.tint(-3, 3, 15, 15, -16, -15, STEEL);
+  rig.anchor('leaf_sight', [0, 8 * V, -15 * V], [1, 0, 0]);
   return rig.build('frag_mortar', gripM);
 }
 
 // -----------------------------------------------------------------------------------------------
-// #05 Gravity Sling, after visdev_3 #03.
+// #05 Gravity Sling
 // -----------------------------------------------------------------------------------------------
 
 export const SLING_CLAWS = 3;
@@ -892,115 +748,77 @@ export const SLING_CHARGE_LAMPS = 3;
 const slingClawAngle = (n: number): number => (n * Math.PI * 2) / SLING_CLAWS;
 
 /**
- * An octagonal rear housing with terracotta cowlings and three dorsal amber charge bars, a copper
- * induction coil wound between bolted brass flanges, an arched copper feed pipe over the top, a
- * pressure manifold and gauge on the seen flank, and three heavy articulated claws of gunmetal and
- * brass round a suspended warm-amber grav core.
+ * The family receiver with three amber charge bars let into the deck and a chevron panel on the
+ * flank; a dark copper induction coil recessed in a cage of four bars between square flanges; an
+ * emitter collar; and three heavy machined dark-steel clamping jaws, worn brass at the tips, round a
+ * warm-amber emitter core.
  */
 function buildGravitySlingRig(): WeaponRig {
   const rig = new RigBuilder();
-  const axisY = 0.5 * V;
+  const axisY = -0.5 * V;
   const body = rig.part('body');
-  body.rodZ(0, 0, 8, -34, -8, twoTone(0.5), OCTAGON);
-  // Rear cap: brass flange, bolted gunmetal plate, a pressure dial with an amber needle.
-  body.rodZ(0, 0, 8.7, -36, -35, BRASS, OCTAGON);
-  body.rodZ(0, 0, 7, -37, -37, GUNMETAL, OCTAGON);
-  for (let n = 0; n < 8; n++) {
-    const a = (n * Math.PI) / 4 + Math.PI / 8;
-    body.add(prismShape('z', [Math.cos(a) * 5.6 * V, 0.5 * V + Math.sin(a) * 5.6 * V, 0], 0.9 * V, -38 * V, -37 * V), BRASS_BRIGHT);
-  }
-  body.rodZ(0, 0, 3.6, -38, -38, BRASS_BRIGHT);
-  body.rodZ(0, 0, 2.8, -38, -38, CERAMIC);
-  body.block(0, 0, 0, 2, -39, -39, EMBER);
-  body.block(-1, 1, 0, 0, -39, -39, DARK_IRON);
-  for (const s of [1, -1]) {
-    body.block(9 * s, 9 * s, -4, 5, -31, -11, TERRACOTTA);
-    for (const [j, k] of [[-4, -31], [5, -31], [-4, -11], [5, -11]]) body.clear(9 * s, 9 * s, j, j, k, k);
-    for (const j of [-2, 0, 2]) {
-      body.clear(9 * s, 9 * s, j, j, -27, -15);
-      body.tint(8 * s, 8 * s, j, j, -27, -15, DARK_IRON);
-    }
-    for (const j of [-3, 4]) for (const k of [-30, -12]) bolt(body, 10 * s, j, k);
-  }
-  // Dorsal charge-bar sockets with brass end caps.
-  body.block(-5, 5, 9, 9, -28, -14, DARK_IRON);
+  deckedSection(body, 8, -9, 7, -34, -10, 3);
+  deckedSection(body, 7, -8, 6, -37, -35, 2);
+  chevronPanel(body, 9, -8, -2, -31, -14, 3);
+  // Charge-bar sockets in the deck.
   for (const i of [-3, 0, 3]) {
-    body.clear(i, i, 9, 9, -27, -15);
-    body.block(i, i, 9, 10, -28, -28, BRASS_BRIGHT).block(i, i, 9, 10, -14, -14, BRASS_BRIGHT);
+    body.clear(i, i, 7, 7, -28, -15);
+    body.tint(i, i, 6, 6, -28, -15, DARK_IRON);
   }
-  // Copper induction coil between bolted brass flanges, a gunmetal mid flange.
-  body.rodZ(0, 0, 6.6, -7, 13, DARK_IRON);
-  body.add(helixZShape(0, 0.5, 6.4, 8.6, -7, 13, 2, 0.55), windingFinish(0, 0.5, 7.8));
-  for (const k of [-8, 14]) body.rodZ(0, 0, 9.6, k, k, BRASS, OCTAGON);
-  body.rodZ(0, 0, 9.0, 2, 3, GUNMETAL, OCTAGON);
-  for (let n = 0; n < 8; n++) {
-    const a = (n * Math.PI) / 4 + Math.PI / 8;
-    for (const k of [-9, 15]) body.add(prismShape('z', [Math.cos(a) * 8.4 * V, axisY + Math.sin(a) * 8.4 * V, 0], 0.9 * V, k * V, (k + 1) * V), MACHINED);
+  // Dark copper induction coil recessed in a cage: square flanges, four bars, the deck bar on top.
+  body.rodZ(0, -1, 5.8, -9, 13, DARK_IRON);
+  body.add(helixZShape(0, -0.5, 5.6, 7.4, -8, 12, 2, 0.55), DARK_COPPER);
+  for (const k of [-9, 13]) body.add(bevelCells(-9, 9, -10, 8, k, k, 3, 3), GUNMETAL);
+  for (let n = 0; n < 4; n++) {
+    const a = (n * Math.PI) / 2;
+    body.add(prismShape('z', [Math.cos(a) * 8.2 * V, axisY + Math.sin(a) * 8.2 * V, 0], 1.6 * V, -8 * V, 13 * V, { sides: 4 }), n === 1 ? BRONZE : GUNMETAL);
   }
-  // Arched copper feed pipe over the top with brass collars and feet.
-  body.pipe([[0, 8.5, -29], [0, 13, -26], [0, 15, -18], [0, 15, -4], [0, 13, 4], [0, 10, 9]], 1.3, COPPER, BRASS);
-  body.block(-1, 1, 9, 9, -30, -28, BRASS);
-  // Pressure manifold and gauge on the seen flank; a copper pipe on the far flank.
-  for (const jc of [-2, 3]) {
-    body.rodZ(11, jc, 1.1, -31, 10, STEEL);
-    for (const k of [-22, -6, 6]) body.rodZ(11, jc, 1.7, k, k, BRASS);
-  }
-  body.add(bevelCells(10, 12, -4, 5, -12, -6, 1), GUNMETAL);
-  body.rodX(1, -9, 2.5, 13, 13, BRASS_BRIGHT);
-  body.rodX(1, -9, 1.8, 13, 13, CERAMIC);
-  body.block(13, 13, 1, 2, -9, -9, EMBER);
-  body.rodZ(-10, 2, 1.2, -31, 9, COPPER);
-  for (const k of [-24, -12]) body.block(-10, -9, 1, 3, k, k + 1, GUNMETAL);
-  // Emitter collar with three claw mounts.
-  body.rodZ(0, 0, 8.6, 15, 19, STEEL, { ...OCTAGON, innerRadius: 4.6 });
-  body.rodZ(0, 0, 9.3, 18, 19, BRASS_BRIGHT, { ...OCTAGON, innerRadius: 6 });
-  for (let n = 0; n < SLING_CLAWS; n++) {
-    const a = slingClawAngle(n);
-    body.add(rotatedShape(cells(-3, 3, 7, 10, 14, 18), 'z', a, [0, axisY, 0]), GUNMETAL);
-  }
-  const gripM = pistolGripPart(body, -24, -9);
+  // Emitter collar with three jaw mounts.
+  body.rodZ(0, -1, 8.6, 14, 19, STEEL, { ...OCTAGON, innerRadius: 4.6 });
+  body.rodZ(0, -1, 9.3, 18, 19, GUNMETAL, { ...OCTAGON, innerRadius: 6 });
+  for (let n = 0; n < SLING_CLAWS; n++) body.add(rotatedShape(cells(-3, 3, 7, 10, 14, 18), 'z', slingClawAngle(n), [0, axisY, 0]), GUNMETAL);
+  const gripM = pistolGripPart(body, -30, -10);
   for (let n = 0; n < SLING_CHARGE_LAMPS; n++) {
     const i = [-3, 0, 3][n];
-    rig.part(`charge${n}`).block(i, i, 9, 10, -27, -15, EMBER);
+    rig.part(`charge${n}`).block(i, i, 7, 7, -28, -15, EMBER);
   }
 
   // Warm core and the flare ring that pulses round it.
   const coreAt = 25.5 * V;
   rig.part('core')
-    .add(shapeFromPredicate(cm(-4, -4, 21), cm(4, 5, 30), (x, y, z) => Math.hypot(x, y - axisY, z - coreAt) <= 3.9 * V), EMBER)
-    .add(shapeFromPredicate(cm(-3, -3, 23), cm(3, 4, 28), (x, y, z) => Math.hypot(x, y - axisY, z - coreAt) <= 2.3 * V), HOT);
+    .add(shapeFromPredicate(cm(-4, -5, 21), cm(4, 4, 30), (x, y, z) => Math.hypot(x, y - axisY, z - coreAt) <= 3.9 * V), EMBER)
+    .add(shapeFromPredicate(cm(-3, -4, 23), cm(3, 3, 28), (x, y, z) => Math.hypot(x, y - axisY, z - coreAt) <= 2.3 * V), HOT);
   rig.part('core_flare', false)
     .add(prismShape('z', [0, axisY, 0], 6.6 * V, 24 * V, 26 * V, { innerRadius: 5.2 * V }), EMBER)
     .add(prismShape('z', [0, axisY, 0], 1.0 * V, 19 * V, 32 * V), HOT);
   rig.anchor('core', [0, axisY, coreAt]);
 
-  // Three heavy claws, authored on top and turned 120 degrees apart: gunmetal knuckle and ribbed
-  // arm, machined elbow pin, brass finger and a machined tooth hooked toward the core.
+  // Three heavy jaws, authored on top and turned 120 degrees apart: gunmetal knuckle, a machined
+  // dark-steel arm with a ridge along its back, a steel elbow pin and a worn brass tooth hooked in.
   const centreLine = (k: number): number => (k < 19 ? 8.8 : k < 27 ? 8.8 + (k - 19) * 0.25 : k < 30 ? 10.8 - (k - 27) * 0.5 : 9.3 - (k - 30) * 0.95);
-  const claw = shapeFromPredicate(cm(-3, 0, 15), cm(3, 13, 39), (x, y, z) => {
+  const claw = shapeFromPredicate(cm(-3, -1, 15), cm(3, 13, 39), (x, y, z) => {
     const k = z / V, r = (y - axisY) / V;
     if (k < 15 || k > 38) return false;
-    if (k > 36) return Math.abs(x) <= 1.01 * V && r >= 1.8 && r <= 4.6;
-    const half = k < 27 ? 1.7 : 1.3;
-    const wide = k < 27 ? 2.01 : 1.01;
+    if (k > 36) return Math.abs(x) <= 1.51 * V && r >= 1.8 && r <= 4.6;
+    const half = k < 27 ? 1.8 : 1.5;
+    const wide = 2.01;
     const c = centreLine(k);
     if (Math.abs(x) <= wide * V && Math.abs(r - c) <= half) return true;
-    // Ridge along the arm's back.
-    return k >= 20 && k <= 26 && Math.abs(x) <= 0.51 * V && r > c && r <= c + 2.8;
+    return k >= 20 && k <= 26 && Math.abs(x) <= 1.01 * V && r > c && r <= c + 2.8;
   });
   const clawMaterial: MaterialField = (x, y, z) => {
     const k = z / V, r = (y - axisY) / V;
-    if (k > 36 || (k >= 26 && k < 28)) return MACHINED(x, y, z);
+    if (k > 33) return WORN_BRASS(x, y, z);
+    if (k >= 26 && k < 28) return MACHINED(x, y, z);
     if (k < 19) return GUNMETAL(x, y, z);
-    if (k < 26) return r > centreLine(k) + 1.6 ? GUNMETAL(x, y, z) : BRASS(x, y, z);
-    return BRASS_BRIGHT(x, y, z);
+    return r > centreLine(k) + 1.6 ? GUNMETAL(x, y, z) : STEEL(x, y, z);
   };
   const elbow = prismShape('x', [0, axisY + 10.6 * V, 27.5 * V], 1.3 * V, -2.5 * V, 2.5 * V);
   for (let n = 0; n < SLING_CLAWS; n++) {
     const a = slingClawAngle(n);
     const part = rig.part(`claw${n}`);
     part.add(rotatedShape(claw, 'z', a, [0, axisY, 0]), clawMaterial);
-    part.add(rotatedShape(elbow, 'z', a, [0, axisY, 0]), BRASS);
+    part.add(rotatedShape(elbow, 'z', a, [0, axisY, 0]), DARK_IRON);
     rig.anchor(`claw${n}`, [-Math.sin(a) * 8.8 * V, axisY + Math.cos(a) * 8.8 * V, 17 * V], [Math.cos(a), Math.sin(a), 0]);
   }
   rig.anchor('muzzle', [0, axisY, 32 * V]);
@@ -1008,121 +826,82 @@ function buildGravitySlingRig(): WeaponRig {
 }
 
 // -----------------------------------------------------------------------------------------------
-// #06 Portal Ring Projector, after visdev_3 #04.
+// #06 Portal Projector
 // -----------------------------------------------------------------------------------------------
 
-/** Ring centre height above the grip line, in centimetres (row centre). */
-const PORTAL_RING_ROW = 17;
-/** Ring radii in voxels. */
-const PORTAL_RING_OUTER = 14;
-const PORTAL_RING_INNER = 9;
-const PORTAL_SEGMENTS = 8;
+/** Apothems of the portal aperture frame, in voxels. */
+const PORTAL_FRAME_OUTER = 12.5;
+const PORTAL_FRAME_INNER = 9;
+/** Height of the frame's centre above the bore line, in centimetres: it stands proud of the receiver. */
+const PORTAL_RING_RISE = 5;
+/** Segments of the rotating inner ring. */
+const PORTAL_RING_SEGMENTS = 16;
+
+/** Apothem of a regular octagon with flats on the axes. */
+const octagonApothem = (x: number, y: number): number => Math.max(Math.abs(x), Math.abs(y), (Math.abs(x) + Math.abs(y)) / Math.SQRT2);
 
 /**
- * An industrial breech housing with terracotta louvred panels and a pop-up brass charge cell, a
- * cradle and rear struts carrying two counter-rotating emitter rings, copper conduits feeding the
- * rear ring, and on the front ring eight bolted radial clamp blocks with amber pads round a
- * recessed amber inner energy ring. Amber arc coils bridge the rings.
+ * The family receiver and stock with a chevron panel and a pop-up charge cell on the deck, a stepped
+ * emitter block, and a machined octagonal aperture frame coaxial with the bore, carried on two side
+ * stabiliser rails: a steel face, a dark brass inner lip, four clamp lugs and, set back inside it,
+ * a turning ring of warm-amber segments between dark brass spacers.
  */
 function buildPortalProjectorRig(): WeaponRig {
   const rig = new RigBuilder();
-  const cy = (PORTAL_RING_ROW + 0.5) * V;
   const body = rig.part('body');
-  body.add(bevelCells(-5, 5, -8, 2, -30, 2, 2, 1, 1), twoTone(-2.5));
-  for (const s of [1, -1]) {
-    body.block(6 * s, 6 * s, -6, 0, -27, -5, TERRACOTTA);
-    for (const [j, k] of [[-6, -27], [0, -27], [-6, -5], [0, -5]]) body.clear(6 * s, 6 * s, j, j, k, k);
-    for (const k of [-23, -20, -17, -14, -11]) {
-      body.clear(6 * s, 6 * s, -5, -1, k, k);
-      body.tint(5 * s, 5 * s, -5, -1, k, k, DARK_IRON);
-    }
-    for (const j of [-5, -1]) for (const k of [-26, -6]) bolt(body, 7 * s, j, k);
-  }
-  body.block(-3, 3, 3, 3, -30, -27, hazardStripes(0, 2, 2));
+  deckedSection(body, 6, -7, 6, -30, 0, 2);
+  chevronPanel(body, 7, -5, 0, -27, -12, 3);
+  // Stepped stock and butt pad.
+  deckedSection(body, 5, -8, 4, -42, -31, 1);
+  body.add(bevelCells(-5, 5, -8, 4, -44, -43, 1, 1), RUBBER);
   // Charge-cell cradle on the deck.
-  body.block(-3, 3, 3, 3, -26, -9, DARK_IRON);
-  for (const i of [-3, 3]) body.block(i, i, 4, 5, -26, -9, GUNMETAL);
-  // Skeletal stock and ribbed butt pad.
-  body.block(-1, 1, -3, -1, -44, -31, STEEL);
-  body.add(capsuleShape(centre(0, -13, -44), centre(0, -6, -31), 1.2 * V), STEEL);
-  body.add(bevelCells(-2, 2, -14, -1, -46, -45, 1), RUBBER);
-  body.block(-1, 1, -10, -9, -41, -37, BRASS);
-  // Cradle saddle cupping the rings, rear struts, nozzle.
-  body.add(
-    shapeFromPredicate(cm(-7, 2, -4), cm(7, 8, 10), (x, y) => Math.hypot(x, y - cy) > (PORTAL_RING_OUTER + 0.3) * V),
-    GUNMETAL,
-  );
+  for (const i of [-3, 3]) body.block(i, i, 7, 8, -25, -9, GUNMETAL);
+  // Emitter block and its nozzle.
+  deckedSection(body, 7, -8, 7, 1, 8, 2);
+  body.add(prismShape('z', [0, 0, 0], 3 * V, 9 * V, 11 * V, OCTAGON), DARK_IRON);
+  body.add(prismShape('z', [0, 0, 0], 1.2 * V, 11 * V, 12 * V, OCTAGON), MACHINED);
+  // Side stabiliser rails from the receiver into the frame.
   for (const s of [1, -1]) {
-    body.add(capsuleShape(cm(3 * s, 3.5, -11), cm(9 * s, 10.5, -4), 1.2 * V), STEEL);
-    bolt(body, 9 * s, 10, -5, BRASS_BRIGHT);
+    const [i0, i1] = s > 0 ? [8, 9] : [-9, -8];
+    body.block(i0, i1, -2, 1, -10, 13, STEEL);
+    body.tint(i0, i1, 1, 1, -10, 13, BRONZE);
+    body.block(i0, i1, -3, 2, -10, -9, GUNMETAL);
+    body.block(7 * s, 7 * s, -2, 1, -10, -9, GUNMETAL);
   }
-  body.rodZ(0, -4, 1.6, 3, 6, BRASS, OCTAGON);
-  // Copper conduits from the housing into the rear ring.
-  for (const s of [1, -1]) {
-    body.pipe([[2 * s, 3, -21], [2 * s, 6.5, -15], [6 * s, 8, -9], [7.5 * s, 9.5, -4]], 1.2, COPPER, BRASS_BRIGHT);
-    body.rodZ(2 * s, 3, 1.8, -22, -21, BRASS);
-  }
-  // End lamp housing.
-  body.block(4, 5, 3, 4, -8, -4, RUBBER);
-  const gripM = pistolGripPart(body, -14, -9);
-  rig.part('end0').block(6, 6, 4, 4, -7, -7, EMBER);
-  rig.part('end1', false).block(6, 6, 4, 4, -5, -5, EMBER);
-
-  const angleOf = (x: number, y: number): number => Math.atan2(y - cy, x);
-  const segment = (x: number, y: number, count: number): number => ((Math.floor((angleOf(x, y) / (Math.PI * 2)) * count) % count) + count) % count;
-  const radial = (x: number, y: number): number => Math.hypot(x, y - cy) / V;
-  /** A radial clamp block authored on top of the ring, turned to `angle`. */
-  const clampBlock = (shape: BoundedShape, angle: number): BoundedShape => rotatedShape(shape, 'z', angle - Math.PI / 2, [0, cy, 0]);
-
-  // Front ring: brass rim, gunmetal and steel segments, recessed amber energy segments, clamp blocks.
-  const front = rig.part('ring_front');
-  front.add(ringShape(cy, PORTAL_RING_OUTER, PORTAL_RING_INNER, 4, 8), (x, y, z) => {
-    const r = radial(x, y);
-    if (r > PORTAL_RING_OUTER - 1) return BRASS_BRIGHT(x, y, z);
-    if (r < PORTAL_RING_INNER + 1.2) return segment(x, y, 16) % 2 === 0 ? EMBER : GUNMETAL(x, y, z);
-    return segment(x, y, PORTAL_SEGMENTS) % 2 === 0 ? STEEL(x, y, z) : GUNMETAL(x, y, z);
+  // The aperture frame.
+  const cy = PORTAL_RING_RISE * V;
+  const frame = shapeFromPredicate(cm(-14, PORTAL_RING_RISE - 14, 14), cm(14, PORTAL_RING_RISE + 14, 19), (x, y) => {
+    const a = octagonApothem(x / V, (y - cy) / V);
+    return a <= PORTAL_FRAME_OUTER && a >= PORTAL_FRAME_INNER;
   });
-  front.carve(shapeFromPredicate(cm(-10.5, 6, 4), cm(10.5, 29, 9), (x, y) => radial(x, y) < PORTAL_RING_INNER + 1 && segment(x, y, 16) % 2 === 0));
-  front.carve(shapeFromPredicate(cm(-14, 3, 8), cm(14, 32, 9), (x, y) => {
-    const r = radial(x, y);
-    return r > 11.6 && r < 12.4;
-  }));
-  for (let n = 0; n < PORTAL_SEGMENTS; n++) {
-    const a = ((n + 0.5) / PORTAL_SEGMENTS) * Math.PI * 2;
-    front.add(clampBlock(cells(-2, 2, 29, 32, 3, 9), a), STEEL);
-    front.add(clampBlock(cells(-1, 1, 30, 31, 10, 10), a), EMBER);
-    front.add(clampBlock(cells(0, 0, 33, 33, 5, 7), a), BRASS_BRIGHT);
-    front.add(clampBlock(cells(-2, 2, 29, 29, 9, 9), a), BRASS);
-  }
-  // Rear ring: gunmetal and brass segments, steel bore, offset clamp blocks with bolts.
-  const rear = rig.part('ring_rear');
-  rear.add(ringShape(cy, PORTAL_RING_OUTER - 0.5, PORTAL_RING_INNER, -3, 1), (x, y, z) => {
-    const r = radial(x, y);
-    if (r > PORTAL_RING_OUTER - 1.5) return BRASS(x, y, z);
-    if (r < PORTAL_RING_INNER + 1) return STEEL(x, y, z);
-    return segment(x, y, PORTAL_SEGMENTS) % 2 === 0 ? GUNMETAL(x, y, z) : BRASS(x, y, z);
+  body.add(frame, (x, y, z) => {
+    const a = octagonApothem(x / V, (y - cy) / V);
+    if (a < PORTAL_FRAME_INNER + 1.2) return WORN_BRASS(x, y, z);
+    if (cellK(z) === 18 || a > PORTAL_FRAME_OUTER - 0.8) return MACHINED(x, y, z);
+    return GUNMETAL(x, y, z);
   });
-  for (let n = 0; n < PORTAL_SEGMENTS; n++) {
-    const a = (n / PORTAL_SEGMENTS) * Math.PI * 2;
-    rear.add(clampBlock(cells(-2, 2, 29, 31, -4, 1), a), GUNMETAL);
-    rear.add(clampBlock(cells(0, 0, 32, 32, -2, -1), a), BRASS_BRIGHT);
+  body.paint(cells(-4, 4, PORTAL_RING_RISE + 10, PORTAL_RING_RISE + 14, 14, 18), BRONZE);
+  for (let n = 0; n < 4; n++) {
+    const a = Math.PI / 4 + (n * Math.PI) / 2;
+    const at: Vec3 = [Math.cos(a) * 11.6 * V, cy + Math.sin(a) * 11.6 * V, 0];
+    body.add(rotatedShape(boxShape([at[0] - 2 * V, at[1] - 1.5 * V, 13 * V], [at[0] + 2 * V, at[1] + 1.5 * V, 19 * V]), 'z', a + Math.PI / 2, at), STEEL);
   }
-  // Amber arc coils bridging the rings, capped in brass where they meet them.
-  const arcs = rig.part('arcs');
-  for (let n = 0; n < PORTAL_SEGMENTS; n++) {
-    const a = ((n + 0.5) / PORTAL_SEGMENTS) * Math.PI * 2;
-    const at: Vec3 = [Math.cos(a) * 11.5 * V, cy + Math.sin(a) * 11.5 * V, 0];
-    arcs.add(prismShape('z', at, 1.3 * V, 1 * V, 4 * V), (_x, _y, z) => (cellK(z) === 2 ? HOT : cellK(z) === 3 ? EMBER : VoxelMat.MetalBrass));
-  }
-  // Pop-up brass charge cell on the cradle, an amber window band in its middle.
+  const gripM = pistolGripPart(body, -22, -8);
+  rig.part('end0').block(8, 8, -5, -5, 3, 3, EMBER);
+  rig.part('end1', false).block(8, 8, -5, -5, 6, 6, EMBER);
+
+  // Turning inner ring: amber segments between dark brass spacers, set back in the frame.
+  const segment = (x: number, y: number): number => ((Math.floor((Math.atan2(y - cy, x) / (Math.PI * 2)) * PORTAL_RING_SEGMENTS) % PORTAL_RING_SEGMENTS) + PORTAL_RING_SEGMENTS) % PORTAL_RING_SEGMENTS;
+  rig.part('aperture').add(prismShape('z', [0, cy, 0], 9.3 * V, 15 * V, 17 * V, { innerRadius: 8.1 * V }), (x, y, z) => (segment(x, y) % 4 === 3 ? WORN_BRASS(x, y, z) : EMBER));
+
+  // Pop-up charge cell in the cradle, an amber window band in its middle.
   const breech = rig.part('breech');
-  breech.rodZ(0, 5, 2.6, -25, -10, BRASS);
-  for (const k of [-26, -10]) breech.rodZ(0, 5, 2.9, k, k, MACHINED);
-  breech.paint(rodZShape(0, 5, 2.7, -19, -16), EMBER);
-  breech.block(-1, 1, 8, 8, -23, -22, BRASS_BRIGHT);
-  rig.anchor('breech', [0, 5.5 * V, -9.5 * V], [1, 0, 0]);
+  breech.rodZ(0, 8, 2.4, -24, -10, STEEL);
+  for (const k of [-25, -9]) breech.rodZ(0, 8, 2.7, k, k, GUNMETAL);
+  breech.paint(rodZShape(0, 8, 2.5, -19, -16), EMBER);
+  rig.anchor('breech', [0, 7 * V, -9.5 * V], [1, 0, 0]);
   rig.anchor('ring', [0, cy, 0], [0, 0, 1]);
-  rig.anchor('muzzle', [0, cy, 10 * V]);
+  rig.anchor('muzzle', [0, cy, 19 * V]);
   return rig.build('portal_projector', gripM);
 }
 
