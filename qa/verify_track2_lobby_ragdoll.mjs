@@ -52,28 +52,25 @@ try {
   async function load(first) {
     await page.goto(server.resolvedUrls.local[0] + 'lobby_showcase.html?verify');
     await page.waitForFunction(() => window.resumeBoot);
-    assert.equal(await page.locator('output').textContent(), 'CHUNKS 22 / 28');
+    const boot = page.locator('#stage > div:not([class])');
+    assert.equal(await boot.locator('output').textContent(), 'CHUNKS 22 / 28');
     if (first) await capture('BOOT A / ASSEMBLY');
     await page.evaluate(() => window.resumeBoot());
     await page.waitForFunction(() => window.inspectLobby);
-    assert.equal(await page.locator('#stage > div').count(), 1);
+    assert.equal(await boot.count(), 0);
   }
   await load(true);
   assert.ok(await page.locator('.matching').isHidden());
   assert.ok(await page.locator('.diagram').isHidden());
   await capture('LOBBY A / CALIFORNIA STREET');
   await button('Controls').click();
-  assert.equal(
-    await page
-      .locator('.diagram kbd')
-      .allTextContents()
-      .then((keys) => keys.join(',')),
-    'LMB,C,RMB,G',
-  );
-  await button('Settings').click();
+  assert.ok(await page.locator('.diagram').isVisible());
+  assert.deepEqual(await page.locator('.diagram .callout').allTextContents(), ['FIRE', 'GRAPPLE', 'SWAP']);
+  await page.getByRole('tab', { name: 'SETTINGS' }).click();
   await page.getByRole('checkbox').check();
   await page.getByRole('checkbox').uncheck();
   await page.keyboard.press('Escape');
+  assert.ok(await page.locator('.rumble-drawer').isHidden());
   await button('Duel link').click();
   assert.match(await page.evaluate(() => window.invitation), /\?duel=[A-Z0-9]{4}$/);
   await page.keyboard.press('Escape');
@@ -95,7 +92,7 @@ try {
   await elapsed(10);
   assert.ok(await button('PLAY 1V BOT').isVisible());
   assert.ok(await page.locator('.play').isHidden());
-  assert.ok(await page.locator('nav').isHidden());
+  assert.ok(await page.locator('.rumble-lobby nav').isHidden());
   await capture('MATCHING / 10 SECOND FALLBACK');
   await button('Cancel').click();
   await page.evaluate(() => window.inspectLobby.found());
@@ -112,13 +109,21 @@ try {
   await elapsed(10);
   await button('PLAY 1V BOT').click();
   assert.equal((await state()).motion, 'lobby_drop_in');
-  await advance(0.56);
+  await advance(0.9);
   await capture('DROP / ASPHALT');
-  await advance(0.95);
+  await advance(1.0);
   await capture('TURN / DOWNHILL');
-  await advance(0.8);
+  assert.ok((await state()).visible && !(await state()).spawned);
+  await advance(1.5);
   assert.ok((await state()).spawned && !(await state()).visible);
-  assert.ok(Math.abs((await state()).eye[1] - 1.61) < 0.01);
+  assert.ok(Math.abs((await state()).eye[1] - 1.62) < 0.01);
+  // A bot match opens on the frozen-spawn picker. Hints wait for live play.
+  assert.ok(await hint.isHidden());
+  const pickerTile = (id) => page.locator(`.rumble-picker .tile[data-id="${id}"]`);
+  await pickerTile('rocket_launcher').click();
+  await pickerTile('kinetic_rifle').click();
+  await page.locator('.rumble-picker .lock').click();
+  await advance(10);
   await capture('SPAWN / FIRST VISIT');
   for (const [key, action] of [
     ['left', 'BLAST'],
@@ -131,16 +136,24 @@ try {
     else await page.mouse.click(640, 360, { button: key });
   }
   assert.ok(await hint.isHidden());
-  await page.keyboard.press('Escape');
+  // In game, Escape opens the drawer and LEAVE TO LOBBY returns to the menu.
+  const leave = async () => {
+    await page.keyboard.press('Escape');
+    await button('LEAVE TO LOBBY').click();
+    await advance(0);
+  };
+  await leave();
+  assert.equal((await state()).motion, 'lobby_limp');
   await button('SOLO').click();
   await button('PLAY').click();
-  await advance(2.3);
+  await advance(3.5);
   assert.ok((await state()).spawned && (await hint.isHidden()));
   await load(false);
+  await button('SOLO').click();
   await button('PLAY').click();
-  await page.evaluate(() => window.inspectLobby.found());
-  await advance(2.3);
+  await advance(3.5);
   assert.ok((await state()).spawned && (await hint.isHidden()));
+  await leave();
   await page.evaluate(async () => {
     const { ActiveRagdoll } = await import('/src/character/v4/activeRagdoll.ts');
     const { LobbyChoreography } = await import('/src/ui/v4_shell/lobbyChoreography.ts');
@@ -153,7 +166,7 @@ try {
     }
     if (passes !== 1) throw Error('Expected one scheduled pass in the first minute');
     lobby.matchFound();
-    for (let frame = 0; frame < 130; frame++) {
+    for (let frame = 0; frame < 200; frame++) {
       lobby.update(1 / 60);
       for (const limb of lobby.actor.body.limbs) {
         for (const offset of [-0.05, 0.182]) {
@@ -196,7 +209,6 @@ try {
     await page.evaluate((pose) => window.inspectLobby.studio(pose), pose);
     await capture('HYBRID III / ' + pose.toUpperCase());
   }
-  await page.keyboard.press('Escape');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await advance(0);
@@ -208,14 +220,10 @@ try {
   await button('SOLO').click();
   await button('PLAY').click();
   await page.waitForFunction(() => document.querySelector('.rumble-lobby main')?.hidden);
-  await page.waitForFunction(
-    () => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape' }));
-      return !document.querySelector('.rumble-lobby main')?.hidden;
-    },
-    null,
-    { polling: 200, timeout: 60000 },
-  );
+  await page.locator('.rumble-combat').waitFor({ state: 'visible', timeout: 60000 });
+  await page.keyboard.press('Escape');
+  await button('LEAVE TO LOBBY').click();
+  await page.waitForFunction(() => !document.querySelector('.rumble-lobby main')?.hidden);
   assert.equal(await page.evaluate(() => document.pointerLockElement), null);
   const board = await page.evaluate(async (frames) => {
     const canvas = document.createElement('canvas');

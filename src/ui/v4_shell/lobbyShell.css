@@ -17,10 +17,10 @@
 .rumble-lobby [hidden] {
   display: none !important;
 }
-.rumble-lobby :is(header, section, aside, output, .diagram, label, .hint) {
+.rumble-lobby :is(header, section, aside, output, .hint) {
   position: absolute;
 }
-.rumble-lobby :is(button, label, output) {
+.rumble-lobby :is(button, output) {
   pointer-events: auto;
 }
 .rumble-lobby header {
@@ -59,7 +59,7 @@
   justify-content: space-between;
   margin: 0 2% 4.26% 0.3%;
 }
-.rumble-lobby :is(nav button, .fallback, .diagram, label, .hint, output) {
+.rumble-lobby :is(nav button, .fallback, .hint, output) {
   paint-order: stroke fill;
   -webkit-text-stroke: 5px var(--ink);
   transform: skewX(-10deg);
@@ -185,27 +185,13 @@
   stroke: var(--ink);
   stroke-width: 6;
 }
-.rumble-lobby :is(output, label, .diagram) {
+.rumble-lobby output {
   top: calc(4.44% + 54px);
   right: 4%;
-  font-size: clamp(18px, 2vw, 30px);
-}
-.rumble-lobby output {
   user-select: text;
   overflow-wrap: anywhere;
   max-width: 88%;
   font-size: 18px;
-}
-.rumble-lobby input {
-  accent-color: var(--accent);
-  width: 1em;
-  height: 1em;
-  font: inherit;
-  vertical-align: middle;
-}
-.rumble-lobby .diagram {
-  display: grid;
-  gap: 10px;
 }
 .rumble-lobby kbd {
   display: inline-block;
@@ -219,7 +205,7 @@
 .rumble-lobby .hint {
   left: 50%;
   translate: -50%;
-  bottom: 8%;
+  bottom: 15%;
   font-size: 20px;
   white-space: nowrap;
 }

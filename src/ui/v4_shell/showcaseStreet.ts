@@ -188,22 +188,26 @@ async function wetStreet(scene: THREE.Scene) {
   scene.add(mirror);
 }
 
-// The showcase supplies the street only. The live host can mount the choreography
-// in its own city without importing this renderer, lighting or texture selection.
-export function streetChunks(scene: THREE.Scene) {
-  const sky = document.createElement('canvas');
-  sky.width = 1024;
-  sky.height = 512;
-  const context = sky.getContext('2d')!;
-  const gradient = context.createRadialGradient(165, 240, 8, 180, 260, 770);
-  gradient.addColorStop(0, '#fff9dc');
-  gradient.addColorStop(0.32, '#ffedcf');
-  gradient.addColorStop(1, '#a9bdce');
-  context.fillStyle = gradient;
-  context.fillRect(0, 0, 1024, 512);
-  scene.background = new THREE.CanvasTexture(sky);
-  scene.background.colorSpace = THREE.SRGBColorSpace;
-  scene.fog = new THREE.FogExp2(0xffe8c5, 0.0145);
+/** Weather endpoints: Control is a crisp Pacific afternoon, A is the golden-hour teardown. */
+const weather = {
+  control: { sky: ['#ffffff', '#e4eef7', '#86a9cf'], fog: 0xdbe6ee, sun: 0xfff1de, power: 2.75, height: 9, fill: 0xf2f7ff, ground: 0x9b9ca3 },
+  golden: { sky: ['#fff3c2', '#ffd79c', '#a3a8c2'], fog: 0xffd9a6, sun: 0xffbe74, power: 2.85, height: 5.6, fill: 0xffedd0, ground: 0x93807f },
+};
+
+function mix(from: string | number, to: string | number, phase: number) {
+  return new THREE.Color(from).lerp(new THREE.Color(to), phase);
+}
+
+export function createStreetLighting(scene: THREE.Scene) {
+  const canvas = document.createElement('canvas');
+  canvas.width = 1024;
+  canvas.height = 512;
+  const context = canvas.getContext('2d')!;
+  const background = new THREE.CanvasTexture(canvas);
+  background.colorSpace = THREE.SRGBColorSpace;
+  scene.background = background;
+  const fog = new THREE.FogExp2(0xffe8c5, 0.0145);
+  scene.fog = fog;
   const sun = new THREE.DirectionalLight(0xffe4b9, 2.68);
   sun.position.set(-5, 8, -7);
   sun.target.position.set(2, 0, 0);
@@ -212,7 +216,41 @@ export function streetChunks(scene: THREE.Scene) {
   Object.assign(sun.shadow.camera, { left: -8, right: 8, bottom: -8, top: 8, near: 0.1, far: 32 });
   sun.shadow.normalBias = 0.012;
   sun.shadow.bias = -0.00018;
-  scene.add(sun, sun.target, new THREE.HemisphereLight(0xfff8ee, 0xaea2a1, 1.71));
+  const fill = new THREE.HemisphereLight(0xfff8ee, 0xaea2a1, 1.71);
+  scene.add(sun, sun.target, fill);
+
+  function setWeather(phase: number) {
+    const { control, golden } = weather;
+    const gradient = context.createRadialGradient(165, 240, 8, 180, 260, 770);
+    [0, 0.32, 1].forEach((stop, index) =>
+      gradient.addColorStop(stop, `#${mix(control.sky[index], golden.sky[index], phase).getHexString()}`),
+    );
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, 1024, 512);
+    background.needsUpdate = true;
+    fog.color.copy(mix(control.fog, golden.fog, phase));
+    sun.color.copy(mix(control.sun, golden.sun, phase));
+    sun.intensity = THREE.MathUtils.lerp(control.power, golden.power, phase);
+    sun.position.y = THREE.MathUtils.lerp(control.height, golden.height, phase);
+    fill.color.copy(mix(control.fill, golden.fill, phase));
+    fill.groundColor.copy(mix(control.ground, golden.ground, phase));
+  }
+
+  function setShadows(size: number) {
+    sun.castShadow = size > 0;
+    if (size > 0 && sun.shadow.mapSize.x !== size) {
+      sun.shadow.mapSize.set(size, size);
+      sun.shadow.map?.dispose();
+      sun.shadow.map = null;
+    }
+  }
+
+  return { setWeather, setShadows };
+}
+
+// The showcase supplies the street only. The live host can mount the choreography
+// in its own city without importing this renderer, lighting or texture selection.
+export function streetChunks(scene: THREE.Scene) {
   const chunks: Array<() => void | Promise<void>> = [
     () => wetStreet(scene),
     () => {

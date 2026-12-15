@@ -11,7 +11,9 @@ export interface ShellEvents {
   onQueue: (mode: Exclude<Mode, 'SOLO'>, signal: AbortSignal, found: () => void, duel?: string) => void;
   onCancel: () => void;
   onMatch: (match: Match) => void;
-  onMotion: (reduced: boolean) => void;
+  /** The `?` and sliders icons. The host owns the drawer they open. */
+  onControls: () => void;
+  onSettings: () => void;
 }
 
 const symbols = [
@@ -34,8 +36,6 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
       )
       .join('')}</aside>
     <output hidden></output>
-    <div class="diagram" hidden>${controls.join('')}</div>
-    <label hidden><input type="checkbox"> REDUCED MOTION</label>
     <section>
       <nav aria-label="Mode"><button>1V1</button><i></i><button>2V2</button><i></i><button>SOLO</button></nav>
       <button class="fallback" hidden></button>
@@ -52,18 +52,15 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
   const fallback = find('.fallback'),
     matching = find('.matching'),
     timer = find('.matching span');
-  const output = find('output'),
-    diagram = find('.diagram'),
-    settings = find('label');
-  const checkbox = find<HTMLInputElement>('input');
+  const output = find('output');
   const [invite, help, preferences] = overlay.querySelectorAll('aside button') as NodeListOf<HTMLButtonElement>;
-  const listeners = new AbortController();
   let mode: Mode = '1V1';
   let queue: AbortController | undefined;
   let started = 0;
   let displayedSecond = -1;
   let spawned = false;
   let firstVisit = true;
+  let muted = false;
   const done = new Set<Action>();
   const visitKey = 'rumble.v4.visited';
   try {
@@ -75,11 +72,11 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
 
   function showHint() {
     const next = Object.keys(actions).findIndex((action) => !done.has(action as Action));
-    hint.hidden = !firstVisit || !spawned || next < 0;
+    hint.hidden = muted || !firstVisit || !spawned || next < 0;
     if (!hint.hidden) hint.innerHTML = controls[next];
   }
   function closeTools() {
-    output.hidden = diagram.hidden = settings.hidden = true;
+    output.hidden = true;
   }
   function select(selected: Mode) {
     mode = selected;
@@ -161,30 +158,33 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
     }
   };
   help.onclick = () => {
-    const open = diagram.hidden;
     closeTools();
-    diagram.hidden = !open;
+    events.onControls();
   };
   preferences.onclick = () => {
-    const open = settings.hidden;
     closeTools();
-    settings.hidden = !open;
+    events.onSettings();
   };
-  checkbox.checked = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  checkbox.onchange = () => events.onMotion(checkbox.checked);
-  events.onMotion(checkbox.checked);
-  window.addEventListener(
-    'keydown',
-    (event) => {
-      if (event.key !== 'Escape' || main.hidden) return;
-      if (!settings.hidden || !diagram.hidden || !output.hidden) closeTools();
-      else cancel();
-    },
-    { signal: listeners.signal },
-  );
   return {
     tick,
     cancel,
+    get queueing() {
+      return !!queue;
+    },
+    /** Returns true when Escape closed something in the lobby. */
+    escape() {
+      if (main.hidden) return false;
+      if (!output.hidden) closeTools();
+      else if (queue) cancel();
+      else return false;
+      return true;
+    },
+    /** Menus, death cam and results cover the first-visit hints. */
+    hints(visible: boolean) {
+      if (muted === !visible) return;
+      muted = !visible;
+      showHint();
+    },
     firstPerson() {
       spawned = true;
       showHint();
@@ -201,7 +201,6 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
       showHint();
     },
     dispose() {
-      listeners.abort();
       cancel();
       overlay.remove();
     },

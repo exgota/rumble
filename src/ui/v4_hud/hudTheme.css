@@ -1,0 +1,940 @@
+/*
+ * B1 Downhill: flat road-paint shapes with a dark keyline. No cards, blur or drop shadows.
+ * Every length is a multiple of --u, one pixel of the 1280 x 720 design frame.
+ */
+.rumble-hud {
+  --u: max(0.62px, min(0.078125vw, 0.138889vh));
+  --ink: #16181d;
+  --accent: #ffda19;
+  --accent-dark: #ac7010;
+  --rival: #ff593f;
+  --paper: #fffef3;
+  --glyph-accent: #d95826;
+  --glyph-detail: var(--ink);
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  color: var(--paper);
+  font: 900 calc(20 * var(--u)) / 1.1 'Avenir Next Condensed', 'DIN Condensed', 'Arial Narrow', sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+.rumble-hud [hidden] {
+  display: none !important;
+}
+.rumble-hud svg {
+  display: block;
+  overflow: visible;
+}
+.rumble-hud button {
+  pointer-events: auto;
+  cursor: pointer;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+}
+.rumble-hud button:disabled {
+  cursor: default;
+}
+.rumble-hud :focus-visible {
+  outline: calc(3 * var(--u)) solid var(--paper);
+  outline-offset: calc(3 * var(--u));
+}
+.rumble-hud .edged {
+  paint-order: stroke fill;
+  -webkit-text-stroke: calc(5 * var(--u)) var(--ink);
+}
+.rumble-hud kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: calc(24 * var(--u));
+  padding: 0 calc(6 * var(--u));
+  height: calc(24 * var(--u));
+  font: inherit;
+  font-size: calc(16 * var(--u));
+  color: var(--ink);
+  background: var(--accent);
+  outline: calc(2 * var(--u)) solid var(--ink);
+  -webkit-text-stroke: 0;
+  transform: skewX(-10deg);
+}
+
+/* ---------- Loadout picker ---------- */
+.rumble-picker .clock-row {
+  position: absolute;
+  top: calc(22 * var(--u));
+  left: 50%;
+  translate: -50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(4 * var(--u));
+  white-space: nowrap;
+}
+.rumble-picker .players {
+  display: flex;
+  align-items: center;
+  gap: calc(22 * var(--u));
+}
+.rumble-picker .player {
+  display: flex;
+  align-items: center;
+  gap: calc(9 * var(--u));
+  font-size: calc(22 * var(--u));
+  transform: skewX(-10deg);
+}
+.rumble-picker .dash {
+  width: calc(32 * var(--u));
+  height: calc(12 * var(--u));
+  background: var(--ink);
+  outline: calc(2 * var(--u)) solid var(--paper);
+  transform: skewX(-12deg);
+}
+.rumble-picker .player.ready.you .dash {
+  background: var(--accent);
+  outline-color: var(--ink);
+}
+.rumble-picker .player.ready.rival .dash {
+  background: var(--rival);
+  outline-color: var(--ink);
+}
+.rumble-picker .clock {
+  min-width: calc(120 * var(--u));
+  text-align: center;
+  font-size: calc(62 * var(--u));
+  line-height: 0.95;
+}
+.rumble-picker .clock.snap {
+  color: var(--accent);
+  font-size: calc(80 * var(--u));
+}
+.rumble-picker .status {
+  font-size: calc(17 * var(--u));
+  letter-spacing: 0.08em;
+}
+.rumble-picker .rack {
+  position: absolute;
+  left: 50%;
+  bottom: calc(30 * var(--u));
+  translate: -50%;
+  width: calc(1120 * var(--u));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(10 * var(--u));
+}
+.rumble-picker .prompt {
+  font-size: calc(27 * var(--u));
+  transform: skewX(-8deg);
+}
+.rumble-picker .tiles {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: calc(14 * var(--u));
+  width: 100%;
+}
+.rumble-hud .tile {
+  position: relative;
+  isolation: isolate;
+  height: calc(112 * var(--u));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: calc(6 * var(--u));
+  color: var(--ink);
+  --glyph-detail: var(--paper);
+  transition: translate 90ms;
+}
+.rumble-hud .tile::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--paper);
+  border: calc(3 * var(--u)) solid var(--ink);
+  transform: skewX(-12deg);
+}
+.rumble-hud .tile svg {
+  width: calc(132 * var(--u));
+  height: calc(46 * var(--u));
+}
+.rumble-hud .tile .name {
+  font-size: calc(21 * var(--u));
+  transform: skewX(-8deg);
+}
+.rumble-hud .tile:not(:disabled):hover {
+  translate: 0 calc(-5 * var(--u));
+}
+.rumble-hud .tile[aria-pressed='true'] {
+  translate: 0 calc(-8 * var(--u));
+  --glyph-detail: var(--accent);
+}
+.rumble-hud .tile[aria-pressed='true']::before {
+  background: var(--accent);
+  border-width: calc(4 * var(--u));
+}
+.rumble-hud .tile .slot-number {
+  position: absolute;
+  top: calc(-13 * var(--u));
+  left: calc(2 * var(--u));
+  width: calc(30 * var(--u));
+  height: calc(28 * var(--u));
+  display: grid;
+  place-items: center;
+  font-size: calc(19 * var(--u));
+  color: var(--accent);
+  background: var(--ink);
+  transform: skewX(-12deg);
+}
+.rumble-picker .tiles.locked .tile:not([aria-pressed='true']) {
+  opacity: 0.45;
+}
+.rumble-picker .spec {
+  height: calc(62 * var(--u));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(7 * var(--u));
+}
+.rumble-picker .spec p {
+  margin: 0;
+  font-size: calc(25 * var(--u));
+  white-space: nowrap;
+  transform: skewX(-8deg);
+}
+.rumble-picker .spec p b {
+  color: var(--accent);
+}
+.rumble-picker .stats {
+  display: flex;
+  gap: calc(28 * var(--u));
+}
+.rumble-picker .stat {
+  display: flex;
+  align-items: center;
+  gap: calc(8 * var(--u));
+  font-size: calc(17 * var(--u));
+}
+.rumble-picker .stat i {
+  width: calc(16 * var(--u));
+  height: calc(9 * var(--u));
+  background: var(--ink);
+  outline: calc(1.5 * var(--u)) solid var(--paper);
+  transform: skewX(-12deg);
+}
+.rumble-picker .stat i.on {
+  background: var(--accent);
+  outline-color: var(--ink);
+}
+.rumble-hud .wedge {
+  position: relative;
+  isolation: isolate;
+  min-width: calc(300 * var(--u));
+  height: calc(62 * var(--u));
+  font-size: calc(40 * var(--u));
+  color: var(--ink);
+  transition: translate 90ms;
+}
+.rumble-hud .wedge::before,
+.rumble-hud .wedge::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  transform: skewX(-12deg);
+}
+.rumble-hud .wedge::before {
+  background: var(--accent-dark);
+  top: calc(6 * var(--u));
+  bottom: calc(-6 * var(--u));
+}
+.rumble-hud .wedge::after {
+  background: var(--accent);
+  border: calc(3 * var(--u)) solid var(--ink);
+}
+.rumble-hud .wedge:not(:disabled):hover {
+  translate: 0 calc(-3 * var(--u));
+}
+.rumble-hud .wedge:disabled {
+  color: var(--paper);
+}
+.rumble-hud .wedge:disabled::after {
+  background: var(--ink);
+  border-color: var(--accent);
+}
+.rumble-hud .wedge:disabled::before {
+  background: var(--accent-dark);
+}
+.rumble-picker .built-in {
+  margin-top: calc(6 * var(--u));
+  display: flex;
+  align-items: center;
+  gap: calc(10 * var(--u));
+  font-size: calc(18 * var(--u));
+}
+
+/* ---------- Combat HUD ---------- */
+.rumble-combat .score {
+  position: absolute;
+  top: calc(18 * var(--u));
+  left: 50%;
+  translate: -50%;
+  display: flex;
+  align-items: center;
+  gap: calc(16 * var(--u));
+}
+.rumble-combat .pips {
+  display: flex;
+  gap: calc(5 * var(--u));
+}
+.rumble-combat .pips i {
+  width: calc(15 * var(--u));
+  height: calc(12 * var(--u));
+  background: var(--ink);
+  outline: calc(2 * var(--u)) solid var(--paper);
+  transform: skewX(-12deg);
+}
+.rumble-combat .pips.you i.on {
+  background: var(--accent);
+  outline-color: var(--ink);
+}
+.rumble-combat .pips.rival i.on {
+  background: var(--rival);
+  outline-color: var(--ink);
+}
+.rumble-combat .score b {
+  color: var(--ink);
+  font-size: calc(44 * var(--u));
+  line-height: 1;
+  paint-order: stroke fill;
+  -webkit-text-stroke: calc(5 * var(--u)) var(--paper);
+}
+.rumble-combat .score b.clock {
+  font-size: calc(30 * var(--u));
+  min-width: calc(62 * var(--u));
+  text-align: center;
+}
+.rumble-combat .vitals {
+  position: absolute;
+  left: calc(34 * var(--u));
+  bottom: calc(30 * var(--u));
+  display: flex;
+  align-items: flex-end;
+  gap: calc(10 * var(--u));
+}
+.rumble-combat .plus {
+  font-style: normal;
+  font-size: calc(48 * var(--u));
+  line-height: 0.82;
+  color: var(--accent);
+}
+.rumble-combat .health {
+  font-size: calc(60 * var(--u));
+  line-height: 0.82;
+  min-width: 1.6em;
+}
+.rumble-combat .health.low {
+  color: var(--rival);
+}
+.rumble-combat .bars {
+  display: flex;
+  flex-direction: column;
+  gap: calc(6 * var(--u));
+  margin-bottom: calc(3 * var(--u));
+}
+.rumble-combat .bars span {
+  display: flex;
+  gap: calc(5 * var(--u));
+}
+.rumble-combat .bars i {
+  position: relative;
+  height: calc(9 * var(--u));
+  width: calc(28 * var(--u));
+  background: rgba(22, 24, 29, 0.72);
+  outline: calc(2 * var(--u)) solid var(--ink);
+  transform: skewX(-14deg);
+  overflow: hidden;
+}
+.rumble-combat .bars .body i {
+  height: calc(14 * var(--u));
+  width: calc(22 * var(--u));
+}
+.rumble-combat .bars i::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  right: calc(100% - var(--fill, 0%));
+}
+.rumble-combat .bars .shield i::after {
+  background: var(--accent);
+}
+.rumble-combat .bars .body i::after {
+  background: var(--paper);
+}
+.rumble-combat .kit {
+  position: absolute;
+  right: calc(30 * var(--u));
+  bottom: calc(26 * var(--u));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: calc(12 * var(--u));
+}
+.rumble-combat .ammo {
+  display: flex;
+  align-items: center;
+  gap: calc(16 * var(--u));
+}
+.rumble-combat .ammo .glyph svg {
+  width: calc(112 * var(--u));
+  height: calc(38 * var(--u));
+  stroke: var(--ink);
+  stroke-width: 3;
+  paint-order: stroke fill;
+}
+.rumble-combat .ammo b {
+  font-size: calc(52 * var(--u));
+  line-height: 0.9;
+  min-width: 1.4em;
+  text-align: right;
+}
+.rumble-combat .ammo small {
+  font-size: calc(27 * var(--u));
+  opacity: 0.85;
+}
+.rumble-combat .reload {
+  width: calc(150 * var(--u));
+  height: calc(6 * var(--u));
+  margin-top: calc(-6 * var(--u));
+  background: rgba(22, 24, 29, 0.75);
+  transform: skewX(-14deg);
+}
+.rumble-combat .reload i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.rumble-combat .slots {
+  display: flex;
+  align-items: flex-end;
+  gap: calc(9 * var(--u));
+}
+.rumble-combat .slot {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  gap: calc(7 * var(--u));
+  height: calc(38 * var(--u));
+  padding: 0 calc(11 * var(--u));
+  font-size: calc(19 * var(--u));
+}
+.rumble-combat .slot::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: rgba(22, 24, 29, 0.7);
+  transform: skewX(-12deg);
+}
+.rumble-combat .slot svg {
+  width: calc(50 * var(--u));
+  height: calc(20 * var(--u));
+}
+.rumble-combat .slot.on {
+  color: var(--ink);
+  --glyph-detail: var(--accent);
+}
+.rumble-combat .slot.on::before {
+  background: var(--accent);
+  outline: calc(2 * var(--u)) solid var(--ink);
+}
+.rumble-combat .slot.live::before {
+  background: var(--paper);
+}
+.rumble-combat .slot.live {
+  color: var(--ink);
+}
+.rumble-combat.sandbox .slot {
+  padding: 0 calc(7 * var(--u));
+}
+.rumble-combat.sandbox .slot svg {
+  width: calc(40 * var(--u));
+}
+.rumble-combat .charges {
+  position: relative;
+  width: calc(64 * var(--u));
+  height: calc(64 * var(--u));
+  margin-left: calc(6 * var(--u));
+}
+.rumble-combat .charges svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.rumble-combat .charges kbd {
+  position: absolute;
+  left: calc(17 * var(--u));
+  top: calc(17 * var(--u));
+  width: calc(30 * var(--u));
+  height: calc(30 * var(--u));
+  padding: 0;
+  font-size: calc(21 * var(--u));
+}
+.rumble-combat .charges.holding kbd {
+  background: var(--paper);
+}
+.rumble-combat .charges .count {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(-12 * var(--u));
+  display: flex;
+  justify-content: center;
+  gap: calc(5 * var(--u));
+  font-size: calc(18 * var(--u));
+}
+.rumble-combat .charges .count i {
+  width: calc(13 * var(--u));
+  height: calc(8 * var(--u));
+  background: rgba(22, 24, 29, 0.75);
+  outline: calc(1.5 * var(--u)) solid var(--paper);
+  transform: skewX(-12deg);
+}
+.rumble-combat .charges .count i.ready {
+  background: var(--accent);
+  outline-color: var(--ink);
+}
+.rumble-combat .charges .count i.armed {
+  background: var(--rival);
+  outline-color: var(--paper);
+}
+.rumble-combat .reticle {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: calc(240 * var(--u));
+  height: calc(240 * var(--u));
+  translate: -50% -50%;
+}
+.rumble-combat .number {
+  position: absolute;
+  translate: -50% -100%;
+  font-size: calc(36 * var(--u));
+  white-space: nowrap;
+  transform: skewX(-8deg);
+}
+.rumble-combat .number.shield {
+  color: var(--accent);
+}
+.rumble-combat .number.break,
+.rumble-combat .number.ko {
+  color: var(--rival);
+  font-size: calc(44 * var(--u));
+}
+.rumble-combat .feed {
+  position: absolute;
+  top: calc(26 * var(--u));
+  right: calc(30 * var(--u));
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: calc(8 * var(--u));
+}
+.rumble-combat .feed > div {
+  display: flex;
+  align-items: center;
+  gap: calc(9 * var(--u));
+  font-size: calc(21 * var(--u));
+}
+.rumble-combat .feed svg {
+  width: calc(58 * var(--u));
+  height: calc(22 * var(--u));
+  stroke: var(--ink);
+  stroke-width: 4;
+  paint-order: stroke fill;
+}
+.rumble-combat .feed .you {
+  color: var(--accent);
+}
+.rumble-combat .feed .rival {
+  color: var(--rival);
+}
+.rumble-combat .banner {
+  position: absolute;
+  top: calc(162 * var(--u));
+  left: 50%;
+  translate: -50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  white-space: nowrap;
+  transform: skewX(-10deg) rotate(-3deg);
+}
+.rumble-combat .banner b {
+  font-size: calc(78 * var(--u));
+  line-height: 0.95;
+  color: var(--accent);
+  -webkit-text-stroke-width: calc(9 * var(--u));
+}
+.rumble-combat .banner span {
+  font-size: calc(20 * var(--u));
+  letter-spacing: 0.12em;
+}
+.rumble-combat .countdown {
+  position: absolute;
+  top: calc(218 * var(--u));
+  left: 50%;
+  translate: -50%;
+  font-size: calc(150 * var(--u));
+  color: var(--accent);
+  -webkit-text-stroke-width: calc(10 * var(--u));
+}
+.rumble-combat .reset {
+  position: absolute;
+  top: calc(24 * var(--u));
+  left: calc(30 * var(--u));
+  display: flex;
+  align-items: center;
+  gap: calc(9 * var(--u));
+  font-size: calc(19 * var(--u));
+}
+
+/* ---------- Death cam ---------- */
+.rumble-death .cause {
+  position: absolute;
+  top: calc(92 * var(--u));
+  left: 50%;
+  translate: -50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  white-space: nowrap;
+}
+.rumble-death .cause b {
+  font-size: calc(84 * var(--u));
+  line-height: 1;
+  color: var(--rival);
+  -webkit-text-stroke-width: calc(9 * var(--u));
+  transform: skewX(-10deg) rotate(-3deg);
+}
+.rumble-death .cause span {
+  display: flex;
+  align-items: center;
+  gap: calc(12 * var(--u));
+  font-size: calc(22 * var(--u));
+}
+.rumble-death .cause svg {
+  width: calc(72 * var(--u));
+  height: calc(26 * var(--u));
+}
+.rumble-death .dock {
+  position: absolute;
+  left: 50%;
+  bottom: calc(34 * var(--u));
+  translate: -50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(12 * var(--u));
+}
+.rumble-death .toggle {
+  display: flex;
+  align-items: center;
+  gap: calc(12 * var(--u));
+  font-size: calc(30 * var(--u));
+}
+.rumble-death .drain {
+  width: calc(280 * var(--u));
+  height: calc(8 * var(--u));
+  background: rgba(22, 24, 29, 0.75);
+  transform: skewX(-14deg);
+}
+.rumble-death .drain i {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+.rumble-death .swap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(22 * var(--u));
+}
+.rumble-death .filled {
+  display: flex;
+  gap: calc(20 * var(--u));
+}
+.rumble-death .filled .tile {
+  width: calc(248 * var(--u));
+  height: calc(76 * var(--u));
+  flex-direction: row;
+  gap: calc(10 * var(--u));
+}
+.rumble-death .filled .tile svg {
+  width: calc(78 * var(--u));
+  height: calc(28 * var(--u));
+}
+.rumble-death .choices {
+  display: grid;
+  grid-template-columns: repeat(6, calc(150 * var(--u)));
+  gap: calc(10 * var(--u));
+}
+.rumble-death .choices .tile {
+  height: calc(82 * var(--u));
+}
+.rumble-death .choices .tile svg {
+  width: calc(96 * var(--u));
+  height: calc(34 * var(--u));
+}
+.rumble-death .choices .tile .name {
+  font-size: calc(17 * var(--u));
+}
+.rumble-death .choices .tile:disabled {
+  opacity: 0.45;
+}
+
+/* ---------- Match end ---------- */
+.rumble-end .result {
+  position: absolute;
+  left: calc(70 * var(--u));
+  top: calc(70 * var(--u));
+  bottom: calc(60 * var(--u));
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: flex-start;
+}
+.rumble-end h2 {
+  margin: 0;
+  font-size: calc(148 * var(--u));
+  line-height: 0.9;
+  color: var(--accent);
+  -webkit-text-stroke-width: calc(12 * var(--u));
+  transform: skewX(-10deg) rotate(-5deg);
+}
+.rumble-end.defeat h2 {
+  color: var(--rival);
+}
+.rumble-end table {
+  border-collapse: collapse;
+  font-size: calc(32 * var(--u));
+  transform: skewY(-4deg);
+}
+.rumble-end th,
+.rumble-end td {
+  padding: calc(5 * var(--u)) calc(26 * var(--u)) calc(5 * var(--u)) 0;
+  text-align: right;
+}
+.rumble-end th:first-child {
+  text-align: left;
+  font-size: calc(22 * var(--u));
+}
+.rumble-end .you {
+  color: var(--accent);
+}
+.rumble-end .rival {
+  color: var(--rival);
+}
+.rumble-end thead th {
+  font-size: calc(22 * var(--u));
+}
+.rumble-end tbody tr:first-child td {
+  font-size: calc(72 * var(--u));
+  line-height: 1;
+}
+.rumble-end .actions {
+  display: flex;
+  align-items: center;
+  gap: calc(44 * var(--u));
+}
+.rumble-end .wedge {
+  min-width: calc(360 * var(--u));
+  height: calc(76 * var(--u));
+}
+.rumble-end .lobby {
+  font-size: calc(32 * var(--u));
+  transform: skewX(-10deg);
+}
+
+/* ---------- Controls and settings drawer ---------- */
+.rumble-drawer {
+  z-index: 8;
+}
+.rumble-drawer aside {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: calc(780 * var(--u));
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: calc(30 * var(--u)) calc(34 * var(--u)) calc(26 * var(--u)) calc(70 * var(--u));
+  display: flex;
+  flex-direction: column;
+  gap: calc(22 * var(--u));
+  pointer-events: auto;
+  background: rgba(22, 24, 29, 0.95);
+  clip-path: polygon(calc(48 * var(--u)) 0, 100% 0, 100% 100%, 0 100%);
+}
+.rumble-drawer nav {
+  display: flex;
+  align-items: center;
+  gap: calc(14 * var(--u));
+}
+.rumble-drawer nav .tab {
+  height: calc(46 * var(--u));
+  padding: 0 calc(22 * var(--u));
+  font-size: calc(26 * var(--u));
+  outline: calc(2 * var(--u)) solid var(--paper);
+  transform: skewX(-12deg);
+}
+.rumble-drawer nav .tab[aria-selected='true'] {
+  color: var(--ink);
+  background: var(--accent);
+  outline-color: var(--accent);
+}
+.rumble-drawer nav .close {
+  margin-left: auto;
+  font-size: calc(40 * var(--u));
+  width: calc(46 * var(--u));
+}
+.rumble-drawer [data-panel] {
+  flex: 1;
+  min-height: 0;
+}
+.rumble-drawer .diagram {
+  width: 100%;
+  height: 100%;
+}
+.rumble-drawer .diagram text {
+  fill: var(--paper);
+  font: inherit;
+  text-anchor: middle;
+}
+.rumble-drawer .diagram .key rect {
+  fill: none;
+  stroke: rgba(255, 254, 243, 0.34);
+  stroke-width: 2;
+}
+.rumble-drawer .diagram .key text {
+  fill: rgba(255, 254, 243, 0.45);
+  font-size: 17px;
+}
+.rumble-drawer .diagram .key.move rect {
+  stroke: var(--paper);
+}
+.rumble-drawer .diagram .key.move text {
+  fill: var(--paper);
+}
+.rumble-drawer .diagram .key.action rect {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+.rumble-drawer .diagram .key.action text {
+  fill: var(--ink);
+}
+.rumble-drawer .diagram .key .verb {
+  font-size: 12px;
+  letter-spacing: 0.04em;
+}
+.rumble-drawer .diagram .mouse {
+  fill: none;
+  stroke: var(--paper);
+  stroke-width: 3;
+}
+.rumble-drawer .diagram .hot {
+  fill: var(--accent);
+  stroke: var(--ink);
+  stroke-width: 2;
+}
+.rumble-drawer .diagram .leader {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+.rumble-drawer .diagram .callout {
+  font-size: 19px;
+  fill: var(--accent);
+}
+.rumble-drawer .diagram .legend {
+  font-size: 19px;
+  text-anchor: start;
+}
+.rumble-drawer .diagram .ring {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 5;
+}
+.rumble-drawer .sliders {
+  display: grid;
+  grid-template-columns: calc(190 * var(--u)) 1fr calc(96 * var(--u));
+  align-items: center;
+  gap: calc(22 * var(--u)) calc(18 * var(--u));
+  font-size: calc(23 * var(--u));
+}
+.rumble-drawer .sliders output {
+  text-align: right;
+  color: var(--accent);
+}
+.rumble-drawer input[type='range'] {
+  appearance: none;
+  width: 100%;
+  height: calc(10 * var(--u));
+  margin: 0;
+  background: linear-gradient(90deg, var(--accent) var(--fill, 50%), #44474f var(--fill, 50%));
+  transform: skewX(-14deg);
+  cursor: pointer;
+}
+.rumble-drawer input[type='range']::-webkit-slider-thumb {
+  appearance: none;
+  width: calc(15 * var(--u));
+  height: calc(28 * var(--u));
+  background: var(--paper);
+  border: calc(2 * var(--u)) solid var(--ink);
+}
+.rumble-drawer .tiers {
+  grid-column: span 2;
+  display: flex;
+  gap: calc(10 * var(--u));
+}
+.rumble-drawer .tiers button {
+  flex: 1;
+  height: calc(40 * var(--u));
+  outline: calc(2 * var(--u)) solid #6d7079;
+  transform: skewX(-12deg);
+}
+.rumble-drawer .tiers button[aria-pressed='true'] {
+  color: var(--ink);
+  background: var(--accent);
+  outline-color: var(--accent);
+}
+.rumble-drawer .motion {
+  display: flex;
+  align-items: center;
+  gap: calc(12 * var(--u));
+  font-size: calc(21 * var(--u));
+  cursor: pointer;
+}
+.rumble-drawer .motion input {
+  width: calc(22 * var(--u));
+  height: calc(22 * var(--u));
+  accent-color: var(--accent);
+}
+.rumble-drawer .leave {
+  align-self: flex-start;
+  font-size: calc(28 * var(--u));
+  color: var(--rival);
+  transform: skewX(-10deg);
+}
+
+@media (max-aspect-ratio: 1/1) {
+  .rumble-hud {
+    --u: max(0.36px, min(0.085vw, 0.075vh));
+  }
+}
