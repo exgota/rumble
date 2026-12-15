@@ -13,10 +13,11 @@
  *      60/120/144/240 Hz render cadence (plus a direct step() reference run)
  *  (b) downhill slide-hop on the 18% grade beats 1.4x sprint speed
  *  (c) wall-run (roll tilt) + wall jump and perpendicular wall kick impulses
- *  (d) Pathfinder grapple pendulum swing > 18 m with no re-latch while V stays held
+ *  (d) left-arm grapple pendulum swing > 18 m with no re-latch while right mouse stays held, and an
+ *      immediate re-latch after release
  *  (e) Amber Portal exit speed = 1.15x for a player and a rocket
  *  (f) Cybercabs driving; cable car derails on a rail crater
- *  (g) physics-first KOs (HP, wall slam, bay ring-out, debris crush, vehicle crush) end a 1v1 at
+ *  (g) KOs of five causes (elimination, wall slam, bay dunk, airshot, Cybercab crush) end a 1v1 at
  *      5 KOs while destruction persists; rematch restores the pristine city
  *  (h) zero NaN/Inf, tunneling and underworld events across every scenario (also reports
  *      player unstuck recoveries and debris speed-guard activations, which should both stay 0)
@@ -132,8 +133,9 @@ function recordedInput(tick) {
     jump: t % 90 === 40 || t % 90 === 41 || t % 37 === 0,
     fire: phase <= 2 ? t % 50 < 3 : phase === 5,
     grapple: (phase === 3 || phase === 4) && t % 150 >= 10 && t % 150 < 100,
-    quickMelee: t % 211 === 0,
-    quickUtility: t % 331 === 5,
+    // Taps throw C4; the longer hold detonates.
+    breachCharge: t % 211 < 3 || (t % 331 >= 100 && t % 331 < 130),
+    reload: t % 257 === 0,
     selectSlot: t % 600 === 450 ? 'secondary' : t % 600 === 520 ? 'primary' : null,
   });
 }
@@ -144,7 +146,7 @@ const REPLAY_TICKS = CHECKPOINT_INTERVAL * CHECKPOINTS;
 
 async function replayRun(seed, cadenceHz) {
   const sim = await createSim(seed, '1v1', { botsEnabled: true });
-  sim.setLoadout(0, { primary: 'rocket_launcher', secondary: 'portal_projector', melee: 'demo_sledge', utility: 'vortex_core' });
+  sim.setLoadout(0, { primary: 'rocket_launcher', secondary: 'portal_projector' });
   const hashes = [];
   const provider = (tick) => {
     if (tick - 1 > 0 && (tick - 1) % CHECKPOINT_INTERVAL === 0) hashes.push(sim.stateHash());
@@ -321,7 +323,7 @@ async function checkGrapple(seed) {
     maxRadialExcess = 0,
     swingEnd = null;
   const path = [];
-  // Hold V for 4 s total: latch, swing, rope ends, keep holding (no re-latch allowed).
+  // Hold right mouse for 4 s total: latch, swing, rope ends, keep holding (no re-latch allowed).
   for (let tick = 0; tick < 240; tick++) {
     sim.step([input({ yaw: aim.yaw, pitch: aim.pitch, grapple: true, moveForward: 1 })]);
     if (grapple.active && latchedTick < 0) latchedTick = tick;
@@ -340,19 +342,27 @@ async function checkGrapple(seed) {
   const swingAnchor = [...grapple.anchor];
   const travel = grapple.maxHorizontalTravel;
   const latchesWhileHeld = grapple.latchCount;
-  // Release V, wait out the cooldown, press again: re-arm must work.
-  runUntil(sim, 100, () => [input({ yaw: aim.yaw, pitch: aim.pitch })]);
-  // Same body (no teleport): aim at a fresh anchor and press V again.
-  const reaim = aimAt(sim, 0, [-11.7, 20, 16.2]);
+  // Release and press again two ticks later: there is no cooldown.
+  runUntil(sim, 2, () => [input({ yaw: aim.yaw, pitch: aim.pitch })]);
+  // Same body (no teleport): find any facade in reach from wherever the swing ended and press again.
+  let reaim = null;
+  for (let step = 0; step < 24; step++) {
+    const yaw = (step * Math.PI) / 12;
+    for (const pitch of [0.15, 0.35, 0.55, 0.8]) {
+      const direction = [-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)];
+      const hit = sim.field.raycast(eyeOf(sim, 0), direction, 34);
+      if (!reaim && hit && hit.distance > 6) reaim = { yaw, pitch };
+    }
+  }
   runUntil(sim, 20, () => [input({ yaw: reaim.yaw, pitch: reaim.pitch, grapple: true })]);
   const latchesAfterRepress = sim.players[0].mover === mover ? grapple.latchCount : -1;
   absorb(sim);
   sim.dispose();
-  check(seed, 'd', 'Pathfinder grapple swing > 18 m, no re-latch while held', travel > 18 && latchesWhileHeld === 1 && latchesAfterRepress === 2, {
+  check(seed, 'd', 'grapple swing > 18 m, no re-latch while held, instant re-latch', travel > 18 && latchesWhileHeld === 1 && latchesAfterRepress === 2, {
     horizontalTravelM: round(travel, 2),
     peakSpeedMps: round(peakSpeed, 2),
     ropeSec: endedTick >= 0 ? round((endedTick - latchedTick) / 60, 2) : null,
-    latchesWhileVHeld4s: latchesWhileHeld,
+    latchesWhileHeld4s: latchesWhileHeld,
     latchesAfterReleaseAndRepress: latchesAfterRepress,
     swingStart: [startX, round(street(startX, startZ), 2), startZ],
     swingEndPosition: swingEnd?.map((value) => round(value, 2)) ?? null,
@@ -431,7 +441,8 @@ async function checkTraffic(seed) {
   const car = sim.traffic.cableCars.find((candidate) => candidate.trackIndex === 0);
   const craterZ = car.direction > 0 ? car.z + 22 : car.z - 22;
   const craterX = -1.8;
-  sim.combat.launchProjectile('mortar_shell', 0, [craterX, street(craterX, craterZ) + 12, craterZ], [0, -14, 0]);
+  // Set down gently: the shell hops in place and bursts on its fuse.
+  sim.combat.launchProjectile('mortar_shell', 0, [craterX, street(craterX, craterZ) + 0.3, craterZ], [0, 0, 0]);
   sim.drainEvents();
   let railBroken = 0,
     derailEvent = null,
@@ -479,8 +490,8 @@ function destructionMarker(sim) {
 const nonDecreasing = (a, b) => b.voxelsRemoved >= a.voxelsRemoved && b.craters >= a.craters && b.islandsDetached >= a.islandsDetached && b.membersFailed >= a.membersFailed;
 
 function waitForRound(sim) {
-  // KO cam (2.5 s) then both respawn; wait out spawn protection before the next duel.
-  for (let guard = 0; guard < 400 && sim.match.phase !== 'live'; guard++) sim.step([input()]);
+  // Wait out the 2.5 s respawn and then spawn protection before the next duel.
+  for (let guard = 0; guard < 400 && !sim.players.every((player) => player.alive); guard++) sim.step([input()]);
   runUntil(sim, 100, () => [input()]);
 }
 
@@ -494,94 +505,87 @@ function playKoMatch(sim) {
   const markers = [];
   const P = 0,
     RIVAL = 1;
-  const pick = () => {
-    for (const weapon of ['kinetic_rifle', 'structural_winch', 'demo_sledge', 'demo_charges']) sim.pickLoadout(P, weapon);
-  };
-  for (let guard = 0; guard < 300 && sim.match.phase !== 'loadout_pick'; guard++) sim.step([input()]);
-  pick();
-  const pickerSkippedToCountdown = sim.match.phase === 'countdown';
+  for (let guard = 0; guard < 300 && sim.match.phase === 'flythrough_start'; guard++) sim.step([input()]);
+  let pickerSkippedToCountdown = null;
+  if (sim.match.phase === 'loadout_pick') {
+    for (const weapon of ['rocket_launcher', 'kinetic_carbine']) sim.pickLoadout(P, weapon);
+    pickerSkippedToCountdown = sim.match.phase === 'countdown';
+  } else sim.setLoadout(P, { primary: 'rocket_launcher', secondary: 'kinetic_carbine' });
   goLive(sim);
   sim.drainEvents();
+  const kill = (ticks, perTick, count) =>
+    runUntil(sim, ticks, perTick, () => {
+      collectKos(sim, kos);
+      return kos.length >= count;
+    });
+  /** Fire one rocket at the rival's chest, then coast. */
+  const rocketShot = (ticks, count) => {
+    const a = aimAt(sim, P, chestOf(sim, RIVAL));
+    kill(ticks, (i) => [input({ yaw: a.yaw, pitch: a.pitch, fire: i === 0 })], count);
+  };
 
-  // Opening demolition: C4 on a Painted Lady front wall, detonated with K.
+  // Opening demolition: a sticky charge on a Painted Lady front wall, detonated by holding G.
   const c4Z = 31.6;
   sim.placePlayer(P, [7.0, street(7, c4Z) + 0.02, c4Z], -Math.PI / 2);
   sim.placePlayer(RIVAL, [-9.6, street(-9.6, 75) + 0.02, 75], 0);
-  let aim = aimAt(sim, P, [11.6, street(11.6, c4Z) + 2.4, c4Z]);
-  runUntil(sim, 2, (i) => [input({ yaw: aim.yaw, pitch: aim.pitch, quickUtility: i === 0 })]);
-  runUntil(sim, 2, (i) => [input({ yaw: aim.yaw, pitch: aim.pitch, detonate: i === 0 })]);
-  runUntil(sim, 60, () => [input({ yaw: aim.yaw, pitch: aim.pitch })]);
+  const wall = aimAt(sim, P, [11.6, street(11.6, c4Z) + 2.4, c4Z]);
+  runUntil(sim, 70, (i) => [input({ yaw: wall.yaw, pitch: wall.pitch, breachCharge: i === 0 })]);
+  runUntil(sim, 30, () => [input({ yaw: wall.yaw, pitch: wall.pitch, breachCharge: true })]);
+  runUntil(sim, 60, () => [input({ yaw: wall.yaw, pitch: wall.pitch })]);
   collectKos(sim, kos);
   markers.push({ at: 'after_c4', ...destructionMarker(sim) });
 
-  // KO 1: HP depletion with the K-18 carbine.
+  // KO 1: HP depletion with the carbine.
   sim.placePlayer(RIVAL, [-10, street(-10, 56) + 0.02, 56], Math.PI);
   sim.placePlayer(P, [-10, street(-10, 70) + 0.02, 70], 0);
-  runUntil(sim, 360, () => {
-    const a = aimAt(sim, P, chestOf(sim, RIVAL));
-    return [input({ yaw: a.yaw, pitch: a.pitch, fire: true })];
-  }, () => {
-    collectKos(sim, kos);
-    return kos.length >= 1;
-  });
+  runUntil(sim, 40, () => [input({ selectSlot: 'secondary' })]);
+  kill(
+    360,
+    () => {
+      const a = aimAt(sim, P, chestOf(sim, RIVAL));
+      return [input({ yaw: a.yaw, pitch: a.pitch, fire: true })];
+    },
+    1
+  );
   markers.push({ at: 'ko1', ...destructionMarker(sim) });
+  // [M] while down: a new pair, one click each, no confirm button.
+  sim.step([input(), input({ switchLoadout: true })]);
+  const quickSwap = sim.players[RIVAL].pickerOpen && sim.pickLoadout(RIVAL, 'frag_mortar') && sim.pickLoadout(RIVAL, 'thermal_cutter') && !sim.players[RIVAL].pickerOpen;
   waitForRound(sim);
+  runUntil(sim, 30, (i) => [input({ selectSlot: i === 0 ? 'primary' : null })]);
 
-  // KO 2: Breach Sledge into a facade -> ragdoll wall slam.
+  // KO 2: a rocket into the back of a rival already flying at a facade -> wall slam.
   const slamZ = 52.4;
-  sim.placePlayer(RIVAL, [10.9, street(10.9, slamZ) + 0.02, slamZ], Math.PI / 2);
-  sim.placePlayer(P, [9.2, street(9.2, slamZ) + 0.02, slamZ], -Math.PI / 2);
-  runUntil(sim, 120, (i) => {
-    const a = aimAt(sim, P, chestOf(sim, RIVAL));
-    return [input({ yaw: a.yaw, pitch: a.pitch, quickMelee: i % 40 === 1 })];
-  }, () => {
-    collectKos(sim, kos);
-    return kos.length >= 2;
-  });
+  sim.placePlayer(P, [4.4, street(4.4, slamZ) + 0.02, slamZ], -Math.PI / 2);
+  sim.placePlayer(RIVAL, [7.8, street(7.8, slamZ) + 0.9, slamZ], Math.PI / 2, [8, 1, 0]);
+  rocketShot(90, 2);
   markers.push({ at: 'ko2', ...destructionMarker(sim) });
   waitForRound(sim);
 
-  // KO 3: sledge off the Embarcadero promenade into the bay.
+  // KO 3: a rocket knocks the rival off the Embarcadero promenade into the bay.
   sim.placePlayer(RIVAL, [-10, street(-10, -97.2) + 0.02, -97.2], Math.PI);
-  sim.placePlayer(P, [-10, street(-10, -95.5) + 0.02, -95.5], 0);
-  runUntil(sim, 240, (i) => {
-    const a = aimAt(sim, P, chestOf(sim, RIVAL));
-    return [input({ yaw: a.yaw, pitch: a.pitch, quickMelee: i % 40 === 1 })];
-  }, () => {
-    collectKos(sim, kos);
-    return kos.length >= 3;
-  });
+  sim.placePlayer(P, [-10, street(-10, -93) + 0.02, -93], 0);
+  rocketShot(240, 3);
   markers.push({ at: 'ko3', ...destructionMarker(sim) });
   waitForRound(sim);
 
-  // KO 4: Structural Winch rips a ground-floor front wall onto the rival (debris crush).
-  const winchZ = 52.4;
-  sim.placePlayer(RIVAL, [10.6, street(10.6, winchZ) + 0.02, winchZ], Math.PI / 2);
-  sim.placePlayer(P, [-9.6, street(-9.6, winchZ + 3) + 0.02, winchZ + 3], -Math.PI / 2);
-  runUntil(sim, 20, (i) => [input({ selectSlot: i === 0 ? 'secondary' : null, yaw: -Math.PI / 2 })]);
-  const wallPoint = [11.62, street(11.6, winchZ) + 2.6, winchZ];
-  const groundPoint = [-6.5, street(-6.5, winchZ) - 0.05, winchZ];
-  aim = aimAt(sim, P, wallPoint);
-  runUntil(sim, 2, (i) => [input({ yaw: aim.yaw, pitch: aim.pitch, fire: i === 0 })]);
-  runUntil(sim, 40, () => [input({ yaw: aim.yaw, pitch: aim.pitch })]);
-  aim = aimAt(sim, P, groundPoint);
-  runUntil(sim, 2, (i) => [input({ yaw: aim.yaw, pitch: aim.pitch, fire: i === 0 })]);
-  runUntil(sim, 240, () => [input({ yaw: aim.yaw, pitch: aim.pitch })], () => {
-    collectKos(sim, kos);
-    return kos.length >= 4;
-  });
-  markers.push({ at: 'ko4', ...destructionMarker(sim) });
-  // [M] quick switch during the KO cam round break: winch -> gravity sling, zero confirm.
-  let quickSwap = false;
-  for (let guard = 0; guard < 10 && sim.match.phase === 'ko_cam' && !quickSwap; guard++) {
-    sim.step([input({ switchLoadout: guard === 0 })]);
-    if (sim.players[P].pickerOpen) quickSwap = sim.pickLoadout(P, 'gravity_sling');
+  // KO 4: a true mid-air direct hit.
+  sim.placePlayer(P, [-10, street(-10, 70) + 0.02, 70], 0);
+  sim.placePlayer(RIVAL, [-10, street(-10, 58) + 7, 58], Math.PI);
+  runUntil(sim, 15, () => [input()]);
+  {
+    const rival = sim.players[RIVAL].mover;
+    const lead = 12 / WEAPON_TUNING.rocket.speed;
+    const a = aimAt(sim, P, [rival.position[0], rival.position[1] + 0.9 + rival.velocity[1] * lead - 0.5 * APEX_TUNING.gravity * lead * lead, rival.position[2]]);
+    kill(60, (i) => [input({ yaw: a.yaw, pitch: a.pitch, fire: i === 0 })], 4);
   }
+  markers.push({ at: 'ko4', ...destructionMarker(sim) });
   waitForRound(sim);
 
-  // KO 5: Gravity Sling snatches a driving Cybercab and hurls it (vehicle crush).
-  // Wait for a cab driving the Painted Ladies block, stand on its sidewalk with the rival 16 m
-  // downhill, grab the cab, hold until the sling has pulled it to the hold point, then release.
+  // KO 5: the Gravity Sling lifts a driving Cybercab and hurls it.
+  // Wait for a cab driving the Painted Ladies block, stand at the curb (clear of the facades, which
+  // would snag a 3.6 m body) with the rival 10 m downhill, hold until it settles, then release.
+  sim.setLoadout(P, { primary: 'gravity_sling', secondary: 'rocket_launcher' });
   const onBlock = (cab) => cab.mode === 'driving' && cab.position[2] > 0 && cab.position[2] < 56;
   runUntil(sim, 900, () => [input()], () => sim.traffic.cabs.some(onBlock));
   const cab = sim.traffic.cabs.find(onBlock) ?? null;
@@ -589,29 +593,30 @@ function playKoMatch(sim) {
   if (cab) {
     const side = Math.sign(cab.position[0]) || 1;
     const zc = cab.position[2] - 4;
-    sim.placePlayer(P, [side * 9.6, street(side * 9.6, zc) + 0.02, zc], 0);
-    sim.placePlayer(RIVAL, [side * 9.6, street(side * 9.6, zc - 16) + 0.02, zc - 16], Math.PI);
-    runUntil(sim, 2, (i) => [input({ selectSlot: i === 0 ? 'secondary' : null, yaw: 0 })]);
-    let held = 0;
+    sim.placePlayer(P, [side * 7.8, street(side * 7.8, zc) + 0.02, zc], 0);
+    sim.placePlayer(RIVAL, [side * 7.8, street(side * 7.8, zc - 10) + 0.02, zc - 10], Math.PI);
     let settledTicks = 0;
-    runUntil(sim, 300, (i) => {
-      const player = sim.players[P];
-      if (!player.sling && !slingGrab) {
-        // The sling grabs on a trigger press, so pulse fire until the weapon swap finishes.
-        const target = [cab.position[0], cab.position[1] + 0.8, cab.position[2]];
-        const a = aimAt(sim, P, target);
-        return [input({ yaw: a.yaw, pitch: a.pitch, fire: i % 2 === 0 })];
-      }
-      slingGrab = true;
-      held++;
-      const speed = Math.hypot(cab.velocity[0], cab.velocity[1], cab.velocity[2]);
-      settledTicks = speed < 3 ? settledTicks + 1 : 0;
-      const a = aimAt(sim, P, chestOf(sim, RIVAL));
-      return [input({ yaw: a.yaw, pitch: a.pitch, fire: player.sling !== null && settledTicks < 6 })];
-    }, () => {
-      collectKos(sim, kos);
-      return kos.length >= 5 || sim.match.phase === 'match_end';
-    });
+    kill(
+      300,
+      (i) => {
+        const player = sim.players[P];
+        if (!player.sling?.target || player.sling.liftTicks > 0) {
+          if (!slingGrab) {
+            const a = aimAt(sim, P, [cab.position[0], cab.position[1] + 0.8, cab.position[2]]);
+            return [input({ yaw: a.yaw, pitch: a.pitch, fire: i > 20 })];
+          }
+          return [input()];
+        }
+        slingGrab = true;
+        const speed = Math.hypot(cab.velocity[0], cab.velocity[1], cab.velocity[2]);
+        settledTicks = speed < 3 ? settledTicks + 1 : 0;
+        const target = chestOf(sim, RIVAL);
+        const flight = Math.hypot(target[0] - cab.position[0], target[2] - cab.position[2]) / WEAPON_TUNING.sling.classes.cybercab.throwSpeed;
+        const a = aimAt(sim, P, [target[0], target[1] + 0.5 * 9.81 * flight * flight, target[2]]);
+        return [input({ yaw: a.yaw, pitch: a.pitch, fire: settledTicks < 8 })];
+      },
+      5
+    );
   }
   runUntil(sim, 5, () => [input()]);
   collectKos(sim, kos);
@@ -633,21 +638,21 @@ async function checkKoMatch(seed) {
   sim.step([input()]);
   const reset = destructionMarker(sim);
   const pristine = reset.voxelsRemoved === 0 && reset.craters === 0 && sim.fracture.islands.length === 0 && reset.rails === 0 && sim.field.materializedChunkCount === 0;
-  const kitKept = JSON.stringify(sim.players[0].loadout) === JSON.stringify(loadoutBefore);
+  const kitKept = JSON.stringify(sim.players[0].loadout) === JSON.stringify(loadoutBefore) && sim.match.phase === 'countdown';
   absorb(sim);
   const killFeed = hudEnd.killFeed.map((entry) => `${entry.killer}>${entry.victim}:${entry.cause}`);
   sim.dispose();
-  const required = ['carbine', 'wall_slam', 'bay_ringout', 'debris_crush', 'vehicle_crush'];
+  const required = ['ELIMINATION', 'WALL_SLAM', 'BAY_DUNK', 'AIRSHOT', 'CYBERCAB_CRUSH'];
   const allCauses = required.every((cause) => causes.includes(cause));
-  check(seed, 'g', 'physics-first KOs end a 1v1 at 5 KOs; destruction persists; rematch resets clean', ended && allCauses && persistent && pristine && kitKept && killers.every((killer) => killer === 0), {
+  check(seed, 'g', 'KOs of five causes end a 1v1 at 5 KOs; destruction persists; rematch resets clean', ended && allCauses && persistent && pristine && kitKept && quickSwap && pickerSkippedToCountdown && killers.every((killer) => killer === 0), {
     koCauses: causes,
     killers,
     finalScore: hudEnd.scoreSelf + '-' + hudEnd.scoreEnemy,
     winner: hudEnd.winnerLabel,
     destructionPerKo: markers,
     destructionNeverReset: persistent,
-    pickerFourClicksNoConfirm: pickerSkippedToCountdown,
-    quickSwapDuringKoCam: quickSwap,
+    pickerTwoClicksNoConfirm: pickerSkippedToCountdown,
+    quickSwapWhileDown: quickSwap,
     slingGrabbedCab: slingGrab,
     rematchPristine: pristine,
     rematchKitKept: kitKept,

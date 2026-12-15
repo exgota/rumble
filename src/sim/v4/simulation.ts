@@ -1,6 +1,7 @@
 /**
  * Rumble v4 deterministic simulation: multi-block San Francisco micro-voxel destruction, Apex
- * movement, live Cybercab and cable-car traffic, RIVALS 4-slot combat and physics-first KOs.
+ * movement, live Cybercab and cable-car traffic, two-weapon combat with a universal grapple and
+ * C4 charges, physics-first KOs and local duel bots.
  *
  * Fixed 60 Hz step. `advance` accepts any render cadence and an input provider keyed by tick, so
  * a recorded per-tick input stream replays bit-identically at 60, 120, 144 or 240 Hz.
@@ -9,17 +10,20 @@ import R from '@dimforge/rapier3d-compat';
 import {
   DEFAULT_LOADOUT,
   SF_WORLD_BOUNDS,
+  type HitmarkerKind,
   type KoCause,
   type LoadoutSlot,
   type PlayerLoadout,
   type Quat,
   type V4HudState,
+  type V4KoEvent,
   type V4MatchMode,
   type V4WeaponId,
   type Vec3,
 } from '../../shared/v4_protocol.ts';
 import {
   APEX_TUNING,
+  applyKnockback,
   bodyCenter,
   bodyHeight,
   boxOverlapsSolid,
@@ -30,8 +34,20 @@ import {
   type MovementEnvironment,
   type MovementInput,
 } from './apex_movement.ts';
-import { CombatSystem, SLOT_ORDER, WEAPON_RELOAD_SEC, ticksFor, weaponEntry, type CombatHost } from './combat_weapons.ts';
-import { StateHasher, hashUnit3 } from './deterministic_random.ts';
+import { DuelBot } from './botAi.ts';
+import {
+  CombatSystem,
+  HITMARKER_ORDER,
+  SLOT_ORDER,
+  WEAPON_RELOAD_SEC,
+  WEAPON_TUNING,
+  thrownKey,
+  ticksFor,
+  weaponEntry,
+  type CombatHost,
+  type DamageOptions,
+} from './combat_weapons.ts';
+import { StateHasher } from './deterministic_random.ts';
 import { FractureSystem } from './fracture.ts';
 import { GroundPhysics } from './ground_physics.ts';
 import { ColliderRegistry } from './physics_registry.ts';
@@ -47,14 +63,7 @@ import {
   type V4SimEvent,
   type V4Telemetry,
 } from './simulation_types.ts';
-import {
-  BAY_WATER_SURFACE_Y,
-  createCityLayout,
-  flythroughCameraAt,
-  isBayWater,
-  type CityLayout,
-  type SpawnPoint,
-} from './terrain.ts';
+import { BAY_WATER_SURFACE_Y, createCityLayout, flythroughCameraAt, isBayWater, type CityLayout, type SpawnPoint } from './terrain.ts';
 import { CABLE_CAR_DIMENSIONS, CYBERCAB_DIMENSIONS, TrafficSystem, type TrafficEvent } from './traffic_ragdoll.ts';
 import { CraterField, StructureGenerator, VoxelField } from './voxel_field.ts';
 import {
@@ -70,6 +79,7 @@ import {
   lengthVec3,
   lerpVec3,
   normalizeVec3,
+  rayIntersectsBox,
   rotateVec3,
   scaleVec3,
   subtractVec3,
@@ -78,27 +88,36 @@ import {
 
 export const KO_RULES = {
   maxHp: 100,
-  maxShield: 50,
-  shieldRegenDelaySec: 4,
-  shieldRegenPerSec: 15,
+  /** Four shield ticks of ten. */
+  maxShield: 40,
+  shieldRegenDelaySec: 5,
+  shieldRegenPerSec: 10,
   spawnProtectionSec: 1.5,
-  /** Ragdoll impact speed (m/s) into a wall that KOs outright, and into the ground. */
-  wallSlamKoSpeed: 15,
-  groundSlamKoSpeed: 18,
-  /** Ragdoll impacts above this speed chip HP. */
-  slamDamageSpeed: 9,
-  slamDamagePerMps: 7,
-  /** Debris or vehicle speed (m/s) toward a player that crushes. */
-  crushSpeed: 4,
+  /** A launched body hitting a wall this fast (m/s) is out; from `slamChipSpeed` it takes one chip. */
+  slamInstantSpeed: 16,
+  slamChipSpeed: 8,
+  slamChipDamage: 25,
+  /** A facade section or Cybercab closing this fast crushes a pinned player, else hurts and launches. */
+  crushSpeed: 8,
+  crushDamage: 40,
+  crushLaunchSpeed: 10,
+  /** A derailed cable car closing this fast is an instant KO. */
+  cableCarKoSpeed: 12,
+  crushMinSpanM: 2,
   crushMinMassKg: 150,
+  crushRepeatSec: 0.5,
+  /** Heavy bodies pressing down on a grounded player this long pin them. */
   pinMinMassKg: 400,
-  /** Feet this far below the bay surface is a ring-out. */
-  ringOutDepth: 0.3,
+  pinHeldSec: 0.2,
 } as const;
 
 const MAX_EVENTS = 4096;
 const MAX_TICKS_PER_ADVANCE = 12;
 const CONTACT_PREDICTION_DISTANCE_M = 0.05;
+/** How long HUD feedback stays in `hud()` output. */
+const DAMAGE_NUMBER_TICKS = 60;
+const HITMARKER_TICKS = 8;
+const KO_EVENT_TICKS = 150;
 
 export interface V4RosterEntry {
   name: string;
@@ -148,14 +167,25 @@ interface CrushVolume {
   kind: 'island' | 'cybercab' | 'cable_car';
   id: number;
   center: Vec3;
+  previousCenter: Vec3;
   rotation: Quat;
   half: Vec3;
   velocity: Vec3;
   mass: number;
+  /** Longest side. */
+  spanM: number;
+  derailed: boolean;
   creditPlayer: number;
   creditUntilTick: number;
-  creditCause: KoCause;
 }
+
+interface FrameLatch {
+  buttons: Record<ButtonField, boolean>;
+  selectSlot: LoadoutSlot | null;
+  wheelSteps: number;
+}
+
+const emptyKosByCause = (): Record<KoCause, number> => ({ AIRSHOT: 0, WALL_SLAM: 0, FACADE_CRUSH: 0, CYBERCAB_CRUSH: 0, CABLE_CAR: 0, BAY_DUNK: 0, ELIMINATION: 0 });
 
 export class V4Simulation implements CombatHost, MatchHost {
   readonly seed: number;
@@ -173,15 +203,22 @@ export class V4Simulation implements CombatHost, MatchHost {
   readonly combat: CombatSystem;
   readonly match: MatchDirector;
   readonly players: V4PlayerRuntime[] = [];
+  readonly bots = new Map<number, DuelBot>();
   readonly botsEnabled: boolean;
   tick = 0;
   private accumulator = 0;
-  private readonly latch: Record<ButtonField, boolean>[] = [];
+  private readonly latch: FrameLatch[] = [];
   private lastFrameInputs: (V4PlayerInput | undefined)[] = [];
   private readonly events: V4SimEvent[] = [];
   private droppedEvents = 0;
   private nextDamageId = 1;
+  private nextKoId = 1;
   private readonly teleported = new Set<number>();
+  /** Last touch between a player and a heavy body, keyed `player:kind:id`. */
+  private readonly contacts = new Map<string, { tick: number; pressTicks: number }>();
+  /** Player whose movement step is running (their held prop is not a grapple anchor). */
+  private movingPlayer = -1;
+  private cityResetRequested = false;
   readonly trafficEmitter: { tick: number; emit(event: TrafficEvent): void };
   private readonly movementEnvironment: MovementEnvironment;
   readonly telemetryCounters = {
@@ -189,7 +226,7 @@ export class V4Simulation implements CombatHost, MatchHost {
     underworld: 0,
     tunneling: 0,
     unstuck: 0,
-    kosByCause: { rocket: 0, debris_crush: 0, vehicle_crush: 0, wall_slam: 0, bay_ringout: 0, portal_fling: 0, carbine: 0, melee: 0, orbital: 0 } as Record<KoCause, number>,
+    kosByCause: emptyKosByCause(),
     mapResets: 0,
     /** Debris speed-guard activations from maps already reset (see FractureSystem.velocityClamps). */
     debrisSpeedGuardBeforeReset: 0,
@@ -212,9 +249,13 @@ export class V4Simulation implements CombatHost, MatchHost {
     this.movementEnvironment = {
       isSolidVoxel: (ix, iy, iz) => this.field.isSolidVoxel(ix, iy, iz),
       groundHeightAt: (x, z) => this.craters.groundHeightAt(x, z),
-      raycastSolid: (origin, direction, maxDistance) => {
-        const hit = this.combat.raycastWorld(origin, direction, maxDistance, { players: false, bodies: false, water: false });
-        return hit ? { distance: hit.distance, point: hit.point, normal: hit.normal } : null;
+      raycastAnchor: (origin, direction, maxDistance) => {
+        const mover = this.players[this.movingPlayer];
+        const hit = this.combat.raycastWorld(origin, direction, maxDistance, { players: false, water: false, ignoreBody: mover ? this.combat.heldBody(mover) : null });
+        if (!hit || hit.type === 'water') return null;
+        const follow = hit.type === 'body' && hit.collider ? this.combat.grappleFollow(hit.collider, hit.point) : null;
+        if (hit.type === 'body' && !follow) return null;
+        return { distance: hit.distance, point: hit.point, normal: hit.normal, follow };
       },
       isAnchorValid: (point) => this.field.isSolidAt(point[0], point[1], point[2]) || point[1] <= this.craters.groundHeightAt(point[0], point[2]) + 0.05,
     };
@@ -224,7 +265,8 @@ export class V4Simulation implements CombatHost, MatchHost {
     const roster = options.roster ?? defaultRoster(this.mode);
     roster.forEach((entry, index) => {
       this.players.push(this.createPlayer(index, entry));
-      this.latch.push(this.emptyLatch());
+      this.latch.push(this.emptyFrameLatch());
+      if (entry.isBot) this.bots.set(index, new DuelBot(this, index));
     });
     for (const player of this.players) this.placeAtSpawn(player);
     if (options.autoBegin) this.begin();
@@ -252,7 +294,7 @@ export class V4Simulation implements CombatHost, MatchHost {
     this.traffic.spawnInitial();
   }
 
-  /** Restore the pristine city: voxels, craters, rails, islands, traffic. Used on rematch. */
+  /** Restore the pristine city: voxels, craters, rails, islands, traffic. Used on rematch and reset. */
   resetMap() {
     this.telemetryCounters.debrisSpeedGuardBeforeReset += this.fracture.velocityClamps;
     this.eventQueue.free();
@@ -261,13 +303,25 @@ export class V4Simulation implements CombatHost, MatchHost {
     this.craters.reset();
     this.buildPhysics();
     this.combat.reset();
+    this.contacts.clear();
     for (const player of this.players) {
       player.portals = [null, null];
+      player.nextPortal = 0;
       player.sling = null;
       player.winchAnchor = null;
+      player.c4Slots = this.emptyChargeSlots();
     }
+    for (const bot of this.bots.values()) bot.reset();
     this.telemetryCounters.mapResets++;
     this.pushEvent({ kind: 'map_reset', tick: this.tick });
+  }
+
+  /** Solo Sandbox "Reset City": a pristine street and a fresh spawn. */
+  resetCity() {
+    if (this.mode !== 'solo') return false;
+    this.resetMap();
+    for (const player of this.players) this.respawnPlayer(player.index);
+    return true;
   }
 
   /** Release WASM memory. The simulation cannot be used afterwards. */
@@ -276,13 +330,20 @@ export class V4Simulation implements CombatHost, MatchHost {
     this.world.free();
   }
 
-  private emptyLatch() {
+  private emptyFrameLatch(): FrameLatch {
+    return { buttons: this.emptyButtons(), selectSlot: null, wheelSteps: 0 };
+  }
+
+  private emptyButtons() {
     return Object.fromEntries(BUTTON_FIELDS.map((field) => [field, false])) as Record<ButtonField, boolean>;
+  }
+
+  private emptyChargeSlots() {
+    return Array.from({ length: WEAPON_TUNING.breachCharge.slots }, () => ({ chargeId: -1, rechargeTicks: 0 }));
   }
 
   private createPlayer(index: number, entry: V4RosterEntry): V4PlayerRuntime {
     const spawn = this.spawnFor(index, entry.team, 0);
-    const slots = (value: number) => ({ primary: value, secondary: value, melee: value, utility: value });
     const player: V4PlayerRuntime = {
       index,
       name: entry.name,
@@ -299,47 +360,65 @@ export class V4Simulation implements CombatHost, MatchHost {
       respawnTicks: 0,
       spawnProtectionTicks: 0,
       loadout: { ...DEFAULT_LOADOUT },
-      pickedSlots: new Set(),
+      pendingPicks: [],
       pickerOpen: false,
       activeSlot: 'primary',
-      slotSwitchTicks: 0,
-      cooldownTicks: slots(0),
-      cooldownTotalTicks: slots(1),
+      drawTicks: 0,
+      triggerReady: true,
+      cooldownTicks: { primary: 0, secondary: 0 },
+      cooldownTotalTicks: { primary: 1, secondary: 1 },
       ammo: {},
-      reloadTicks: {},
-      idleFireTicks: 0,
-      consecutiveShots: 0,
-      orbitalCharge: 0,
+      reloadTicks: { primary: 0, secondary: 0 },
+      cutter: { heatSec: 0, lockTicks: 0, contactSec: 0 },
+      sling: null,
+      slingDistanceM: WEAPON_TUNING.sling.defaultDistanceM,
+      slingRecoverTicks: 0,
       portals: [null, null],
       nextPortal: 0,
+      portalExpireTick: -1,
+      portalBoostSpent: false,
       winchAnchor: null,
-      sling: null,
+      c4Slots: this.emptyChargeSlots(),
+      c4HoldTicks: 0,
+      c4HoldSpent: false,
       lastDamager: -1,
       lastDamagerTick: -100000,
-      lastDamageCause: 'rocket',
       portalFlingCredit: -1,
       portalFlingUntilTick: -1,
       lastPortalTick: -100000,
       pendingKo: null,
-      held: this.emptyLatch(),
+      held: this.emptyButtons(),
       lastInput: { ...NEUTRAL_INPUT },
       damageEvents: [],
+      hitmarker: null,
       comboTarget: -1,
       comboTotal: 0,
       comboTick: -100000,
+      koEvent: null,
+      shotsFired: 0,
+      shotsHit: 0,
       stats: { kos: 0, deaths: 0, damageDealt: 0, voxelsDestroyed: 0 },
     };
-    this.refreshAmmo(player);
+    for (const slot of SLOT_ORDER) this.refillSlot(player, slot);
     return player;
   }
 
-  private refreshAmmo(player: V4PlayerRuntime) {
-    player.ammo = {};
-    player.reloadTicks = {};
-    for (const slot of SLOT_ORDER) {
-      const clip = weaponEntry(player.loadout[slot]).clipSize;
-      if (clip) player.ammo[slot] = { current: clip, max: clip };
-    }
+  /** Full magazine and no pending cooldown for one slot. */
+  private refillSlot(player: V4PlayerRuntime, slot: LoadoutSlot) {
+    const clip = weaponEntry(player.loadout[slot]).clipSize;
+    if (clip) player.ammo[slot] = { current: clip, max: clip };
+    else delete player.ammo[slot];
+    player.reloadTicks[slot] = 0;
+    player.cooldownTicks[slot] = 0;
+  }
+
+  /** Re-equip the slots whose weapon changed from `previous`. */
+  private reequip(player: V4PlayerRuntime, previous: PlayerLoadout) {
+    const changed = SLOT_ORDER.filter((slot) => previous[slot] !== player.loadout[slot]);
+    if (changed.length === 0) return;
+    for (const slot of changed) this.refillSlot(player, slot);
+    this.combat.releasePlayer(player.index, false);
+    player.triggerReady = false;
   }
 
   private spawnFor(index: number, team: 0 | 1, rotation: number): SpawnPoint {
@@ -373,13 +452,16 @@ export class V4Simulation implements CombatHost, MatchHost {
     player.respawnTicks = 0;
     player.spawnProtectionTicks = ticksFor(KO_RULES.spawnProtectionSec);
     player.pendingKo = null;
+    player.pickerOpen = this.mode === 'solo';
     player.lastDamager = -1;
     player.portalFlingCredit = -1;
     player.portalFlingUntilTick = -1;
-    player.cooldownTicks = { primary: 0, secondary: 0, melee: 0, utility: 0 };
+    player.portalBoostSpent = false;
     player.activeSlot = 'primary';
-    player.slotSwitchTicks = 0;
-    this.refreshAmmo(player);
+    player.drawTicks = 0;
+    player.cutter = { heatSec: 0, lockTicks: 0, contactSec: 0 };
+    player.slingRecoverTicks = 0;
+    for (const slot of SLOT_ORDER) this.refillSlot(player, slot);
     this.placeAtSpawn(player);
   }
 
@@ -389,19 +471,24 @@ export class V4Simulation implements CombatHost, MatchHost {
     this.match.begin();
   }
 
-  pickLoadout(playerIndex: number, weapon: V4WeaponId) {
+  /** One click in the two-weapon picker. Without a slot, the first click fills primary, the second secondary. */
+  pickLoadout(playerIndex: number, weapon: V4WeaponId, slot?: LoadoutSlot) {
     const player = this.players[playerIndex];
-    const before = { ...player.loadout };
-    const ok = this.match.pick(player, weapon);
-    if (ok && (Object.keys(before) as LoadoutSlot[]).some((slot) => before[slot] !== player.loadout[slot])) this.refreshAmmo(player);
-    return ok;
+    const previous = { ...player.loadout };
+    if (!this.match.pick(player, weapon, slot)) return false;
+    this.reequip(player, previous);
+    return true;
   }
 
+  /** Test and tooling hook: equip two different weapons at once. */
   setLoadout(playerIndex: number, loadout: PlayerLoadout) {
+    if (loadout.primary === loadout.secondary) return false;
     const player = this.players[playerIndex];
     player.loadout = { ...loadout };
-    for (const slot of SLOT_ORDER) player.pickedSlots.add(slot);
-    this.refreshAmmo(player);
+    player.pendingPicks = [];
+    this.combat.releasePlayer(playerIndex, false);
+    for (const slot of SLOT_ORDER) this.refillSlot(player, slot);
+    return true;
   }
 
   requestRematch(playerIndex: number) {
@@ -455,15 +542,14 @@ export class V4Simulation implements CombatHost, MatchHost {
     return this.players[a].team !== this.players[b].team;
   }
 
-  creditPlayer(victim: number, attacker: number, cause: KoCause) {
+  creditPlayer(victim: number, attacker: number) {
     if (!this.isEnemy(victim, attacker)) return;
     const player = this.players[victim];
     player.lastDamager = attacker;
     player.lastDamagerTick = this.tick;
-    player.lastDamageCause = cause;
   }
 
-  damagePlayer(victimIndex: number, amount: number, attackerIndex: number, cause: KoCause, source: Vec3, structural = false) {
+  damagePlayer(victimIndex: number, amount: number, attackerIndex: number, cause: KoCause, source: Vec3, options: DamageOptions & { impactSpeedMps?: number } = {}) {
     const victim = this.players[victimIndex];
     if (!victim.alive || amount <= 0 || victim.pendingKo) return;
     const self = attackerIndex === victimIndex;
@@ -471,84 +557,112 @@ export class V4Simulation implements CombatHost, MatchHost {
     if (victim.spawnProtectionTicks > 0 && !self) return;
     if (this.mode !== 'solo' && this.match.phase !== 'live') return;
     const shieldBefore = victim.shield;
-    const absorbed = Math.min(victim.shield, amount);
+    const dealt = Math.min(amount, victim.hp + victim.shield);
+    const absorbed = Math.min(victim.shield, dealt);
     victim.shield -= absorbed;
-    victim.hp = Math.max(0, victim.hp - (amount - absorbed));
+    victim.hp = Math.max(0, victim.hp - (dealt - absorbed));
     victim.lastDamagedTick = this.tick;
     const shieldBroken = shieldBefore > 0 && victim.shield <= 0;
+    const killed = victim.hp <= 0;
+    const hit: HitmarkerKind = killed ? 'ko' : options.airshot ? 'airshot' : shieldBroken ? 'shield_break' : options.critical ? 'head' : 'body';
+    const kind = killed ? 'ko' : shieldBroken ? 'shield_break' : options.structural ? 'structural' : 'hit';
     if (attackerIndex >= 0 && !self) {
-      this.creditPlayer(victimIndex, attackerIndex, cause);
+      this.creditPlayer(victimIndex, attackerIndex);
       const attacker = this.players[attackerIndex];
-      attacker.stats.damageDealt += amount;
-      attacker.orbitalCharge = Math.min(1, attacker.orbitalCharge + amount / 450);
+      attacker.stats.damageDealt += dealt;
+      if (cause === 'ELIMINATION' || cause === 'AIRSHOT') attacker.shotsHit++;
       if (attacker.comboTarget !== victimIndex || this.tick - attacker.comboTick > ticksFor(1.5)) attacker.comboTotal = 0;
       attacker.comboTarget = victimIndex;
-      attacker.comboTotal += amount;
+      attacker.comboTotal += dealt;
       attacker.comboTick = this.tick;
-      this.pushDamage(attacker, {
-        amount,
-        cumulative: attacker.comboTotal,
-        kind: victim.hp <= 0 ? 'ko' : shieldBroken ? 'shield_break' : structural ? 'structural' : 'hit',
-        worldPos: bodyCenter(victim.mover),
-      });
+      this.pushDamage(attacker, { amount: dealt, cumulative: attacker.comboTotal, kind, critical: options.critical ?? false, worldPos: bodyCenter(victim.mover) });
+      this.pushHitmarker(attacker, hit);
     }
     const toSource = subtractVec3(source, victim.mover.position);
     const incoming = Math.hypot(toSource[0], toSource[2]) > 1e-3 ? angleDifference(victim.mover.yaw, Math.atan2(-toSource[0], -toSource[2])) : 0;
-    this.pushDamage(victim, { amount, cumulative: amount, kind: structural ? 'structural' : shieldBroken ? 'shield_break' : 'hit', incomingAngleRad: incoming });
-    this.pushEvent({ kind: 'damage', victim: victimIndex, attacker: attackerIndex, amount, cause, shieldBroken, tick: this.tick });
-    if (victim.hp <= 0) this.queueKo(victim, cause, attackerIndex);
+    this.pushDamage(victim, { amount: dealt, cumulative: dealt, kind, critical: options.critical ?? false, incomingAngleRad: incoming });
+    this.pushEvent({ kind: 'damage', victim: victimIndex, attacker: attackerIndex, amount: dealt, cause, hit, shieldBroken, tick: this.tick });
+    if (killed) this.queueKo(victim, cause, attackerIndex, options.impactSpeedMps ?? 0);
   }
 
-  private pushDamage(player: V4PlayerRuntime, event: { amount: number; cumulative: number; kind: 'hit' | 'structural' | 'shield_break' | 'ko'; worldPos?: Vec3; incomingAngleRad?: number }) {
-    player.damageEvents.push({ id: this.nextDamageId++, ...event, timestampMs: Math.round((this.tick * 1000) / TICKS_PER_SECOND) });
+  private pushDamage(
+    player: V4PlayerRuntime,
+    event: { amount: number; cumulative: number; kind: 'hit' | 'structural' | 'shield_break' | 'ko'; critical: boolean; worldPos?: Vec3; incomingAngleRad?: number }
+  ) {
+    player.damageEvents.push({ id: this.nextDamageId++, ...event, tick: this.tick, timestampMs: Math.round((this.tick * 1000) / TICKS_PER_SECOND) });
     while (player.damageEvents.length > 16) player.damageEvents.shift();
+  }
+
+  /** Keep the strongest hit of the last few ticks. */
+  private pushHitmarker(player: V4PlayerRuntime, kind: HitmarkerKind) {
+    const current = player.hitmarker;
+    if (!current || this.tick - current.tick > HITMARKER_TICKS || HITMARKER_ORDER.indexOf(kind) >= HITMARKER_ORDER.indexOf(current.kind)) player.hitmarker = { kind, tick: this.tick };
   }
 
   /** Decide who scores a physics KO: portal owner, then the body's thrower, then the last hitter. */
   private resolveKiller(victim: V4PlayerRuntime, bodyCredit: number, bodyCreditUntil: number) {
-    if (victim.portalFlingCredit >= 0 && victim.portalFlingUntilTick >= this.tick) return { killer: victim.portalFlingCredit, portal: true };
-    if (bodyCredit >= 0 && bodyCreditUntil >= this.tick && this.isEnemy(bodyCredit, victim.index)) return { killer: bodyCredit, portal: false };
-    if (victim.lastDamager >= 0 && this.tick - victim.lastDamagerTick <= ticksFor(MATCH_RULES.creditWindowSec)) return { killer: victim.lastDamager, portal: false };
-    return { killer: -1, portal: false };
+    if (victim.portalFlingCredit >= 0 && victim.portalFlingUntilTick >= this.tick) return victim.portalFlingCredit;
+    if (bodyCredit >= 0 && bodyCreditUntil >= this.tick && this.isEnemy(bodyCredit, victim.index)) return bodyCredit;
+    if (victim.lastDamager >= 0 && this.tick - victim.lastDamagerTick <= ticksFor(MATCH_RULES.creditWindowSec)) return victim.lastDamager;
+    return -1;
   }
 
-  private queueKo(victim: V4PlayerRuntime, cause: KoCause, killer: number) {
+  private queueKo(victim: V4PlayerRuntime, cause: KoCause, killer: number, impactSpeedMps: number) {
     if (victim.pendingKo || !victim.alive) return;
-    victim.pendingKo = { cause, killer };
+    victim.pendingKo = { cause, killer, impactSpeedMps };
   }
 
-  private physicsKo(victim: V4PlayerRuntime, cause: KoCause, bodyCredit = -1, bodyCreditUntil = -1) {
+  /** An instant KO from the world: goes through any shield. */
+  private physicsKo(victim: V4PlayerRuntime, cause: KoCause, impactSpeedMps = 0, bodyCredit = -1, bodyCreditUntil = -1) {
     if (victim.pendingKo || !victim.alive) return;
-    const { killer, portal } = this.resolveKiller(victim, bodyCredit, bodyCreditUntil);
+    const killer = this.resolveKiller(victim, bodyCredit, bodyCreditUntil);
     victim.hp = 0;
     victim.shield = 0;
-    this.queueKo(victim, portal ? 'portal_fling' : cause, killer);
+    if (killer >= 0) this.pushHitmarker(this.players[killer], 'ko');
+    this.queueKo(victim, cause, killer, impactSpeedMps);
   }
 
   private resolveKos() {
+    let any = false;
     for (const victim of this.players) {
       const pending = victim.pendingKo;
       if (!pending) continue;
+      any = true;
       victim.pendingKo = null;
       victim.alive = false;
       victim.hp = 0;
       victim.stats.deaths++;
       this.combat.releasePlayer(victim.index, false);
+      this.combat.removeChargesOf(victim.index);
       const killer = pending.killer >= 0 && pending.killer !== victim.index ? this.players[pending.killer] : null;
       if (killer) {
         killer.stats.kos++;
-        this.pushDamage(killer, { amount: 0, cumulative: killer.comboTotal, kind: 'ko', worldPos: bodyCenter(victim.mover) });
+        this.pushDamage(killer, { amount: 0, cumulative: killer.comboTotal, kind: 'ko', critical: false, worldPos: bodyCenter(victim.mover) });
       }
       this.telemetryCounters.kosByCause[pending.cause]++;
-      this.pushEvent({ kind: 'ko', victim: victim.index, killer: killer ? killer.index : -1, cause: pending.cause, position: copyVec3(victim.mover.position), tick: this.tick });
+      const koEvent: V4KoEvent = {
+        id: this.nextKoId++,
+        tick: this.tick,
+        cause: pending.cause,
+        killerIndex: killer ? killer.index : -1,
+        victimIndex: victim.index,
+        killer: killer ? killer.name : 'San Francisco',
+        victim: victim.name,
+        impactSpeedMps: pending.impactSpeedMps,
+      };
+      for (const player of this.players) player.koEvent = koEvent;
+      this.pushEvent({ kind: 'ko', victim: victim.index, killer: koEvent.killerIndex, cause: pending.cause, position: copyVec3(victim.mover.position), impactSpeedMps: pending.impactSpeedMps, tick: this.tick });
       this.match.onKo(victim, killer, pending.cause);
     }
+    // Every KO of this tick is scored before a winner is decided.
+    if (any) this.match.settleScores();
   }
 
   // ---------------------------------------------------------------- stepping
   /**
-   * Advance by a render frame. `inputs` is either this frame's held input per player (button taps
-   * between ticks are latched) or a provider returning the recorded input for a given tick.
+   * Advance by a render frame. `inputs` is either this frame's held input per player (button taps,
+   * slot keys and wheel steps between ticks are latched) or a provider returning the recorded input
+   * for a given tick.
    */
   advance(frameSec: number, inputs: readonly (V4PlayerInput | undefined)[] | V4InputProvider) {
     const provider = typeof inputs === 'function' ? inputs : null;
@@ -556,8 +670,11 @@ export class V4Simulation implements CombatHost, MatchHost {
       const frame = inputs as readonly (V4PlayerInput | undefined)[];
       this.lastFrameInputs = [...frame];
       frame.forEach((input, index) => {
-        if (!input || !this.latch[index]) return;
-        for (const field of BUTTON_FIELDS) if (input[field]) this.latch[index][field] = true;
+        const latch = this.latch[index];
+        if (!input || !latch) return;
+        for (const field of BUTTON_FIELDS) if (input[field]) latch.buttons[field] = true;
+        if (input.selectSlot) latch.selectSlot = input.selectSlot;
+        latch.wheelSteps += input.wheelSteps;
       });
     }
     this.accumulator += Math.max(0, frameSec);
@@ -568,11 +685,12 @@ export class V4Simulation implements CombatHost, MatchHost {
       else {
         const latched = this.lastFrameInputs.map((input, index) => {
           if (!input) return input;
-          const merged = { ...input };
-          for (const field of BUTTON_FIELDS) merged[field] = input[field] || this.latch[index][field];
+          const latch = this.latch[index];
+          const merged = { ...input, selectSlot: latch.selectSlot, wheelSteps: latch.wheelSteps };
+          for (const field of BUTTON_FIELDS) merged[field] = input[field] || latch.buttons[field];
           return merged;
         });
-        for (const latch of this.latch) for (const field of BUTTON_FIELDS) latch[field] = false;
+        for (let index = 0; index < this.latch.length; index++) this.latch[index] = this.emptyFrameLatch();
         this.step(latched);
       }
       stepped++;
@@ -600,37 +718,49 @@ export class V4Simulation implements CombatHost, MatchHost {
       if (player.spawnProtectionTicks > 0) player.spawnProtectionTicks--;
     }
 
+    // Bots read the world as it stood at the start of the tick.
+    const resolved = this.players.map((player) => {
+      const bot = this.botsEnabled ? this.bots.get(player.index) : undefined;
+      return bot ? bot.think() : inputs[player.index] ?? NEUTRAL_INPUT;
+    });
+
+    // Everyone moves before anyone shoots, so no player's index changes what a hit does this tick.
+    const actions: { pressed: Record<string, boolean>; active: boolean }[] = [];
     for (const player of this.players) {
-      const raw = player.isBot && this.botsEnabled ? this.botInput(player) : inputs[player.index] ?? NEUTRAL_INPUT;
+      const raw = resolved[player.index];
       const pressed: Record<string, boolean> = {};
-      const released: Record<string, boolean> = {};
       for (const field of BUTTON_FIELDS) {
         pressed[field] = raw[field] && !player.held[field];
-        released[field] = !raw[field] && player.held[field];
         player.held[field] = raw[field];
       }
       player.lastInput = raw;
       if (pressed.switchLoadout) this.match.openQuickSwap(player);
-      if (!player.alive) continue;
+      if (pressed.resetCity && this.mode === 'solo') this.cityResetRequested = true;
       const active = this.match.allowsAction(player);
-      const movement: MovementInput = {
-        moveForward: active ? clamp(raw.moveForward, -1, 1) : 0,
-        moveRight: active ? clamp(raw.moveRight, -1, 1) : 0,
-        yaw: raw.yaw,
-        pitch: clamp(raw.pitch, -1.5, 1.5),
-        jumpHeld: active && raw.jump,
-        jumpPressed: active && pressed.jump,
-        crouchHeld: active && raw.crouch,
-        crouchPressed: active && pressed.crouch,
-        sprintHeld: active && raw.sprint,
-        grappleHeld: active && raw.grapple,
-        grapplePressed: active && pressed.grapple,
-      };
-      if (this.combat.traversePlayerPortal(player)) this.teleported.add(player.index);
-      stepApexMovement(player.mover, movement, this.movementEnvironment, FIXED_STEP_SEC);
-      this.reportMovement(player);
-      this.combat.updatePlayer(player, raw, pressed, released, active);
+      if (player.alive) {
+        const movement: MovementInput = {
+          moveForward: active ? clamp(raw.moveForward, -1, 1) : 0,
+          moveRight: active ? clamp(raw.moveRight, -1, 1) : 0,
+          yaw: raw.yaw,
+          pitch: clamp(raw.pitch, -1.5, 1.5),
+          jumpHeld: active && raw.jump,
+          jumpPressed: active && pressed.jump,
+          crouchHeld: active && raw.crouch,
+          crouchPressed: active && pressed.crouch,
+          sprintHeld: active && raw.sprint,
+          grappleHeld: active && raw.grapple,
+          grapplePressed: active && pressed.grapple,
+        };
+        if (this.combat.traversePlayerPortal(player)) this.teleported.add(player.index);
+        this.movingPlayer = player.index;
+        stepApexMovement(player.mover, movement, this.movementEnvironment, FIXED_STEP_SEC);
+        this.movingPlayer = -1;
+        this.reportMovement(player);
+      }
+      actions.push({ pressed, active });
     }
+    // Runs while down too, so C4 recharge timers keep counting.
+    for (const player of this.players) this.combat.updatePlayer(player, resolved[player.index], actions[player.index].pressed, actions[player.index].active);
 
     this.combat.stepBeforePhysics();
     this.traffic.drive({
@@ -639,6 +769,7 @@ export class V4Simulation implements CombatHost, MatchHost {
       groundHeightAt: (x, z) => this.craters.groundHeightAt(x, z),
       isVoxelSolidAt: (x, y, z) => this.field.isSolidAt(x, y, z),
       isRailSegmentBroken: (railIndex, segmentIndex) => this.fracture.isRailSegmentBroken(railIndex, segmentIndex),
+      railInstigator: (railIndex, segmentIndex) => this.fracture.railInstigator(railIndex, segmentIndex),
       playerPositions: this.players.filter((player) => player.alive).map((player) => player.mover.position),
       emit: (event) => this.pushEvent(event),
     });
@@ -657,13 +788,21 @@ export class V4Simulation implements CombatHost, MatchHost {
     this.resolveKos();
     this.ground.flush();
     this.integrityChecks();
+    if (this.cityResetRequested) {
+      this.cityResetRequested = false;
+      this.resetCity();
+    }
   }
 
   private reportMovement(player: V4PlayerRuntime) {
     const report = player.mover.report;
     const speed = horizontalSpeed(player.mover);
     const emit = (action: Extract<CombatEvent, { kind: 'movement' }>['action']) => this.pushEvent({ kind: 'movement', player: player.index, action, speed, tick: this.tick });
-    if (report.jumped) emit('jump');
+    if (report.jumped) {
+      emit('jump');
+      // A deliberate jump earns the portal exit boost back.
+      player.portalBoostSpent = false;
+    }
     if (report.slideStarted) emit('slide');
     if (report.slideHop) emit('slide_hop');
     if (report.wallrunStarted) emit('wallrun');
@@ -676,18 +815,19 @@ export class V4Simulation implements CombatHost, MatchHost {
     if (report.grappleReleased || report.grappleBroke) emit('grapple_release');
     if (report.landedSpeed > 6) emit('land');
     if (report.unstuck) this.telemetryCounters.unstuck++;
-    // Ragdoll slams: chip on hard hits, KO outright past the slam threshold.
+    // Wall slams after a launch. Landing never hurts.
     for (const impact of report.impacts) {
-      if (!impact.ragdoll || !player.alive) continue;
-      const ground = impact.normal[1] > 0.7;
-      const limit = ground ? KO_RULES.groundSlamKoSpeed : KO_RULES.wallSlamKoSpeed;
-      if (impact.speed >= limit) {
-        this.physicsKo(player, 'wall_slam');
+      if (!impact.launched || impact.normal[1] > 0.7 || !player.alive || player.pendingKo) continue;
+      if (impact.speed >= KO_RULES.slamInstantSpeed) {
+        this.physicsKo(player, 'WALL_SLAM', impact.speed);
         break;
       }
-      if (impact.speed > KO_RULES.slamDamageSpeed) {
-        const { killer } = this.resolveKiller(player, -1, -1);
-        this.damagePlayer(player.index, (impact.speed - KO_RULES.slamDamageSpeed) * KO_RULES.slamDamagePerMps, killer, 'wall_slam', addScaledVec3(player.mover.position, impact.normal, -1), true);
+      if (impact.speed >= KO_RULES.slamChipSpeed && !player.mover.slamChipUsed) {
+        player.mover.slamChipUsed = true;
+        this.damagePlayer(player.index, KO_RULES.slamChipDamage, this.resolveKiller(player, -1, -1), 'WALL_SLAM', addScaledVec3(player.mover.position, impact.normal, -1), {
+          structural: true,
+          impactSpeedMps: impact.speed,
+        });
       }
     }
   }
@@ -695,91 +835,208 @@ export class V4Simulation implements CombatHost, MatchHost {
   private crushVolumes(): CrushVolume[] {
     const volumes: CrushVolume[] = [];
     for (const island of this.fracture.islands) {
-      if (island.settled || island.desc.massKg < KO_RULES.crushMinMassKg) continue;
+      const key = thrownKey('island', island.islandId);
+      if (island.settled || (island.desc.massKg < KO_RULES.crushMinMassKg && !this.combat.thrown.has(key))) continue;
       const half: Vec3 = [(island.desc.dims[0] * 0.2) / 2, (island.desc.dims[1] * 0.2) / 2, (island.desc.dims[2] * 0.2) / 2];
-      volumes.push({ kind: 'island', id: island.islandId, center: island.position, rotation: island.rotation, half, velocity: island.linearVelocity, mass: island.desc.massKg, creditPlayer: island.creditPlayer, creditUntilTick: island.creditUntilTick, creditCause: island.creditCause === 'portal_fling' ? 'portal_fling' : 'debris_crush' });
+      const credited = island.creditPlayer >= 0 && island.creditUntilTick >= this.tick;
+      volumes.push({
+        kind: 'island',
+        id: island.islandId,
+        center: island.position,
+        previousCenter: island.previousPosition,
+        rotation: island.rotation,
+        half,
+        velocity: island.linearVelocity,
+        mass: island.desc.massKg,
+        spanM: Math.max(half[0], half[1], half[2]) * 2,
+        derailed: false,
+        creditPlayer: credited ? island.creditPlayer : island.instigator,
+        creditUntilTick: credited ? island.creditUntilTick : island.instigatorUntilTick,
+      });
     }
     const cabHalfHeight = (CYBERCAB_DIMENSIONS.heightM - CYBERCAB_DIMENSIONS.groundClearanceM) / 2;
+    const cabLift: Vec3 = [0, CYBERCAB_DIMENSIONS.groundClearanceM + cabHalfHeight, 0];
     for (const cab of this.traffic.cabs) {
-      const center = addScaledVec3(cab.position, rotateVec3(cab.rotation, [0, CYBERCAB_DIMENSIONS.groundClearanceM + cabHalfHeight, 0]), 1);
-      volumes.push({ kind: 'cybercab', id: cab.id, center, rotation: cab.rotation, half: [CYBERCAB_DIMENSIONS.widthM / 2, cabHalfHeight, CYBERCAB_DIMENSIONS.lengthM / 2], velocity: cab.velocity, mass: CYBERCAB_DIMENSIONS.massKg, creditPlayer: cab.creditPlayer, creditUntilTick: cab.creditUntilTick, creditCause: cab.creditCause === 'portal_fling' ? 'portal_fling' : 'vehicle_crush' });
+      volumes.push({
+        kind: 'cybercab',
+        id: cab.id,
+        center: addScaledVec3(cab.position, rotateVec3(cab.rotation, cabLift), 1),
+        previousCenter: addScaledVec3(cab.previousPosition, rotateVec3(cab.previousRotation, cabLift), 1),
+        rotation: cab.rotation,
+        half: [CYBERCAB_DIMENSIONS.widthM / 2, cabHalfHeight, CYBERCAB_DIMENSIONS.lengthM / 2],
+        velocity: cab.velocity,
+        mass: CYBERCAB_DIMENSIONS.massKg,
+        spanM: CYBERCAB_DIMENSIONS.lengthM,
+        derailed: false,
+        creditPlayer: cab.creditPlayer,
+        creditUntilTick: cab.creditUntilTick,
+      });
     }
     const carHalfHeight = CABLE_CAR_DIMENSIONS.heightM / 2;
+    const carLift: Vec3 = [0, 0.18 + carHalfHeight, 0];
     for (const car of this.traffic.cableCars) {
-      const center = addScaledVec3(car.position, rotateVec3(car.rotation, [0, 0.18 + carHalfHeight, 0]), 1);
-      volumes.push({ kind: 'cable_car', id: car.index, center, rotation: car.rotation, half: [CABLE_CAR_DIMENSIONS.widthM / 2, carHalfHeight, CABLE_CAR_DIMENSIONS.lengthM / 2], velocity: car.velocity, mass: CABLE_CAR_DIMENSIONS.massKg, creditPlayer: car.creditPlayer, creditUntilTick: car.creditUntilTick, creditCause: 'vehicle_crush' });
+      volumes.push({
+        kind: 'cable_car',
+        id: car.index,
+        center: addScaledVec3(car.position, rotateVec3(car.rotation, carLift), 1),
+        previousCenter: addScaledVec3(car.previousPosition, rotateVec3(car.previousRotation, carLift), 1),
+        rotation: car.rotation,
+        half: [CABLE_CAR_DIMENSIONS.widthM / 2, carHalfHeight, CABLE_CAR_DIMENSIONS.lengthM / 2],
+        velocity: car.velocity,
+        mass: CABLE_CAR_DIMENSIONS.massKg,
+        spanM: CABLE_CAR_DIMENSIONS.lengthM,
+        derailed: car.mode === 'derailed',
+        creditPlayer: car.creditPlayer,
+        creditUntilTick: car.creditUntilTick,
+      });
     }
     return volumes;
   }
 
-  /** Crushes, push-out from moving bodies, bay ring-outs and out-of-world falls. */
+  /** Deepest overlap between a player and a body, as a push direction and distance. */
+  private contactWith(player: V4PlayerRuntime, volume: CrushVolume) {
+    const mover = player.mover;
+    const radius = APEX_TUNING.halfWidth + 0.05;
+    const height = bodyHeight(mover);
+    const reach = Math.max(volume.half[0], volume.half[1], volume.half[2]) * 1.8 + height;
+    const dx = volume.center[0] - mover.position[0],
+      dy = volume.center[1] - mover.position[1],
+      dz = volume.center[2] - mover.position[2];
+    if (dx * dx + dy * dy + dz * dz > reach * reach) return null;
+    const inverse: Quat = [-volume.rotation[0], -volume.rotation[1], -volume.rotation[2], volume.rotation[3]];
+    let depth = 0;
+    let normal: Vec3 = [0, 1, 0];
+    for (const offsetY of [radius, height / 2, height - radius]) {
+      const local = rotateVec3(inverse, subtractVec3([mover.position[0], mover.position[1] + offsetY, mover.position[2]], volume.center));
+      const closest: Vec3 = [clamp(local[0], -volume.half[0], volume.half[0]), clamp(local[1], -volume.half[1], volume.half[1]), clamp(local[2], -volume.half[2], volume.half[2])];
+      const offset = subtractVec3(local, closest);
+      const distance = lengthVec3(offset);
+      let penetration: number;
+      let normalLocal: Vec3;
+      if (distance > 1e-6) {
+        if (distance >= radius) continue;
+        penetration = radius - distance;
+        normalLocal = scaleVec3(offset, 1 / distance);
+      } else {
+        // Sample inside the box: leave through the nearest face.
+        const gaps = [volume.half[0] - Math.abs(local[0]), volume.half[1] - Math.abs(local[1]), volume.half[2] - Math.abs(local[2])];
+        const axis = gaps[0] <= gaps[1] && gaps[0] <= gaps[2] ? 0 : gaps[1] <= gaps[2] ? 1 : 2;
+        normalLocal = [0, 0, 0];
+        normalLocal[axis] = local[axis] >= 0 ? 1 : -1;
+        penetration = gaps[axis] + radius;
+      }
+      if (penetration > depth) {
+        depth = penetration;
+        normal = normalizeVec3(rotateVec3(volume.rotation, normalLocal));
+      }
+    }
+    return depth > 0 ? { depth, normal } : null;
+  }
+
+  /** No room to be shoved: something solid (or the street under a falling slab) is behind. */
+  private isPinned(player: V4PlayerRuntime, normal: Vec3) {
+    const mover = player.mover;
+    if (normal[1] < -0.6) return mover.grounded;
+    const length = Math.hypot(normal[0], normal[2]);
+    if (length < 0.3) return false;
+    const x = mover.position[0] + (normal[0] / length) * 0.6,
+      z = mover.position[2] + (normal[2] / length) * 0.6;
+    const y = mover.position[1];
+    if (this.craters.groundHeightAt(x, z) - y > APEX_TUNING.stepHeight + 0.1) return true;
+    const half = APEX_TUNING.halfWidth;
+    return boxOverlapsSolid(this.movementEnvironment, x - half, y + APEX_TUNING.stepHeight, z - half, x + half, y + bodyHeight(mover), z + half);
+  }
+
+  /** A Gravity Sling projectile meeting a player: swept, so a fast prop cannot skip past. */
+  private thrownHit(player: V4PlayerRuntime, volume: CrushVolume) {
+    const prop = this.combat.thrown.get(thrownKey(volume.kind, volume.id));
+    if (!prop || !this.isEnemy(prop.owner, player.index) || prop.hit.has(player.index)) return false;
+    const mover = player.mover;
+    const speed = lengthVec3(volume.velocity);
+    const toPlayer = normalizeVec3(subtractVec3(bodyCenter(mover), volume.previousCenter));
+    if (dotVec3(volume.velocity, toPlayer) < WEAPON_TUNING.sling.cleanHitSpeed) return false;
+    const radius = clamp(Math.min(volume.half[0], volume.half[2]), 0.2, 1);
+    const min: Vec3 = [mover.position[0] - APEX_TUNING.halfWidth - radius, mover.position[1] - radius, mover.position[2] - APEX_TUNING.halfWidth - radius];
+    const max: Vec3 = [mover.position[0] + APEX_TUNING.halfWidth + radius, mover.position[1] + bodyHeight(mover) + radius, mover.position[2] + APEX_TUNING.halfWidth + radius];
+    const travel = subtractVec3(volume.center, volume.previousCenter);
+    const length = lengthVec3(travel);
+    const swept = length > 1e-6 && rayIntersectsBox(volume.previousCenter, scaleVec3(travel, 1 / length), min, max, length) >= 0;
+    if (!swept && !this.contactWith(player, volume)) return false;
+    prop.hit.add(player.index);
+    const cause: KoCause = prop.propClass === 'cybercab' ? 'CYBERCAB_CRUSH' : prop.propClass === 'slab' ? 'FACADE_CRUSH' : 'ELIMINATION';
+    const flat = normalizeVec3([volume.velocity[0], 0, volume.velocity[2]]);
+    applyKnockback(mover, scaleVec3(normalizeVec3([flat[0], 0.35, flat[2]]), KO_RULES.crushLaunchSpeed));
+    this.creditPlayer(player.index, prop.owner);
+    this.damagePlayer(player.index, WEAPON_TUNING.sling.classes[prop.propClass].damage, prop.owner, cause, volume.previousCenter, { impactSpeedMps: speed });
+    return true;
+  }
+
+  /** Crushes, push-out from moving bodies, bay dunks and out-of-world falls. */
   private physicsKoChecks() {
     const volumes = this.crushVolumes();
-    const radius = APEX_TUNING.halfWidth + 0.05;
+    // Props still in a sling only shove others, and never their carrier; swinging one is not a weapon.
+    const carried = new Map<string, number>();
+    for (const player of this.players) {
+      const target = player.sling?.target;
+      if (!target || player.sling!.liftTicks > 0) continue;
+      if (target.type === 'island') carried.set(thrownKey('island', target.islandId), player.index);
+      else if (target.type === 'cybercab') carried.set(thrownKey('cybercab', target.cabId), player.index);
+    }
     for (const player of this.players) {
       if (!player.alive || player.pendingKo) continue;
       const mover = player.mover;
-      const height = bodyHeight(mover);
-      const samples: Vec3[] = [
-        [mover.position[0], mover.position[1] + radius, mover.position[2]],
-        [mover.position[0], mover.position[1] + height / 2, mover.position[2]],
-        [mover.position[0], mover.position[1] + height - radius, mover.position[2]],
-      ];
       for (const volume of volumes) {
-        const reach = Math.max(volume.half[0], volume.half[1], volume.half[2]) * 1.8 + height;
-        const dx = volume.center[0] - mover.position[0],
-          dy = volume.center[1] - mover.position[1],
-          dz = volume.center[2] - mover.position[2];
-        if (dx * dx + dy * dy + dz * dz > reach * reach) continue;
-        const inverse: Quat = [-volume.rotation[0], -volume.rotation[1], -volume.rotation[2], volume.rotation[3]];
-        let deepest = 0;
-        let pushNormal: Vec3 = [0, 1, 0];
-        for (const sample of samples) {
-          const local = rotateVec3(inverse, subtractVec3(sample, volume.center));
-          const closest: Vec3 = [clamp(local[0], -volume.half[0], volume.half[0]), clamp(local[1], -volume.half[1], volume.half[1]), clamp(local[2], -volume.half[2], volume.half[2])];
-          const offset = subtractVec3(local, closest);
-          const distance = lengthVec3(offset);
-          let penetration: number;
-          let normalLocal: Vec3;
-          if (distance > 1e-6) {
-            if (distance >= radius) continue;
-            penetration = radius - distance;
-            normalLocal = scaleVec3(offset, 1 / distance);
-          } else {
-            // Sample inside the box: leave through the nearest face.
-            const gaps = [volume.half[0] - Math.abs(local[0]), volume.half[1] - Math.abs(local[1]), volume.half[2] - Math.abs(local[2])];
-            const axis = gaps[0] <= gaps[1] && gaps[0] <= gaps[2] ? 0 : gaps[1] <= gaps[2] ? 1 : 2;
-            normalLocal = [0, 0, 0];
-            normalLocal[axis] = local[axis] >= 0 ? 1 : -1;
-            penetration = gaps[axis] + radius;
-          }
-          if (penetration > deepest) {
-            deepest = penetration;
-            pushNormal = normalizeVec3(rotateVec3(volume.rotation, normalLocal));
-          }
-        }
-        if (deepest <= 0) continue;
-        const bodySpeed = lengthVec3(volume.velocity);
-        const toward = bodySpeed > 1e-3 ? dotVec3(volume.velocity, pushNormal) / bodySpeed : 0;
-        const crushing = bodySpeed >= KO_RULES.crushSpeed && toward > 0.3;
-        const pinned = volume.mass >= KO_RULES.pinMinMassKg && volume.velocity[1] < -1.5 && pushNormal[1] < -0.5 && deepest > 0.25;
-        if (crushing || pinned) {
-          this.physicsKo(player, volume.kind === 'island' ? (volume.creditCause === 'portal_fling' ? 'portal_fling' : 'debris_crush') : volume.creditCause === 'portal_fling' ? 'portal_fling' : 'vehicle_crush', volume.creditPlayer, volume.creditUntilTick);
+        const propKey = thrownKey(volume.kind, volume.id);
+        if (carried.get(propKey) === player.index) continue;
+        // The thrower is not shoved by their own prop as it leaves the sling.
+        if (this.combat.thrown.get(propKey)?.owner === player.index) continue;
+        if (this.thrownHit(player, volume)) continue;
+        const contact = this.contactWith(player, volume);
+        if (!contact) continue;
+        const { depth, normal } = contact;
+        const closing = dotVec3(volume.velocity, normal);
+        const harmless = carried.has(propKey) || this.combat.thrown.has(propKey);
+        const key = `${player.index}:${volume.kind}:${volume.id}`;
+        const previous = this.contacts.get(key);
+        const fresh = !previous || this.tick - previous.tick > ticksFor(KO_RULES.crushRepeatSec);
+        const pressing = volume.mass >= KO_RULES.pinMinMassKg && normal[1] < -0.5 && depth > 0.2 && mover.grounded;
+        const pressTicks = pressing ? (previous && this.tick - previous.tick === 1 ? previous.pressTicks : 0) + 1 : 0;
+        this.contacts.set(key, { tick: this.tick, pressTicks });
+        const large = volume.kind !== 'island' || volume.spanM >= KO_RULES.crushMinSpanM;
+        const cause: KoCause = volume.kind === 'island' ? 'FACADE_CRUSH' : volume.kind === 'cybercab' ? 'CYBERCAB_CRUSH' : 'CABLE_CAR';
+        if (!harmless && volume.derailed && closing >= KO_RULES.cableCarKoSpeed) {
+          this.physicsKo(player, 'CABLE_CAR', closing, volume.creditPlayer, volume.creditUntilTick);
           break;
         }
-        // Not a crush: step out of the body and match its motion along the contact normal.
-        mover.position = addScaledVec3(mover.position, pushNormal, Math.min(deepest, 0.5));
-        const into = dotVec3(subtractVec3(mover.velocity, volume.velocity), pushNormal);
-        if (into < 0) mover.velocity = addScaledVec3(mover.velocity, pushNormal, -into);
+        if (!harmless && pressTicks >= ticksFor(KO_RULES.pinHeldSec)) {
+          this.physicsKo(player, cause, Math.max(0, closing), volume.creditPlayer, volume.creditUntilTick);
+          break;
+        }
+        if (!harmless && large && closing >= KO_RULES.crushSpeed && fresh) {
+          if (this.isPinned(player, normal)) {
+            this.physicsKo(player, cause, closing, volume.creditPlayer, volume.creditUntilTick);
+            break;
+          }
+          const away = Math.hypot(normal[0], normal[2]) > 0.3 ? normal : volume.velocity;
+          const flat = normalizeVec3([away[0], 0, away[2]]);
+          applyKnockback(mover, scaleVec3(normalizeVec3([flat[0], 0.35, flat[2]]), KO_RULES.crushLaunchSpeed));
+          this.damagePlayer(player.index, KO_RULES.crushDamage, this.resolveKiller(player, volume.creditPlayer, volume.creditUntilTick), cause, volume.center, { structural: true, impactSpeedMps: closing });
+        }
+        // Step out of the body and match its motion along the contact normal.
+        mover.position = addScaledVec3(mover.position, normal, Math.min(depth, 0.5));
+        const into = dotVec3(subtractVec3(mover.velocity, volume.velocity), normal);
+        if (into < 0) mover.velocity = addScaledVec3(mover.velocity, normal, -into);
       }
       if (player.pendingKo) continue;
       const feet = mover.position;
-      if (isBayWater(feet[0], feet[2]) && feet[1] < BAY_WATER_SURFACE_Y - KO_RULES.ringOutDepth) {
-        this.physicsKo(player, 'bay_ringout');
+      // In the bay once the hips are under the surface.
+      if (isBayWater(feet[0], feet[2]) && feet[1] + bodyHeight(mover) / 2 < BAY_WATER_SURFACE_Y) {
+        this.physicsKo(player, 'BAY_DUNK');
         continue;
       }
-      if (feet[1] < SF_WORLD_BOUNDS.minY || Math.abs(feet[0]) > SF_WORLD_BOUNDS.maxX + 4 || feet[2] < SF_WORLD_BOUNDS.minZ - 4 || feet[2] > SF_WORLD_BOUNDS.maxZ + 4) this.physicsKo(player, 'bay_ringout');
+      if (feet[1] < SF_WORLD_BOUNDS.minY || Math.abs(feet[0]) > SF_WORLD_BOUNDS.maxX + 4 || feet[2] < SF_WORLD_BOUNDS.minZ - 4 || feet[2] > SF_WORLD_BOUNDS.maxZ + 4) this.physicsKo(player, 'BAY_DUNK');
     }
+    if (this.contacts.size > 64) for (const [key, contact] of this.contacts) if (this.tick - contact.tick > ticksFor(KO_RULES.crushRepeatSec)) this.contacts.delete(key);
   }
 
   private regenerate() {
@@ -817,47 +1074,13 @@ export class V4Simulation implements CombatHost, MatchHost {
     this.teleported.clear();
   }
 
-  // ---------------------------------------------------------------- bots
-  /** Deterministic duel bot: close distance, strafe, fire on sight, slide downhill, grapple when far. */
-  private botInput(player: V4PlayerRuntime): V4PlayerInput {
-    const input: V4PlayerInput = { ...NEUTRAL_INPUT, yaw: player.mover.yaw, pitch: 0 };
-    if (!player.alive || this.match.phase !== 'live') return input;
-    let target: V4PlayerRuntime | null = null,
-      best = Infinity;
-    for (const other of this.players) {
-      if (!other.alive || !this.isEnemy(player.index, other.index)) continue;
-      const distance = lengthVec3(subtractVec3(other.mover.position, player.mover.position));
-      if (distance < best) {
-        best = distance;
-        target = other;
-      }
-    }
-    const eye = eyePosition(player.mover);
-    const goal = target ? bodyCenter(target.mover) : ([0, this.craters.groundHeightAt(0, 0) + 1, 0] as Vec3);
-    const offset = subtractVec3(goal, eye);
-    const flat = Math.hypot(offset[0], offset[2]);
-    input.yaw = Math.atan2(-offset[0], -offset[2]);
-    input.pitch = Math.atan2(offset[1], Math.max(0.1, flat));
-    const wobble = hashUnit3(player.index, Math.floor(this.tick / 45), 3, this.seed);
-    input.moveForward = flat > 14 ? 1 : flat > 6 ? 0.4 : -0.3;
-    input.moveRight = wobble < 0.5 ? -0.8 : 0.8;
-    input.sprint = flat > 8;
-    input.jump = hashUnit3(player.index, Math.floor(this.tick / 20), 7, this.seed) > 0.93;
-    input.crouch = player.mover.grounded && horizontalSpeed(player.mover) > 6.5 && hashUnit3(player.index, Math.floor(this.tick / 30), 11, this.seed) > 0.7;
-    if (target && best < 55) {
-      const direction = normalizeVec3(offset);
-      const blocked = this.field.raycast(eye, direction, Math.max(0, lengthVec3(offset) - 0.6));
-      const slot: LoadoutSlot = best < 3 ? 'melee' : 'primary';
-      if (player.activeSlot !== slot) input.selectSlot = slot;
-      input.fire = !blocked && hashUnit3(player.index, this.tick, 13, this.seed) > 0.35;
-      input.quickUtility = !blocked && best < 18 && hashUnit3(player.index, Math.floor(this.tick / 60), 17, this.seed) > 0.97;
-    }
-    return input;
-  }
-
   // ---------------------------------------------------------------- output
   get weatherPhase() {
     return this.match.weatherPhase();
+  }
+
+  private collapseWarnings() {
+    return this.fracture.collapseWarnings().map((warning) => ({ id: warning.memberId, position: copyVec3(warning.position), secondsLeft: Math.max(0, (warning.dropTick - this.tick) / TICKS_PER_SECOND) }));
   }
 
   snapshot(alpha = clamp(this.accumulator / FIXED_STEP_SEC, 0, 1)): V4RenderSnapshot {
@@ -888,6 +1111,7 @@ export class V4Simulation implements CombatHost, MatchHost {
           activeSlot: player.activeSlot,
           activeWeapon: player.loadout[player.activeSlot],
           loadout: { ...player.loadout },
+          leftArmGrappleActive: mover.grapple.active,
           grappleAnchor: mover.grapple.active ? copyVec3(mover.grapple.anchor) : null,
         };
       }),
@@ -926,9 +1150,9 @@ export class V4Simulation implements CombatHost, MatchHost {
       portals: [],
       winchCables: [],
       vortices: [],
-      smokeVolumes: [],
       charges: [],
-      beacons: [],
+      airstrikes: [],
+      collapseWarnings: this.collapseWarnings(),
       craterCount: this.craters.craterCount,
       flythroughCamera: this.match.phase === 'flythrough_start' ? flythroughCameraAt(this.layout, (this.tick - this.match.phaseStartTick + alpha) / TICKS_PER_SECOND) : null,
     };
@@ -942,18 +1166,22 @@ export class V4Simulation implements CombatHost, MatchHost {
     const enemyTeam = player.team === 0 ? 1 : 0;
     const slotCooldownFrac = {} as Record<LoadoutSlot, number>;
     for (const slot of SLOT_ORDER) {
-      const reload = player.reloadTicks[slot] ?? 0;
+      const reload = player.reloadTicks[slot];
       slotCooldownFrac[slot] =
-        reload > 0
-          ? clamp(reload / ticksFor(WEAPON_RELOAD_SEC[player.loadout[slot]] ?? 1.5), 0, 1)
-          : clamp(player.cooldownTicks[slot] / Math.max(1, player.cooldownTotalTicks[slot]), 0, 1);
+        reload > 0 ? clamp(reload / ticksFor(WEAPON_RELOAD_SEC[player.loadout[slot]] ?? 1), 0, 1) : clamp(player.cooldownTicks[slot] / Math.max(1, player.cooldownTotalTicks[slot]), 0, 1);
     }
+    const down = !player.alive && this.match.phase === 'live';
+    const phase = down ? 'ko_cam' : this.match.phase;
+    const charge = WEAPON_TUNING.breachCharge;
+    const cutter = player.cutter;
+    const sling = player.sling;
     const grapple = player.mover.grapple;
-    const phase = this.mode === '2v2' && !player.alive && this.match.phase === 'live' ? 'ko_cam' : this.match.phase;
+    const hitmarker = player.hitmarker;
+    const koEvent = player.koEvent;
     return {
       mode: this.mode,
       phase,
-      phaseTimeLeftSec: phase === 'ko_cam' && this.match.phase === 'live' ? player.respawnTicks / TICKS_PER_SECOND : this.match.phaseTimeLeftSec(),
+      phaseTimeLeftSec: down ? player.respawnTicks / TICKS_PER_SECOND : this.match.phaseTimeLeftSec(),
       matchClockSec: this.match.clockTicks / TICKS_PER_SECOND,
       weatherPhase: this.match.weatherPhase(),
       hp: player.hp,
@@ -963,11 +1191,26 @@ export class V4Simulation implements CombatHost, MatchHost {
       speedMps: horizontalSpeed(player.mover),
       loadout: { ...player.loadout },
       activeSlot: player.activeSlot,
+      activeWeapon: player.loadout[player.activeSlot],
       slotCooldownFrac,
       slotAmmo: Object.fromEntries(Object.entries(player.ammo).map(([slot, ammo]) => [slot, { ...ammo! }])),
-      grappleReadyFrac: clamp(grapple.cooldown / APEX_TUNING.grappleCooldownSec, 0, 1),
-      grappleActive: grapple.active,
-      orbitalChargeFrac: player.orbitalCharge,
+      cutterHeatFrac: clamp(cutter.heatSec / WEAPON_TUNING.cutter.maxHeatSec, 0, 1),
+      cutterOverheated: cutter.lockTicks > 0,
+      slingHoldDistanceM: player.slingDistanceM,
+      slingLiftFrac: sling ? 1 - sling.liftTicks / sling.liftTotalTicks : 0,
+      slingHolding: sling !== null && sling.liftTicks === 0,
+      portalNextEnd: player.nextPortal,
+      leftArmGrappleActive: grapple.active,
+      grappleAnchor: grapple.active ? copyVec3(grapple.anchor) : null,
+      c4ChargesAvailable: this.mode === 'solo' ? charge.slots : player.c4Slots.filter((slot) => slot.chargeId < 0 && slot.rechargeTicks === 0).length,
+      c4Cooldowns: player.c4Slots.map((slot) => slot.rechargeTicks / TICKS_PER_SECOND),
+      c4ArmedPositions: this.combat.charges.filter((candidate) => candidate.owner === player.index && candidate.armed).map((candidate) => copyVec3(candidate.position)),
+      c4DetonateHoldProgress: clamp(player.c4HoldTicks / ticksFor(charge.holdSec), 0, 1),
+      c4Events: this.combat.c4Events.filter((event) => this.tick - event.tick <= TICKS_PER_SECOND),
+      damageNumbers: player.damageEvents.filter((event) => this.tick - event.tick <= DAMAGE_NUMBER_TICKS),
+      hitmarkerKind: hitmarker && this.tick - hitmarker.tick <= HITMARKER_TICKS ? hitmarker.kind : null,
+      koEvent: koEvent && this.tick - koEvent.tick <= KO_EVENT_TICKS ? { ...koEvent } : null,
+      collapseWarning06s: this.collapseWarnings(),
       canQuickSwapLoadout: this.match.canSwap(player),
       scoreSelf: this.match.scores[player.team],
       scoreEnemy: this.match.scores[enemyTeam],
@@ -979,7 +1222,6 @@ export class V4Simulation implements CombatHost, MatchHost {
       fps: render.fps,
       frameMs: render.frameMs,
       backend: render.backend,
-      damageEvents: player.damageEvents.slice(),
       killFeed: this.match.killFeed.slice(),
       visor: { ...player.mover.visor },
     };
@@ -1004,17 +1246,24 @@ export class V4Simulation implements CombatHost, MatchHost {
       hasher.addNumber(player.shield);
       hasher.addBoolean(player.alive);
       hasher.addInteger(player.respawnTicks);
-      hasher.addNumber(player.orbitalCharge);
       hasher.addString(player.activeSlot);
+      hasher.addInteger(player.nextPortal);
+      hasher.addNumber(player.slingDistanceM);
+      hasher.addNumber(player.cutter.heatSec);
       for (const slot of SLOT_ORDER) {
         hasher.addInteger(player.cooldownTicks[slot]);
         hasher.addString(player.loadout[slot]);
         hasher.addInteger(player.ammo[slot]?.current ?? -1);
       }
+      for (const slot of player.c4Slots) {
+        hasher.addInteger(slot.chargeId);
+        hasher.addInteger(slot.rechargeTicks);
+      }
       hasher.addInteger(player.stats.kos);
       hasher.addInteger(player.stats.deaths);
       hasher.addNumber(player.stats.damageDealt);
     }
+    for (const bot of this.bots.values()) bot.hashInto(hasher);
     this.fracture.hashInto(hasher);
     this.traffic.hashInto(hasher);
     this.combat.hashInto(hasher);

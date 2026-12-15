@@ -43,8 +43,8 @@ export const APEX_TUNING = {
   /** Valve air cap 30 u/s. */
   airSpeedCap: 30 * SOURCE_UNIT_M,
   jumpSpeed: 5.9,
-  coyoteTimeSec: 0.12,
-  jumpBufferSec: 0.12,
+  coyoteTimeSec: 0.1,
+  jumpBufferSec: 0.1,
   stepHeight: 0.45,
   halfWidth: 0.3,
   standHeight: 1.8,
@@ -89,8 +89,8 @@ export const APEX_TUNING = {
   superglideWindowTicks: 3,
   superglideSpeed: 11,
   superglideUp: 3.6,
-  /** Pathfinder-style momentum grapple (assumed values; S7 notes only give end-speed thresholds). */
-  grappleRange: 42,
+  /** Left-arm momentum grapple: 35 m reach, hold to swing for up to 2 s, no cooldown, misses cost nothing. */
+  grappleRange: 35,
   grappleMinAnchorDistance: 3,
   grappleReelSpeed: 4.0,
   /** Pull along the rope (m/s^2). Strong enough to lift and drag at Pathfinder pace; S7's 500 u/s end threshold is ~9.5 m/s. */
@@ -99,16 +99,18 @@ export const APEX_TUNING = {
   grappleMaxPullSpeed: 12.0,
   grappleSteerAccel: 4.0,
   grappleMinRope: 3,
-  grappleMaxSec: 3.5,
+  grappleMaxSec: 2.0,
   grappleArrivalDistance: 2.0,
-  grappleReleaseBoost: 2.0,
-  grappleReleaseUp: 1.2,
-  grappleCooldownSec: 1.5,
-  /** Knockback above this delta-v launches the body into ragdoll flight. */
-  ragdollThreshold: 8.5,
-  ragdollMinSec: 0.55,
-  ragdollRecoverSpeed: 2.2,
-  ragdollRecoverSec: 0.4,
+  /**
+   * A push of at least this delta-v is a launch: the body tumbles (visual only, control is never
+   * taken away) and a wall hit inside the slam window can hurt.
+   */
+  launchThreshold: 10,
+  tumbleSec: 0.35,
+  slamWindowSec: 1.0,
+  /** A launched body hitting a wall faster than this bounces back at `wallBounceScale` of its inward speed. */
+  wallBounceMinSpeed: 8,
+  wallBounceScale: 0.5,
   maxSpeed: 40,
   fovBoostMaxDeg: 8,
 } as const;
@@ -134,24 +136,15 @@ export interface MovementInput {
   grapplePressed: boolean;
 }
 
-export const NEUTRAL_MOVEMENT_INPUT: MovementInput = {
-  moveForward: 0,
-  moveRight: 0,
-  yaw: 0,
-  pitch: 0,
-  jumpHeld: false,
-  jumpPressed: false,
-  crouchHeld: false,
-  crouchPressed: false,
-  sprintHeld: false,
-  grappleHeld: false,
-  grapplePressed: false,
-};
-
 export interface SolidRayHit {
   distance: number;
   point: Vec3;
   normal: Vec3;
+}
+
+export interface AnchorRayHit extends SolidRayHit {
+  /** Current world point of an anchor on a moving vehicle or body, or null once it is gone. */
+  follow: (() => Vec3 | null) | null;
 }
 
 /** What the movement controller needs from the world. */
@@ -159,8 +152,8 @@ export interface MovementEnvironment {
   isSolidVoxel(ix: number, iy: number, iz: number): boolean;
   /** Street surface including craters (bay floor beyond the seawall). */
   groundHeightAt(x: number, z: number): number;
-  /** First solid voxel or ground hit along a ray. */
-  raycastSolid(origin: Vec3, direction: Vec3, maxDistance: number): SolidRayHit | null;
+  /** First solid surface or vehicle along a ray, as a grapple anchor. */
+  raycastAnchor(origin: Vec3, direction: Vec3, maxDistance: number): AnchorRayHit | null;
   /** Whether a grapple anchor still has something solid to hold. */
   isAnchorValid(point: Vec3): boolean;
 }
@@ -169,7 +162,8 @@ export interface MovementImpact {
   /** Speed into the surface along its normal (m/s, positive). */
   speed: number;
   normal: Vec3;
-  ragdoll: boolean;
+  /** Inside the slam window that follows a launch. */
+  launched: boolean;
   terrain: boolean;
 }
 
@@ -189,7 +183,6 @@ export interface MovementReport {
   grappleLatched: boolean;
   grappleReleased: boolean;
   grappleBroke: boolean;
-  recovered: boolean;
   unstuck: boolean;
 }
 
@@ -198,11 +191,10 @@ export interface GrappleState {
   anchor: Vec3;
   /** A point just inside the latched surface, checked every tick to detect a destroyed anchor. */
   anchorProbe: Vec3;
+  /** Set for anchors on vehicles and other moving bodies. */
+  follow: (() => Vec3 | null) | null;
   ropeLength: number;
   timer: number;
-  cooldown: number;
-  /** False after the rope ends while V is still held; re-armed only by releasing V. */
-  armed: boolean;
   latchStart: Vec3;
   latchCount: number;
   maxHorizontalTravel: number;
@@ -243,10 +235,14 @@ export interface ApexMover {
   mantleTo: Vec3;
   mantleForward: Vec3;
   mantleEntrySpeed: number;
-  ragdollTimer: number;
-  recoverTimer: number;
-  /** Multiplier for wall-kick and grapple slingshot (Kinetic Pry-Blade buff). */
-  momentumBoostTimer: number;
+  /** Visual tumble after a launch. */
+  tumbleTimer: number;
+  /** Time left in which a wall hit can slam. */
+  slamTimer: number;
+  /** The one-per-launch wall chip has been taken. */
+  slamChipUsed: boolean;
+  /** Seconds continuously clear of ground, walls and mantles (airshot eligibility). */
+  airborneSec: number;
   grapple: GrappleState;
   previousYaw: number;
   previousPitch: number;
@@ -305,17 +301,17 @@ export function createApexMover(position: Vec3, yaw: number): ApexMover {
     mantleTo: [0, 0, 0],
     mantleForward: [0, 0, 0],
     mantleEntrySpeed: 0,
-    ragdollTimer: 0,
-    recoverTimer: 0,
-    momentumBoostTimer: 0,
+    tumbleTimer: 0,
+    slamTimer: 0,
+    slamChipUsed: false,
+    airborneSec: 0,
     grapple: {
       active: false,
       anchor: [0, 0, 0],
       anchorProbe: [0, 0, 0],
+      follow: null,
       ropeLength: 0,
       timer: 0,
-      cooldown: 0,
-      armed: true,
       latchStart: [0, 0, 0],
       latchCount: 0,
       maxHorizontalTravel: 0,
@@ -359,7 +355,6 @@ function emptyReport(): MovementReport {
     grappleLatched: false,
     grappleReleased: false,
     grappleBroke: false,
-    recovered: false,
     unstuck: false,
   };
 }
@@ -371,7 +366,7 @@ function resetReport(report: MovementReport) {
   report.wallrunStarted = report.wallKicked = report.wallJumped = false;
   report.mantleStarted = report.superglided = report.lurched = false;
   report.grappleLatched = report.grappleReleased = report.grappleBroke = false;
-  report.recovered = report.unstuck = false;
+  report.unstuck = false;
 }
 
 export const bodyHeight = (mover: ApexMover) => (mover.crouched || mover.sliding ? T.crouchHeight : T.standHeight);
@@ -438,8 +433,11 @@ function supportHeight(env: MovementEnvironment, mover: ApexMover, maxDrop: numb
   return { height: Math.max(terrain, voxel), terrain: terrain >= voxel };
 }
 
-/** Launch the body (explosions, melee, slung objects). Large hits throw it into ragdoll flight. */
-export function applyKnockback(mover: ApexMover, deltaV: Vec3, allowRagdoll = true) {
+/**
+ * Add a push to the speed already there (explosions, portals, thrown bodies, shield breaks).
+ * A push of `launchThreshold` or more starts the visible tumble and the wall-slam window.
+ */
+export function applyKnockback(mover: ApexMover, deltaV: Vec3) {
   mover.velocity[0] += deltaV[0];
   mover.velocity[1] += deltaV[1];
   mover.velocity[2] += deltaV[2];
@@ -447,25 +445,17 @@ export function applyKnockback(mover: ApexMover, deltaV: Vec3, allowRagdoll = tr
   // No position nudge: knockback lands between movement steps, where a lift could push a head
   // into a ceiling. Upward speed above 0.5 m/s already keeps ground snapping off.
   if (deltaV[1] > 0.5) mover.grounded = false;
-  if (allowRagdoll && magnitude >= T.ragdollThreshold) {
-    mover.state = 'ragdoll';
-    mover.ragdollTimer = Math.max(mover.ragdollTimer, T.ragdollMinSec);
-    mover.recoverTimer = 0;
-    cancelAbilities(mover);
+  if (magnitude >= T.launchThreshold - 1e-6) {
+    // A new hit redirects the flight without extending the flail.
+    if (mover.tumbleTimer <= 0) mover.tumbleTimer = T.tumbleSec;
+    mover.slamTimer = T.slamWindowSec;
+    mover.slamChipUsed = false;
+    mover.wallrunActive = false;
+    mover.mantleActive = false;
+    mover.sliding = false;
     mover.visor.joltY = Math.min(18, mover.visor.joltY + magnitude * 0.6);
   }
   clampSpeed(mover);
-}
-
-function cancelAbilities(mover: ApexMover) {
-  if (mover.grapple.active) {
-    mover.grapple.active = false;
-    mover.grapple.cooldown = T.grappleCooldownSec;
-    mover.grapple.armed = false;
-  }
-  mover.wallrunActive = false;
-  mover.mantleActive = false;
-  mover.sliding = false;
 }
 
 function clampSpeed(mover: ApexMover) {
@@ -485,15 +475,12 @@ export function placeMover(mover: ApexMover, position: Vec3, yaw: number, veloci
   mover.yaw = mover.previousYaw = yaw;
   mover.grounded = false;
   mover.state = 'airborne';
-  mover.ragdollTimer = mover.recoverTimer = 0;
+  mover.tumbleTimer = mover.slamTimer = 0;
   mover.wallrunActive = false;
   mover.mantleActive = false;
   mover.sliding = false;
   mover.crouched = false;
-  if (mover.grapple.active) {
-    mover.grapple.active = false;
-    mover.grapple.armed = false;
-  }
+  if (mover.grapple.active) endGrapple(mover);
 }
 
 /** Advance one fixed tick. Returns the mover's report (reused object). */
@@ -507,10 +494,9 @@ export function stepApexMovement(mover: ApexMover, input: MovementInput, env: Mo
   mover.wallrunCooldown = Math.max(0, mover.wallrunCooldown - dt);
   mover.wallContactTimer = Math.max(0, mover.wallContactTimer - dt);
   mover.wallKickCooldown = Math.max(0, mover.wallKickCooldown - dt);
-  mover.momentumBoostTimer = Math.max(0, mover.momentumBoostTimer - dt);
-  mover.grapple.cooldown = Math.max(0, mover.grapple.cooldown - dt);
+  mover.tumbleTimer = Math.max(0, mover.tumbleTimer - dt);
+  mover.slamTimer = Math.max(0, mover.slamTimer - dt);
   if (input.jumpPressed) mover.jumpBufferTimer = T.jumpBufferSec;
-  if (!input.grappleHeld) mover.grapple.armed = true;
   mover.previousYaw = mover.yaw;
   mover.previousPitch = mover.pitch;
   mover.yaw = input.yaw;
@@ -518,10 +504,13 @@ export function stepApexMovement(mover: ApexMover, input: MovementInput, env: Mo
 
   resolvePenetration(mover, env, report);
 
-  if (mover.state === 'ragdoll') {
-    stepRagdoll(mover, env, dt, report);
-  } else if (mover.mantleActive) {
-    stepMantle(mover, input, env, dt, report);
+  if (mover.mantleActive) {
+    handleGrapple(mover, input, env, report);
+    if (mover.grapple.active) mover.mantleActive = false;
+    if (mover.mantleActive) {
+      stepMantle(mover, input, env, dt, report);
+      mover.airborneSec = 0;
+    } else stepControlled(mover, { ...input, grapplePressed: false }, env, dt, report);
   } else {
     stepControlled(mover, input, env, dt, report);
   }
@@ -580,16 +569,10 @@ function stepControlled(mover: ApexMover, input: MovementInput, env: MovementEnv
   const wish = wishDirection(input, mover.yaw);
   const wishLength = Math.hypot(wish[0], wish[2]);
   const wishUnit: Vec3 = wishLength > 1e-6 ? [wish[0] / wishLength, 0, wish[2] / wishLength] : [0, 0, 0];
-  if (mover.recoverTimer > 0) {
-    mover.recoverTimer = Math.max(0, mover.recoverTimer - dt);
-    if (mover.recoverTimer === 0) report.recovered = true;
-  }
-  const locked = mover.recoverTimer > 0;
-
   handleGrapple(mover, input, env, report);
 
   // Crouch / stand with headroom check.
-  const wantsCrouch = input.crouchHeld && !locked;
+  const wantsCrouch = input.crouchHeld;
   if (!wantsCrouch && (mover.crouched || mover.sliding)) {
     if (!overlapsAt(env, mover, mover.position[0], mover.position[1], mover.position[2], T.standHeight)) {
       mover.crouched = false;
@@ -600,7 +583,7 @@ function stepControlled(mover: ApexMover, input: MovementInput, env: MovementEnv
   }
 
   let jumpedThisTick = false;
-  const canJump = !locked && mover.jumpBufferTimer > 0 && !mover.grapple.active;
+  const canJump = mover.jumpBufferTimer > 0 && !mover.grapple.active;
   if (mover.grounded && mover.grapple.active) {
     // A taut line drags the body along the ground without ground friction.
     mover.jumpedSinceGrounded = false;
@@ -616,11 +599,11 @@ function stepControlled(mover: ApexMover, input: MovementInput, env: MovementEnv
       jumpedThisTick = true;
     } else {
       const speed = Math.hypot(mover.velocity[0], mover.velocity[2]);
-      if (!mover.sliding && input.crouchPressed && speed >= T.slideMinStartSpeed && !locked) {
+      if (!mover.sliding && input.crouchPressed && speed >= T.slideMinStartSpeed) {
         startSlide(mover, report, true);
       }
       if (mover.sliding) slidePhysics(mover, wishUnit, env, dt);
-      else groundMove(mover, input, wish, wishLength, dt, locked);
+      else groundMove(mover, input, wish, wishLength, dt);
     }
   } else {
     if (canJump && mover.coyoteTimer > 0 && !mover.jumpedSinceGrounded) {
@@ -660,6 +643,8 @@ function stepControlled(mover: ApexMover, input: MovementInput, env: MovementEnv
 
   // Ground snapping and landing.
   groundContact(mover, input, env, wasGrounded, jumpedThisTick, report);
+  const clear = !mover.grounded && !mover.wallrunActive && !mover.mantleActive && !blocked.horizontal;
+  mover.airborneSec = clear ? mover.airborneSec + dt : 0;
   resolveState(mover, input);
   if (mover.wallrunActive) mover.stats.wallrunTicks++;
 }
@@ -752,7 +737,7 @@ function slidePhysics(mover: ApexMover, wishUnit: Vec3, env: MovementEnvironment
   if (speed < T.slideExitSpeed) mover.sliding = false;
 }
 
-function groundMove(mover: ApexMover, input: MovementInput, wish: Vec3, wishLength: number, dt: number, locked: boolean) {
+function groundMove(mover: ApexMover, input: MovementInput, wish: Vec3, wishLength: number, dt: number) {
   let vx = mover.velocity[0],
     vz = mover.velocity[2];
   const speed = Math.hypot(vx, vz);
@@ -763,7 +748,7 @@ function groundMove(mover: ApexMover, input: MovementInput, wish: Vec3, wishLeng
     vx *= next / speed;
     vz *= next / speed;
   }
-  if (!locked && wishLength > 1e-6) {
+  if (wishLength > 1e-6) {
     const sprinting = input.sprintHeld && input.moveForward > 0.3 && !mover.crouched;
     const target = (mover.crouched ? T.crouchSpeed : sprinting ? T.sprintSpeed : T.walkSpeed) * Math.min(1, wishLength);
     const ux = wish[0] / wishLength,
@@ -793,7 +778,7 @@ function airMove(
   // Wall-run continuation / start.
   if (mover.wallrunActive) {
     if (stepWallrun(mover, input, env, dt, report)) return;
-  } else if (!mover.grapple.active && mover.recoverTimer <= 0) {
+  } else if (!mover.grapple.active) {
     tryStartWallrun(mover, input, env, report);
     if (mover.wallrunActive) return;
   }
@@ -906,9 +891,8 @@ function stepWallrun(mover: ApexMover, input: MovementInput, env: MovementEnviro
     env.isSolidVoxel(indexX(x - n[0] * reach), indexY(y + 1.3), indexZ(z - n[2] * reach));
   if (mover.jumpBufferTimer > 0 && mover.wallKickCooldown <= 0) {
     // Wall jump: off the wall, up, keeping the run's tangential speed.
-    const boost = mover.momentumBoostTimer > 0 ? 1.25 : 1;
-    mover.velocity[0] += n[0] * T.wallJumpOut * boost;
-    mover.velocity[2] += n[2] * T.wallJumpOut * boost;
+    mover.velocity[0] += n[0] * T.wallJumpOut;
+    mover.velocity[2] += n[2] * T.wallJumpOut;
     mover.velocity[1] = T.wallJumpUp;
     endWallrun(mover);
     mover.jumpBufferTimer = 0;
@@ -939,11 +923,10 @@ function endWallrun(mover: ApexMover) {
 function wallKick(mover: ApexMover, report: MovementReport) {
   const n = mover.wallContactNormal;
   const v = mover.wallContactVelocity;
-  const boost = mover.momentumBoostTimer > 0 ? 1.25 : 1;
   const into = v[0] * n[0] + v[2] * n[2];
   // Reflect the approach velocity off the wall and push out.
-  mover.velocity[0] = (v[0] - 2 * into * n[0]) * 0.95 * boost + n[0] * T.wallKickOut * boost;
-  mover.velocity[2] = (v[2] - 2 * into * n[2]) * 0.95 * boost + n[2] * T.wallKickOut * boost;
+  mover.velocity[0] = (v[0] - 2 * into * n[0]) * 0.95 + n[0] * T.wallKickOut;
+  mover.velocity[2] = (v[2] - 2 * into * n[2]) * 0.95 + n[2] * T.wallKickOut;
   mover.velocity[1] = T.wallKickUp;
   mover.wallContactTimer = 0;
   mover.wallKickCooldown = 0.25;
@@ -1036,33 +1019,21 @@ function stepMantle(mover: ApexMover, input: MovementInput, env: MovementEnviron
 
 function handleGrapple(mover: ApexMover, input: MovementInput, env: MovementEnvironment, report: MovementReport) {
   const grapple = mover.grapple;
-  if (grapple.active) {
-    if (!input.grappleHeld) {
-      // Slingshot release.
-      const boost = mover.momentumBoostTimer > 0 ? 1.25 : 1;
-      const speed = Math.hypot(mover.velocity[0], mover.velocity[1], mover.velocity[2]);
-      if (speed > 1e-3) {
-        const k = (T.grappleReleaseBoost * boost) / speed;
-        mover.velocity[0] += mover.velocity[0] * k;
-        mover.velocity[1] += mover.velocity[1] * k;
-        mover.velocity[2] += mover.velocity[2] * k;
-      }
-      mover.velocity[1] += T.grappleReleaseUp;
-      endGrapple(mover, false);
-      report.grappleReleased = true;
-      return;
-    }
-    return;
+  // Releasing keeps every bit of momentum; no impulse is added or removed.
+  if (grapple.active && !input.grappleHeld) {
+    endGrapple(mover);
+    report.grappleReleased = true;
   }
-  if (!input.grapplePressed || !grapple.armed || grapple.cooldown > 0 || mover.recoverTimer > 0) return;
+  // One attempt per fresh press. A miss costs nothing and there is no cooldown.
+  if (!input.grapplePressed) return;
   const eye = eyePosition(mover);
   const direction = viewDirection(mover.yaw, mover.pitch);
-  const hit = env.raycastSolid(eye, direction, T.grappleRange);
-  grapple.armed = false; // one latch per press: no auto re-latch while V stays held
+  const hit = env.raycastAnchor(eye, direction, T.grappleRange);
   if (!hit || hit.distance < T.grappleMinAnchorDistance) return;
   grapple.active = true;
-  grapple.anchor = hit.point;
+  grapple.anchor = copyVec3(hit.point);
   grapple.anchorProbe = [hit.point[0] - hit.normal[0] * 0.1, hit.point[1] - hit.normal[1] * 0.1, hit.point[2] - hit.normal[2] * 0.1];
+  grapple.follow = hit.follow;
   grapple.ropeLength = hit.distance;
   grapple.timer = 0;
   grapple.latchStart = copyVec3(mover.position);
@@ -1079,16 +1050,21 @@ function handleGrapple(mover: ApexMover, input: MovementInput, env: MovementEnvi
   report.grappleLatched = true;
 }
 
-function endGrapple(mover: ApexMover, broke: boolean) {
+function endGrapple(mover: ApexMover) {
   mover.grapple.active = false;
-  mover.grapple.cooldown = T.grappleCooldownSec;
-  if (broke) mover.grapple.armed = false;
+  mover.grapple.follow = null;
 }
 
 /** Pendulum rope: inextensible constraint plus a modest reel-in pull, not a rigid linear yank. */
 function applyRope(mover: ApexMover, wishUnit: Vec3, env: MovementEnvironment, dt: number, report: MovementReport) {
   const grapple = mover.grapple;
   grapple.timer += dt;
+  let held = true;
+  if (grapple.follow) {
+    const point = grapple.follow();
+    if (point) grapple.anchor = point;
+    else held = false;
+  } else held = env.isAnchorValid(grapple.anchorProbe);
   const attach: Vec3 = [mover.position[0], mover.position[1] + 1.0, mover.position[2]];
   const dx = grapple.anchor[0] - attach[0],
     dy = grapple.anchor[1] - attach[1],
@@ -1096,12 +1072,8 @@ function applyRope(mover: ApexMover, wishUnit: Vec3, env: MovementEnvironment, d
   const distance = Math.hypot(dx, dy, dz);
   const travel = Math.hypot(mover.position[0] - grapple.latchStart[0], mover.position[2] - grapple.latchStart[2]);
   if (travel > grapple.maxHorizontalTravel) grapple.maxHorizontalTravel = travel;
-  if (
-    grapple.timer > T.grappleMaxSec ||
-    distance < T.grappleArrivalDistance ||
-    !env.isAnchorValid(grapple.anchorProbe)
-  ) {
-    endGrapple(mover, true);
+  if (grapple.timer > T.grappleMaxSec || distance < T.grappleArrivalDistance || !held) {
+    endGrapple(mover);
     report.grappleBroke = true;
     return;
   }
@@ -1139,11 +1111,11 @@ interface BlockInfo {
 
 function moveWithCollision(mover: ApexMover, env: MovementEnvironment, dt: number, wasGrounded: boolean, report: MovementReport): BlockInfo {
   const info: BlockInfo = { horizontal: false, normal: [0, 0, 0], approachSpeed: 0, velocityBefore: [0, 0, 0] };
-  const ragdoll = mover.state === 'ragdoll';
+  const launched = mover.slamTimer > 0;
   for (const axis of [0, 2] as const) {
     const delta = mover.velocity[axis] * dt;
     if (delta === 0) continue;
-    const result = sweepHorizontal(mover, env, axis, delta, wasGrounded && !ragdoll);
+    const result = sweepHorizontal(mover, env, axis, delta, wasGrounded && !launched);
     if (result.blocked) {
       const speed = Math.abs(mover.velocity[axis]);
       const normal: Vec3 = axis === 0 ? [-Math.sign(delta), 0, 0] : [0, 0, -Math.sign(delta)];
@@ -1153,12 +1125,9 @@ function moveWithCollision(mover: ApexMover, env: MovementEnvironment, dt: numbe
         info.approachSpeed = speed;
         info.velocityBefore = [mover.velocity[0], 0, mover.velocity[2]];
       }
-      if (speed > 1 && report.impacts.length < 4) report.impacts.push({ speed, normal, ragdoll, terrain: result.terrain });
-      mover.velocity[axis] = ragdoll ? -mover.velocity[axis] * 0.3 : 0;
-      if (ragdoll) {
-        const other = axis === 0 ? 2 : 0;
-        mover.velocity[other] *= 0.8;
-      }
+      if (speed > 1 && report.impacts.length < 4) report.impacts.push({ speed, normal, launched, terrain: result.terrain });
+      // Sideways speed is kept; a launched body rebounds off the wall.
+      mover.velocity[axis] = launched && speed >= T.wallBounceMinSpeed ? -mover.velocity[axis] * T.wallBounceScale : 0;
     }
   }
   const dy = mover.velocity[1] * dt;
@@ -1167,10 +1136,9 @@ function moveWithCollision(mover: ApexMover, env: MovementEnvironment, dt: numbe
     if (blocked) {
       if (dy < 0) {
         const speed = -mover.velocity[1];
-        if (speed > 1 && report.impacts.length < 4) report.impacts.push({ speed, normal: [0, 1, 0], ragdoll, terrain: false });
         report.landedSpeed = Math.max(report.landedSpeed, speed);
-        mover.velocity[1] = ragdoll && speed > 4 ? speed * 0.2 : 0;
-        if (!ragdoll || speed <= 4) mover.grounded = true;
+        mover.velocity[1] = 0;
+        mover.grounded = true;
       } else {
         mover.velocity[1] = 0;
       }
@@ -1272,14 +1240,9 @@ function groundContact(
   let landed = false;
   if (gap < 0) {
     // Below the terrain surface (moved onto a slope or into a rising street): lift to it.
-    if (mover.velocity[1] < 0) {
-      report.landedSpeed = Math.max(report.landedSpeed, -mover.velocity[1]);
-      if (mover.state === 'ragdoll' && -mover.velocity[1] > 1 && report.impacts.length < 4)
-        report.impacts.push({ speed: -mover.velocity[1], normal: [0, 1, 0], ragdoll: true, terrain: true });
-    }
+    if (mover.velocity[1] < 0) report.landedSpeed = Math.max(report.landedSpeed, -mover.velocity[1]);
     mover.position[1] = support;
-    if (mover.state === 'ragdoll' && mover.velocity[1] < -4) mover.velocity[1] = -mover.velocity[1] * 0.2;
-    else if (mover.velocity[1] < 0) mover.velocity[1] = 0;
+    if (mover.velocity[1] < 0) mover.velocity[1] = 0;
     landed = mover.velocity[1] <= 0.5;
   } else if (!rising && !jumped && (gap <= 0.04 || (wasGrounded && gap <= 0.5 && mover.velocity[1] <= 0.1))) {
     // Stay glued to slopes and step down small ledges while running.
@@ -1294,7 +1257,7 @@ function groundContact(
   mover.grounded = landed || (mover.grounded && !rising && !jumped && gap <= 0.04);
   mover.groundedOnTerrain = onTerrain;
   if (mover.grounded) {
-    if (!wasGrounded && mover.state !== 'ragdoll') {
+    if (!wasGrounded) {
       // Landing.
       mover.wallrunActive = false;
       mover.visor.joltY = Math.min(18, mover.visor.joltY + clamp(report.landedSpeed * 1.1, 0, 14));
@@ -1308,20 +1271,20 @@ function groundContact(
       }
       mover.slideHopArmed = false;
     }
-    if (mover.jumpBufferTimer > 0 && !jumped && mover.state !== 'ragdoll' && mover.recoverTimer <= 0 && !wasGrounded) {
+    if (mover.jumpBufferTimer > 0 && !jumped && !wasGrounded) {
       // Buffered jump fires on the landing tick.
       jump(mover, [0, 0, 0], report);
       mover.velocity[1] = T.jumpSpeed;
     }
-  } else if (previouslyGrounded && !jumped && mover.state !== 'ragdoll') {
+  } else if (previouslyGrounded && !jumped) {
     mover.coyoteTimer = T.coyoteTimeSec;
   }
 }
 
 function resolveState(mover: ApexMover, input: MovementInput) {
-  if (mover.state === 'ragdoll') return;
   const speed = Math.hypot(mover.velocity[0], mover.velocity[2]);
-  if (mover.grapple.active) mover.state = 'grappling';
+  if (mover.tumbleTimer > 0) mover.state = 'ragdoll';
+  else if (mover.grapple.active) mover.state = 'grappling';
   else if (mover.wallrunActive) {
     const right = rightFlat(mover.yaw);
     const wallOnRight = mover.wallNormal[0] * right[0] + mover.wallNormal[2] * right[2] < 0;
@@ -1330,32 +1293,6 @@ function resolveState(mover: ApexMover, input: MovementInput) {
   else if (mover.sliding) mover.state = 'sliding';
   else if (input.sprintHeld && input.moveForward > 0.3 && speed > 5) mover.state = 'sprinting';
   else mover.state = 'grounded';
-}
-
-function stepRagdoll(mover: ApexMover, env: MovementEnvironment, dt: number, report: MovementReport) {
-  mover.ragdollTimer = Math.max(0, mover.ragdollTimer - dt);
-  mover.sliding = false;
-  mover.crouched = true;
-  mover.velocity[1] -= T.gravity * dt;
-  mover.velocity[0] *= 1 - 0.02 * dt;
-  mover.velocity[2] *= 1 - 0.02 * dt;
-  const wasGrounded = mover.grounded;
-  moveWithCollision(mover, env, dt, false, report);
-  groundContact(mover, NEUTRAL_MOVEMENT_INPUT, env, wasGrounded, false, report);
-  if (mover.grounded) {
-    // Ground friction while tumbling.
-    const speed = Math.hypot(mover.velocity[0], mover.velocity[2]);
-    if (speed > 0) {
-      const next = Math.max(0, speed - 9 * dt);
-      mover.velocity[0] *= next / speed;
-      mover.velocity[2] *= next / speed;
-    }
-    if (mover.ragdollTimer <= 0 && speed < T.ragdollRecoverSpeed) {
-      mover.state = 'grounded';
-      mover.recoverTimer = T.ragdollRecoverSec;
-      mover.crouched = false;
-    }
-  }
 }
 
 function spring(value: number, velocity: number, target: number, stiffness: number, dt: number) {
@@ -1400,7 +1337,7 @@ function updateEyeHeight(mover: ApexMover) {
   mover.eyeHeight += (target - mover.eyeHeight) * 0.35;
 }
 
-/** Add velocity without ragdoll (movement abilities such as the Pry-Blade lunge). */
+/** Add velocity without a launch (sustained forces such as winch and vortex pulls). */
 export function addVelocity(mover: ApexMover, delta: Vec3) {
   mover.velocity = addScaledVec3(mover.velocity, delta, 1);
   clampSpeed(mover);

@@ -1,9 +1,9 @@
 /**
- * RIVALS-style match flow for Rumble v4.
+ * Match flow for Rumble v4.
  *
- * flythrough_start -> loadout_pick (2 s, 4 slots, zero confirm) -> countdown (3 s, look and swap)
- * -> live -> ko_cam (1v1: 2.5 s, both respawn; 2v2: per-player 3 s respawn while play continues)
- * -> match_end at 5 KOs (1v1) / 8 KOs (2v2) -> rematch: clean map reset, last kits kept.
+ * flythrough_start -> loadout_pick (2 s, any two weapons, zero confirm) -> countdown (3 s, look and
+ * swap) -> live, where a downed player returns after 2.5 s while play continues ([M] changes the
+ * kit) -> match_end at 5 KOs (1v1) / 8 KOs (2v2) -> rematch: clean map reset, kits kept, countdown.
  *
  * Map destruction is never reset between KOs; only `resetMap` on rematch restores the city.
  * The weather phase runs on total simulated time, so it cycles smoothly through every phase.
@@ -12,7 +12,7 @@ import {
   WEAPON_CATALOG,
   type KoCause,
   type LoadoutSlot,
-  type PlayerLoadout,
+  type PvpWeaponId,
   type V4KillFeedEntry,
   type V4MatchMode,
   type V4MatchPhase,
@@ -25,16 +25,14 @@ import { TICKS_PER_SECOND } from './vector_math.ts';
 export const MATCH_RULES = {
   loadoutPickSec: 2,
   countdownSec: 3,
-  koCamSec: 2.5,
-  teamRespawnSec: 3,
-  soloRespawnSec: 1.5,
+  respawnSec: 2.5,
   timeLimitSec: 180,
   koTarget: { solo: 0, '1v1': 5, '2v2': 8 } as Record<V4MatchMode, number>,
   /** Full Control -> Preset A -> Control weather cycle. */
   weatherCycleSec: 240,
   killFeedLength: 6,
-  /** Seconds a hit keeps credit for a later physics KO (ring-out, slam, crush). */
-  creditWindowSec: 6,
+  /** Seconds a hit keeps credit for a later physics KO (bay dunk, slam, crush). */
+  creditWindowSec: 4,
 } as const;
 
 export interface MatchHost {
@@ -61,9 +59,6 @@ export class MatchDirector {
   readonly rematchReady = new Set<number>();
   readonly killFeed: V4KillFeedEntry[] = [];
   private nextFeedId = 1;
-  /** Victim of the KO the 1v1 KO cam is showing. */
-  koCamVictim = -1;
-  koCamKiller = -1;
 
   constructor(
     readonly host: MatchHost,
@@ -96,45 +91,29 @@ export class MatchDirector {
   /** Start overlay click (1v1 DUEL / 2v2 DUEL / SOLO SANDBOX). */
   begin() {
     if (this.phase !== 'flythrough_start') return;
-    if (this.mode === 'solo') {
-      for (const player of this.host.players) player.pickerOpen = true;
-      this.enter('loadout_pick', MATCH_RULES.loadoutPickSec);
-      return;
-    }
     this.openPickers();
     this.enter('loadout_pick', MATCH_RULES.loadoutPickSec);
   }
 
   private openPickers() {
     for (const player of this.host.players) {
-      player.pickedSlots.clear();
+      player.pendingPicks = [];
       player.pickerOpen = !player.isBot;
       if (player.isBot) this.botPick(player);
     }
   }
 
-  /** Deterministic bot kit. */
+  /** Deterministic bot kit: the launcher plus one of the other direct-fire weapons. */
   private botPick(player: V4PlayerRuntime) {
-    const choose = (slot: LoadoutSlot, salt: number) => {
-      const options = WEAPON_CATALOG.filter((entry) => entry.slot === slot && entry.id !== 'orbital_beacon' && entry.id !== 'portal_projector');
-      const index = Math.floor(hashUnit3(player.index, salt, this.matchesPlayed, this.host.seed) * options.length) % options.length;
-      return options[index].id;
-    };
-    player.loadout = {
-      primary: choose('primary', 1) as PlayerLoadout['primary'],
-      secondary: choose('secondary', 2) as PlayerLoadout['secondary'],
-      melee: choose('melee', 3) as PlayerLoadout['melee'],
-      utility: choose('utility', 4) as PlayerLoadout['utility'],
-    };
-    for (const slot of ['primary', 'secondary', 'melee', 'utility'] as const) player.pickedSlots.add(slot);
+    const options: PvpWeaponId[] = ['kinetic_carbine', 'frag_mortar', 'thermal_cutter'];
+    const index = Math.floor(hashUnit3(player.index, 2, this.matchesPlayed, this.host.seed) * options.length) % options.length;
+    player.loadout = { primary: 'rocket_launcher', secondary: options[index] };
   }
 
   /** Whether a player may change kit right now ([M] quick switch, picker, or solo hot-swap). */
   canSwap(player: V4PlayerRuntime) {
     if (this.mode === 'solo') return true;
     if (this.phase === 'loadout_pick' || this.phase === 'countdown') return true;
-    // 1v1 KO cam is a round break: both fighters respawn, so both may switch.
-    if (this.phase === 'ko_cam') return true;
     if (this.phase === 'live') return !player.alive;
     return false;
   }
@@ -142,22 +121,39 @@ export class MatchDirector {
   openQuickSwap(player: V4PlayerRuntime) {
     if (!this.canSwap(player)) return false;
     player.pickerOpen = true;
-    player.pickedSlots.clear();
+    player.pendingPicks = [];
     return true;
   }
 
   /**
-   * Fill one slot from the picker. Clicking a tile equips it and advances in place; there is no
-   * confirm button. Returns false when the item or the moment is not valid.
+   * One click on a weapon tile; it equips at once and there is no confirm button. Without a slot
+   * the first click fills primary and the second secondary (Solo Sandbox: the active slot). Picking
+   * the weapon held in the other slot swaps the two. Returns false when the item or the moment is
+   * not valid.
    */
-  pick(player: V4PlayerRuntime, weapon: V4WeaponId) {
+  pick(player: V4PlayerRuntime, weapon: V4WeaponId, slot?: LoadoutSlot) {
     if (!this.canSwap(player) || (!player.pickerOpen && this.mode !== 'solo')) return false;
     const entry = WEAPON_CATALOG.find((candidate) => candidate.id === weapon);
-    if (!entry) return false;
-    (player.loadout as unknown as Record<LoadoutSlot, V4WeaponId>)[entry.slot] = weapon;
-    player.pickedSlots.add(entry.slot);
-    if (player.pickedSlots.size >= 4) player.pickerOpen = this.mode === 'solo';
-    if (this.phase === 'loadout_pick' && this.host.players.every((other) => other.isBot || other.pickedSlots.size >= 4)) this.enter('countdown', MATCH_RULES.countdownSec);
+    if (!entry || (!entry.pvp && this.mode !== 'solo')) return false;
+    let target = slot;
+    if (!target) {
+      if (this.mode === 'solo') target = player.activeSlot;
+      else {
+        if (player.pendingPicks.includes(weapon)) return false;
+        target = player.pendingPicks.length === 0 ? 'primary' : 'secondary';
+      }
+    }
+    const other: LoadoutSlot = target === 'primary' ? 'secondary' : 'primary';
+    const loadout = { ...player.loadout };
+    if (loadout[other] === weapon) loadout[other] = loadout[target];
+    loadout[target] = weapon;
+    player.loadout = loadout;
+    player.pendingPicks = [...player.pendingPicks.filter((picked) => picked !== weapon), weapon];
+    if (player.pendingPicks.includes(loadout.primary) && player.pendingPicks.includes(loadout.secondary)) {
+      player.pendingPicks = [];
+      player.pickerOpen = this.mode === 'solo';
+      if (this.mode !== 'solo' && this.phase === 'loadout_pick' && this.host.players.every((candidate) => candidate.isBot || !candidate.pickerOpen)) this.enter('countdown', MATCH_RULES.countdownSec);
+    }
     return true;
   }
 
@@ -174,9 +170,7 @@ export class MatchDirector {
 
   /** Movement and weapons are live for this player. */
   allowsAction(player: V4PlayerRuntime) {
-    if (!player.alive) return false;
-    if (this.mode === 'solo') return this.phase === 'live';
-    return this.phase === 'live';
+    return player.alive && this.phase === 'live';
   }
 
   /** Per-tick phase timers. Runs at the start of every tick. */
@@ -207,15 +201,6 @@ export class MatchDirector {
           else this.overtime = true;
         }
         return;
-      case 'ko_cam':
-        if (tick >= this.phaseEndTick) {
-          // 1v1 round restart: both fighters respawn at their spawns; the map stays wrecked.
-          for (const player of this.host.players) this.host.respawnPlayer(player.index);
-          for (const player of this.host.players) player.pickerOpen = false;
-          this.koCamVictim = this.koCamKiller = -1;
-          this.enter('live', null);
-        }
-        return;
       case 'match_end':
         for (const player of this.host.players) if (player.isBot) this.rematchReady.add(player.index);
         if (this.rematchReady.size >= this.host.players.length) this.rematch();
@@ -239,20 +224,19 @@ export class MatchDirector {
     this.rematchReady.clear();
     this.killFeed.length = 0;
     this.matchesPlayed++;
+    // Kits are retained and play goes straight to the countdown.
     for (const player of this.host.players) {
       player.stats = { kos: 0, deaths: 0, damageDealt: 0, voxelsDestroyed: 0 };
+      player.shotsFired = 0;
+      player.shotsHit = 0;
+      player.koEvent = null;
+      player.pendingPicks = [];
       this.host.respawnPlayer(player.index);
     }
-    // Last kit stays equipped; the picker is shown pre-filled and closes on its own.
-    for (const player of this.host.players) {
-      player.pickedSlots.clear();
-      player.pickerOpen = !player.isBot;
-      if (player.isBot) for (const slot of ['primary', 'secondary', 'melee', 'utility'] as const) player.pickedSlots.add(slot);
-    }
-    this.enter('loadout_pick', MATCH_RULES.loadoutPickSec);
+    this.enter('countdown', MATCH_RULES.countdownSec);
   }
 
-  /** Called by the simulation when a player is KO'd. `killer` is -1 for the environment. */
+  /** Called by the simulation for each KO of a tick. `killer` is null for the environment. */
   onKo(victim: V4PlayerRuntime, killer: V4PlayerRuntime | null, cause: KoCause) {
     const tick = this.host.tick;
     this.killFeed.push({
@@ -263,26 +247,21 @@ export class MatchDirector {
       timestampMs: Math.round((tick * 1000) / TICKS_PER_SECOND),
     });
     while (this.killFeed.length > MATCH_RULES.killFeedLength) this.killFeed.shift();
-    if (this.mode === 'solo') {
-      victim.respawnTicks = ticks(MATCH_RULES.soloRespawnSec);
-      return;
-    }
-    if (this.phase !== 'live') return;
+    victim.respawnTicks = ticks(MATCH_RULES.respawnSec);
+    victim.pickerOpen = this.mode === 'solo';
+    if (this.mode === 'solo' || this.phase !== 'live') return;
     // Self KOs and environment KOs score for the other team.
     const scoringTeam = killer && killer.team !== victim.team ? killer.team : victim.team === 0 ? 1 : 0;
     this.scores[scoringTeam]++;
-    if (this.overtime || this.scores[scoringTeam] >= this.koTarget) {
-      this.finish(scoringTeam);
-      return;
-    }
-    if (this.mode === '1v1') {
-      this.koCamVictim = victim.index;
-      this.koCamKiller = killer ? killer.index : -1;
-      victim.pickerOpen = false;
-      this.enter('ko_cam', MATCH_RULES.koCamSec);
-    } else {
-      victim.respawnTicks = ticks(MATCH_RULES.teamRespawnSec);
-    }
+  }
+
+  /** Decide the match once every KO of the tick has been scored. A tie at the target goes to overtime. */
+  settleScores() {
+    if (this.mode === 'solo' || this.phase !== 'live') return;
+    const [first, second] = this.scores;
+    const reached = Math.max(first, second) >= this.koTarget;
+    if ((reached || this.overtime) && first !== second) this.finish(first > second ? 0 : 1);
+    else if (reached) this.overtime = true;
   }
 
   hashInto(hasher: StateHasher) {

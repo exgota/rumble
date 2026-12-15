@@ -48,6 +48,8 @@ export const CABLE_CAR_BELL_PARTIALS_HZ: readonly [number, number, number] = [76
 /** California Street cable speed, 9.5 mph. */
 export const CABLE_SPEED_MPS = 4.25;
 const CAB_CRUISE_SPEED = 9;
+/** How long whoever broke the rails keeps credit for the derailed car. */
+const DERAIL_CREDIT_TICKS = 300;
 const CAB_ACCEL = 3;
 const CAB_BRAKE = 7.5;
 const CAB_TARGET_COUNTS = [4, 2, 2];
@@ -68,6 +70,8 @@ export interface TrafficEnvironment {
   groundHeightAt(x: number, z: number): number;
   isVoxelSolidAt(x: number, y: number, z: number): boolean;
   isRailSegmentBroken(railIndex: number, segmentIndex: number): boolean;
+  /** Player who broke a rail segment, or -1. */
+  railInstigator(railIndex: number, segmentIndex: number): number;
   /** Feet positions of living players (cabs brake for them, cable cars ring at them). */
   playerPositions: readonly Vec3[];
   emit(event: TrafficEvent): void;
@@ -130,7 +134,6 @@ export interface Cybercab extends Pose {
   collider: R.Collider;
   creditPlayer: number;
   creditUntilTick: number;
-  creditCause: 'vehicle_crush' | 'portal_fling';
   lastBrakeReason: string;
 }
 
@@ -272,7 +275,6 @@ export class TrafficSystem {
       velocity: [0, 0, 0],
       creditPlayer: -1,
       creditUntilTick: 0,
-      creditCause: 'vehicle_crush',
       lastBrakeReason: 'none',
     };
     this.registry.set(collider.handle, { type: 'cybercab', index: cab.id });
@@ -555,13 +557,14 @@ export class TrafficSystem {
     env.emit({ kind: 'cable_car_bell', carIndex: car.index, position: copyVec3(car.position), partialsHz: CABLE_CAR_BELL_PARTIALS_HZ, reason, tick: env.tick });
   }
 
-  private leadingTruckBroken(car: CableCar, env: TrafficEnvironment) {
+  /** Null while the rails under the leading truck are whole, else whoever broke one (-1 when nobody). */
+  private brokenTruckInstigator(car: CableCar, env: TrafficEnvironment): number | null {
     const lead = car.z + car.direction * (CABLE_CAR_DIMENSIONS.lengthM / 2 - 1);
     for (const offset of [-0.5, 0, 0.5]) {
       const segment = Math.floor((lead + offset - TRACK_MIN_Z) / RAIL_SEGMENT_LENGTH_M);
-      for (const rail of [car.trackIndex * 2, car.trackIndex * 2 + 1]) if (env.isRailSegmentBroken(rail, segment)) return true;
+      for (const rail of [car.trackIndex * 2, car.trackIndex * 2 + 1]) if (env.isRailSegmentBroken(rail, segment)) return env.railInstigator(rail, segment);
     }
-    return false;
+    return null;
   }
 
   private driveCableCar(car: CableCar, env: TrafficEnvironment) {
@@ -575,8 +578,13 @@ export class TrafficSystem {
       }
     }
     if (car.mode === 'running') {
-      if (this.leadingTruckBroken(car, env)) {
+      const breaker = this.brokenTruckInstigator(car, env);
+      if (breaker !== null) {
         this.derail(car, 'broken_rail', [0, 0, 0], env);
+        if (breaker >= 0) {
+          car.creditPlayer = breaker;
+          car.creditUntilTick = env.tick + DERAIL_CREDIT_TICKS;
+        }
         return;
       }
       let blocked = false;

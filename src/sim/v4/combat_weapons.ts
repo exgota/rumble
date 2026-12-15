@@ -1,29 +1,38 @@
 /**
- * RIVALS 4-slot weapons for Rumble v4: all 13 WEAPON_CATALOG items, shared explosion and world
- * ray queries, Amber Portal traversal (1.15x exit speed), Gravity Sling, Structural Winch,
- * Debris Vortex, Remote C4, carvable Volumetric Smoke and the charge-gated Orbital Rod.
+ * Weapons and combat for Rumble v4: the six PvP weapons (Rocket Launcher, Carbine, Thermal Cutter,
+ * Frag Mortar, Gravity Sling, Portal Ring), the Solo Sandbox toys (Deep Bore, Faultline, Winch,
+ * Vortex, Overhead Strike) and the two sticky C4 breach charges. Shared explosion and world ray
+ * queries live here too.
  *
+ * Every shot goes exactly where the center mark points: no spread, aim mode or movement penalty.
  * Everything runs inside the fixed 60 Hz tick and iterates entities in a stable order, so the
  * combat state is part of the deterministic replay hash.
  */
 import R from '@dimforge/rapier3d-compat';
 import {
+  VOXEL_SIZE_M,
+  VoxelMat,
   WEAPON_CATALOG,
+  type HitmarkerKind,
   type KoCause,
   type LoadoutSlot,
+  type V4C4Event,
+  type V4C4EventKind,
   type V4MatchMode,
   type V4WeaponId,
   type Vec3,
 } from '../../shared/v4_protocol.ts';
-import { APEX_TUNING, addVelocity, applyKnockback, bodyCenter, bodyHeight, boxOverlapsSolid, eyePosition, placeMover } from './apex_movement.ts';
-import { hashUnit3, type StateHasher } from './deterministic_random.ts';
+import { APEX_TUNING, addVelocity, applyKnockback, bodyCenter, bodyHeight, boxOverlapsSolid, eyePosition, placeMover, type MovementEnvironment } from './apex_movement.ts';
+import type { StateHasher } from './deterministic_random.ts';
 import type { FractureCause, FractureSystem, VoxelIsland } from './fracture.ts';
 import { QUERY_DYNAMIC_GROUPS, type ColliderOwner, type ColliderRegistry } from './physics_registry.ts';
 import type {
+  C4Charge,
+  ChargeMount,
   CombatEvent,
-  PlantedCharge,
   PortalEnd,
   ProjectileKind,
+  PropClass,
   SlingTarget,
   V4PlayerInput,
   V4PlayerRuntime,
@@ -40,7 +49,7 @@ import {
   type TrafficEvent,
   type TrafficSystem,
 } from './traffic_ragdoll.ts';
-import { voxelMinX, voxelMinY, voxelMinZ, type CraterField, type VoxelField } from './voxel_field.ts';
+import { voxelCenterX, voxelCenterY, voxelCenterZ, voxelIndexX, voxelIndexY, voxelIndexZ, voxelMinX, voxelMinY, voxelMinZ, type CraterField, type VoxelField } from './voxel_field.ts';
 import {
   FIXED_STEP_SEC,
   TICKS_PER_SECOND,
@@ -64,61 +73,99 @@ import {
 } from './vector_math.ts';
 
 export const WEAPON_TUNING = {
-  rocket: { speed: 42, radius: 3.2, strength: 3.0, damage: 62, knockback: 15, lift: 3.5, selfDamageScale: 0.3, lifetimeSec: 4, reloadSec: 1.6 },
-  carbine: { damage: 14, range: 140, spreadRad: 0.011, chipRadius: 0.2, chipStrength: 1.3, knockback: 1.1, reloadSec: 1.8 },
-  cutter: { range: 8, radius: 0.24, strength: 2.6, depthM: 1.0, damage: 8 },
-  mortar: { speed: 27, loftRad: 0.32, gravity: 15.24, radius: 4.2, strength: 4.2, damage: 78, knockback: 17, lift: 5, lifetimeSec: 8, reloadSec: 2.2 },
-  portal: { range: 60, radius: 1.1, exitScale: 1.15, reentryCooldownSec: 0.35, creditSec: 4 },
-  sling: { range: 32, holdDistance: 4.5, throwSpeed: 46, maxHoldSec: 4, holdGain: 9, maxHoldSpeed: 30, creditSec: 5 },
+  rocket: {
+    speed: 40,
+    craterRadius: 1.6,
+    strength: 3.0,
+    blastRadius: 4,
+    splashDamage: 85,
+    knockback: 14,
+    selfDamageMax: 20,
+    /** Grounded direct hit: heavy damage and launch, but not a KO against 140 effective HP. */
+    directDamage: 115,
+    directKnockback: 14,
+    lifetimeSec: 4,
+    reloadShellSec: 0.65,
+  },
+  /** Seconds continuously clear of ground, walls and mantles before a direct hit is an airshot KO. */
+  airshot: { minAirborneSec: 0.2 },
+  carbine: { bodyDamage: 28, headDamage: 40, headHeightM: 0.32, range: 140, shieldBreakShove: 5, reloadSec: 1.35 },
+  cutter: { range: 9, damage: 20, pulseSec: 0.08, cutRadius: 0.13, depthM: 0.4, strength: 3.5, maxHeatSec: 1.6, coolLockSec: 1.2 },
+  mortar: {
+    speed: 24,
+    gravity: 15.24,
+    restitution: 0.45,
+    tangentialKeep: 0.7,
+    fuseSec: 0.55,
+    craterRadius: 2.0,
+    strength: 4.2,
+    blastRadius: 5,
+    splashDamage: 100,
+    knockback: 14,
+    directDamage: 140,
+    lifetimeSec: 8,
+    reloadSec: 1.65,
+  },
+  portal: { range: 40, halfExtent: 1.5, exitScale: 1.15, reentryCooldownSec: 0.35, lifetimeSec: 12, creditSec: 4 },
+  sling: {
+    range: 14,
+    minDistanceM: 2,
+    maxDistanceM: 8,
+    defaultDistanceM: 4,
+    distanceStepM: 0.5,
+    pavingLiftSec: 0.5,
+    recoverSec: 0.45,
+    /** Speed toward the target needed for a clean hit; slower contact only shoves. */
+    cleanHitSpeed: 12,
+    holdGain: 9,
+    maxHoldSpeed: 30,
+    creditSec: 4,
+    thrownSec: 3,
+    slabMassKg: 150,
+    maxLiftMassKg: 12000,
+    classes: {
+      sign: { liftSec: 0.15, throwSpeed: 32, damage: 75 },
+      slab: { liftSec: 0.3, throwSpeed: 26, damage: 110 },
+      cybercab: { liftSec: 0.55, throwSpeed: 20, damage: 140 },
+    },
+  },
+  breachCharge: {
+    slots: 2,
+    sandboxMaxDeployed: 24,
+    throwSpeed: 18,
+    gravity: 9.81,
+    armSec: 0.6,
+    holdSec: 0.35,
+    rechargeSec: 12,
+    craterRadius: 1.2,
+    strength: 5.5,
+    blastRadius: 3,
+    damage: 110,
+    knockback: 14,
+    selfDamageScale: 0.5,
+    postRadius: 1.2,
+    tabRadius: 0.25,
+    flightSec: 6,
+  },
+  deepBore: { speed: 40, depthM: 3, boreRadius: 0.35, craterRadius: 2.4, strength: 4.5, blastRadius: 4, damage: 100, knockback: 14, lifetimeSec: 4 },
+  faultline: { speed: 40, spreadRad: 0.1, craterRadius: 1.4, strength: 3.5, blastRadius: 3, damage: 60, knockback: 10, lifetimeSec: 4 },
   winch: { range: 40, stiffness: 6e4, maxForce: 6e5, lifetimeSec: 8, restFraction: 0.55, maxDeltaVPerTick: 1.5 },
-  sledge: { range: 2.6, damage: 45, knockback: 17, lift: 5.5, carveRadius: 0.95, carveStrength: 2.4, coneCos: 0.8 },
-  blade: { range: 3.2, damage: 30, knockback: 9.5, lift: 3, lunge: 6, boostSec: 3, carveRadius: 0.5, carveStrength: 1.6, coneCos: 0.8 },
   vortex: { range: 25, radius: 10, pullSec: 2.0, pullSpeed: 9, swirlSpeed: 6, flingSpeed: 26, flingLift: 6, damage: 15, maxRubble: 8 },
-  charges: { range: 6, max: 3, radius: 2.7, strength: 5.5, damage: 90, knockback: 18, lift: 5, memberRadius: 2.2 },
-  smoke: { range: 20, gridDim: 16, cellSizeM: 0.75, growSec: 1.5, lifeSec: 14, recoverPerSec: 0.25 },
-  orbital: { range: 90, delaySec: 1.5, columnRadius: 3.2, beamRadius: 2.0, damage: 120, knockback: 22, blastRadius: 4.6, soloChargeSec: 8 },
+  airstrike: { range: 90, delaySec: 1.5, columnRadius: 3.2, beamRadius: 2.0, damage: 120, knockback: 22, blastRadius: 4.6 },
 } as const;
-
-/** Maps a damage source onto the KoCause vocabulary of the protocol. */
-const KO_CAUSE_BY_WEAPON: Record<V4WeaponId, KoCause> = {
-  rocket_launcher: 'rocket',
-  frag_mortar: 'rocket',
-  demo_charges: 'rocket',
-  kinetic_rifle: 'carbine',
-  thermal_cutter: 'carbine',
-  demo_sledge: 'melee',
-  grapple_blade: 'melee',
-  orbital_beacon: 'orbital',
-  vortex_core: 'debris_crush',
-  gravity_sling: 'debris_crush',
-  structural_winch: 'debris_crush',
-  portal_projector: 'portal_fling',
-  smoke_canister: 'carbine',
-};
-
-const FRACTURE_CAUSE_BY_WEAPON: Partial<Record<V4WeaponId, FractureCause>> = {
-  rocket_launcher: 'rocket',
-  frag_mortar: 'mortar',
-  kinetic_rifle: 'carbine',
-  thermal_cutter: 'cutter',
-  demo_sledge: 'sledge',
-  grapple_blade: 'blade',
-  demo_charges: 'charge',
-  orbital_beacon: 'orbital',
-  vortex_core: 'vortex',
-};
 
 const CATALOG_BY_ID = new Map(WEAPON_CATALOG.map((entry) => [entry.id, entry]));
 export const weaponEntry = (id: V4WeaponId) => CATALOG_BY_ID.get(id)!;
-export const SLOT_ORDER: readonly LoadoutSlot[] = ['primary', 'secondary', 'melee', 'utility'];
-const AUTOMATIC: ReadonlySet<V4WeaponId> = new Set<V4WeaponId>(['kinetic_rifle', 'thermal_cutter', 'rocket_launcher']);
+export const SLOT_ORDER: readonly LoadoutSlot[] = ['primary', 'secondary'];
+/** Seconds to reload: a whole magazine, except the launcher which loads one rocket at a time. */
 export const WEAPON_RELOAD_SEC: Partial<Record<V4WeaponId, number>> = {
-  rocket_launcher: WEAPON_TUNING.rocket.reloadSec,
-  kinetic_rifle: WEAPON_TUNING.carbine.reloadSec,
+  rocket_launcher: WEAPON_TUNING.rocket.reloadShellSec,
+  kinetic_carbine: WEAPON_TUNING.carbine.reloadSec,
   frag_mortar: WEAPON_TUNING.mortar.reloadSec,
 };
-const SLOT_SWITCH_TICKS = 15;
+export const DRAW_SEC = 0.22;
 const DUMMY_MASS_KG = 70;
+const WOOD_AND_GLASS: ReadonlySet<number> = new Set<number>([VoxelMat.WoodTrim, VoxelMat.WoodStud, VoxelMat.WoodPlank, VoxelMat.GlassDark, VoxelMat.GlassWarmLit, VoxelMat.TransamericaGlass]);
 
 /** Seconds to ticks (rounded up, at least one). */
 export const ticksFor = (seconds: number) => Math.max(1, Math.ceil(seconds * TICKS_PER_SECOND - 1e-9));
@@ -128,6 +175,8 @@ export interface Projectile {
   kind: ProjectileKind;
   weapon: V4WeaponId;
   owner: number;
+  /** Enemy whose portal turned this shot around, else -1. */
+  redirectedBy: number;
   position: Vec3;
   previousPosition: Vec3;
   velocity: Vec3;
@@ -135,6 +184,18 @@ export interface Projectile {
   spawnTick: number;
   expireTick: number;
   lastPortalTick: number;
+  portalBoostSpent: boolean;
+  /** Mortar shells: tick of the burst, set by the first bounce. */
+  fuseTick: number;
+}
+
+/** A prop in flight from the Gravity Sling. */
+export interface ThrownProp {
+  owner: number;
+  propClass: PropClass;
+  untilTick: number;
+  /** Players already hit by this throw. */
+  hit: Set<number>;
 }
 
 interface WinchCable {
@@ -160,18 +221,7 @@ interface Vortex {
   players: number[];
 }
 
-interface SmokeVolume {
-  id: number;
-  owner: number;
-  center: Vec3;
-  startTick: number;
-  /** Shape (0..1) per cell at full growth. */
-  shape: Float32Array;
-  /** Remaining fraction per cell after carving (recovers slowly). */
-  intact: Float32Array;
-}
-
-interface OrbitalBeacon {
+interface Airstrike {
   id: number;
   owner: number;
   position: Vec3;
@@ -193,9 +243,19 @@ export interface WorldRayHit {
 
 export interface RayQueryOptions {
   ignorePlayer?: number;
+  /** Also skip this player's teammates. */
+  ignoreAlliesOf?: number;
   players?: boolean;
   bodies?: boolean;
   water?: boolean;
+  /** Skip one dynamic body (the prop a grappling player is carrying). */
+  ignoreBody?: R.RigidBody | null;
+}
+
+export interface DamageOptions {
+  structural?: boolean;
+  critical?: boolean;
+  airshot?: boolean;
 }
 
 /** What weapons need from the simulation. */
@@ -215,20 +275,22 @@ export interface CombatHost {
   markGroundDirty(x: number, z: number, radius: number): void;
   groundHeightAt(x: number, z: number): number;
   /** Apply HP/shield damage (team rules, credit and KO bookkeeping live in the host). */
-  damagePlayer(victim: number, amount: number, attacker: number, cause: KoCause, source: Vec3, structural?: boolean): void;
+  damagePlayer(victim: number, amount: number, attacker: number, cause: KoCause, source: Vec3, options?: DamageOptions): void;
   /** Record who last moved a player, for physics KO credit. */
-  creditPlayer(victim: number, attacker: number, cause: KoCause): void;
+  creditPlayer(victim: number, attacker: number): void;
   isEnemy(a: number, b: number): boolean;
 }
 
 interface ExplosionSpec {
-  radius: number;
+  craterRadius: number;
   strength: number;
+  blastRadius: number;
   damage: number;
   knockback: number;
-  lift: number;
-  selfDamageScale: number;
-  weapon: V4WeaponId | 'impact';
+  /** Damage the owner takes for a given unscaled amount. */
+  selfDamage: (amount: number) => number;
+  source: V4WeaponId | 'c4' | 'impact';
+  cause: FractureCause;
   seed: number;
 }
 
@@ -242,13 +304,19 @@ interface BodyRef {
   dummy?: CrashTestDummy;
 }
 
+export const thrownKey = (kind: 'island' | 'cybercab' | 'cable_car' | 'dummy', id: number) => `${kind}:${id}`;
+
 export class CombatSystem {
   readonly projectiles: Projectile[] = [];
   readonly cables: WinchCable[] = [];
   readonly vortices: Vortex[] = [];
-  readonly smokes: SmokeVolume[] = [];
-  readonly charges: PlantedCharge[] = [];
-  readonly beacons: OrbitalBeacon[] = [];
+  readonly charges: C4Charge[] = [];
+  readonly airstrikes: Airstrike[] = [];
+  /** Props thrown by the Gravity Sling, keyed by `thrownKey`. */
+  readonly thrown = new Map<string, ThrownProp>();
+  /** Recent C4 events for HUD and audio (about the last second). */
+  readonly c4Events: V4C4Event[] = [];
+  private readonly boostedBodies = new Set<string>();
   private nextId = 1;
   explosions = 0;
   portalTraversals = 0;
@@ -260,145 +328,172 @@ export class CombatSystem {
     this.projectiles.length = 0;
     this.cables.length = 0;
     this.vortices.length = 0;
-    this.smokes.length = 0;
     this.charges.length = 0;
-    this.beacons.length = 0;
+    this.airstrikes.length = 0;
+    this.thrown.clear();
+    this.c4Events.length = 0;
+    this.boostedBodies.clear();
     this.nextId = 1;
     this.explosions = 0;
     this.portalTraversals = 0;
     this.lastPortalRatio = 0;
   }
 
-  /** Drop everything a player owns (respawn keeps portals; KO removes tethers and holds). */
+  /** Drop held props and tethers (KO, respawn, city reset). Portals optionally stay. */
   releasePlayer(index: number, clearPortals: boolean) {
     const player = this.host.players[index];
-    player.sling = null;
+    this.dropProp(player);
     player.winchAnchor = null;
+    player.c4HoldTicks = 0;
+    player.c4HoldSpent = false;
     for (let i = this.cables.length - 1; i >= 0; i--) {
       const cable = this.cables[i];
       if (cable.owner === index || (cable.a.type === 'player' && cable.a.playerIndex === index) || (cable.b.type === 'player' && cable.b.playerIndex === index)) this.cables.splice(i, 1);
     }
-    for (const other of this.host.players) if (other.sling?.target.type === 'player' && other.sling.target.playerIndex === index) other.sling = null;
-    if (clearPortals) player.portals = [null, null];
+    if (clearPortals) {
+      player.portals = [null, null];
+      player.nextPortal = 0;
+    }
   }
 
   // ---------------------------------------------------------------- input
   /** Per-tick weapon logic for one player. `pressed` holds rising edges. */
-  updatePlayer(player: V4PlayerRuntime, input: V4PlayerInput, pressed: Record<string, boolean>, released: Record<string, boolean>, allowFire: boolean) {
-    for (const slot of SLOT_ORDER) if (player.cooldownTicks[slot] > 0) player.cooldownTicks[slot]--;
-    for (const slot of SLOT_ORDER) {
-      const reload = player.reloadTicks[slot];
-      if (reload !== undefined && reload > 0) {
-        player.reloadTicks[slot] = reload - 1;
-        if (reload - 1 === 0) {
-          const ammo = player.ammo[slot];
-          if (ammo) ammo.current = ammo.max;
-        }
-      }
-    }
-    if (player.slotSwitchTicks > 0) player.slotSwitchTicks--;
-    if (this.host.mode === 'solo') player.orbitalCharge = Math.min(1, player.orbitalCharge + 1 / (WEAPON_TUNING.orbital.soloChargeSec * TICKS_PER_SECOND));
-
-    if (input.selectSlot && input.selectSlot !== player.activeSlot) {
-      if (player.sling && player.activeSlot === 'secondary') this.throwSling(player);
-      player.activeSlot = input.selectSlot;
-      player.slotSwitchTicks = SLOT_SWITCH_TICKS;
-    }
-    if (!player.alive || !allowFire || player.mover.state === 'ragdoll') {
-      if (player.sling && (!player.alive || player.mover.state === 'ragdoll')) player.sling = null;
+  updatePlayer(player: V4PlayerRuntime, input: V4PlayerInput, pressed: Record<string, boolean>, allowAction: boolean) {
+    this.advanceTimers(player, input);
+    if (input.selectSlot && input.selectSlot !== player.activeSlot) this.selectSlot(player, input.selectSlot);
+    else if (input.wheelSteps !== 0 && player.sling) {
+      const t = WEAPON_TUNING.sling;
+      player.slingDistanceM = clamp(player.slingDistanceM + input.wheelSteps * t.distanceStepM, t.minDistanceM, t.maxDistanceM);
+    } else if (input.wheelSteps !== 0) this.selectSlot(player, player.activeSlot === 'primary' ? 'secondary' : 'primary');
+    if (!input.fire) player.triggerReady = true;
+    if (!player.alive || !allowAction) {
+      this.dropProp(player);
+      player.c4HoldTicks = 0;
+      player.c4HoldSpent = false;
       return;
     }
-    if (pressed.detonate) this.detonateCharges(player);
-    if (pressed.quickMelee) this.useSlot(player, 'melee', true, false);
-    if (pressed.quickUtility) this.useSlot(player, 'utility', true, false);
-    if (player.slotSwitchTicks > 0) return;
-
-    const weapon = player.loadout[player.activeSlot];
-    if (weapon === 'gravity_sling') {
-      if (player.sling) {
-        player.sling.heldTicks++;
-        if (released.fire || !input.fire || player.sling.heldTicks >= ticksFor(WEAPON_TUNING.sling.maxHoldSec)) this.throwSling(player);
-        else this.holdSling(player);
-      } else if (pressed.fire) this.useSlot(player, player.activeSlot, true, false);
-      return;
-    }
-    if (input.fire) this.useSlot(player, player.activeSlot, pressed.fire, true);
-    else player.idleFireTicks++;
-    if (!input.fire) player.consecutiveShots = 0;
+    // G works with either mouse button held and never touches the weapon.
+    this.updateBreachCharge(player, input);
+    this.updateWeapon(player, input, pressed);
   }
 
-  private useSlot(player: V4PlayerRuntime, slot: LoadoutSlot, pressedNow: boolean, held: boolean) {
+  private advanceTimers(player: V4PlayerRuntime, input: V4PlayerInput) {
+    for (const slot of SLOT_ORDER) {
+      if (player.cooldownTicks[slot] > 0) player.cooldownTicks[slot]--;
+      if (player.reloadTicks[slot] > 0 && --player.reloadTicks[slot] === 0) {
+        const ammo = player.ammo[slot];
+        if (!ammo) continue;
+        if (player.loadout[slot] === 'rocket_launcher') {
+          ammo.current = Math.min(ammo.max, ammo.current + 1);
+          if (ammo.current < ammo.max) player.reloadTicks[slot] = ticksFor(WEAPON_TUNING.rocket.reloadShellSec);
+        } else ammo.current = ammo.max;
+      }
+    }
+    if (player.drawTicks > 0) player.drawTicks--;
+    if (player.slingRecoverTicks > 0) player.slingRecoverTicks--;
+    const cutter = player.cutter;
+    const cutting = input.fire && player.alive && player.loadout[player.activeSlot] === 'thermal_cutter' && player.triggerReady;
+    if (cutter.lockTicks > 0) {
+      if (--cutter.lockTicks === 0) cutter.heatSec = 0;
+    } else if (!cutting) cutter.heatSec = Math.max(0, cutter.heatSec - FIXED_STEP_SEC);
+    if (!cutting) cutter.contactSec = 0;
+    for (let index = 0; index < player.c4Slots.length; index++) {
+      const slot = player.c4Slots[index];
+      if (slot.rechargeTicks > 0 && --slot.rechargeTicks === 0) this.noteC4('recharged', -1, player.index, eyePosition(player.mover));
+    }
+  }
+
+  private selectSlot(player: V4PlayerRuntime, slot: LoadoutSlot) {
+    // Swapping ends a cut, drops a held prop gently and cancels unfinished reloads.
+    this.dropProp(player);
+    player.reloadTicks[player.activeSlot] = 0;
+    player.cutter.contactSec = 0;
+    player.activeSlot = slot;
+    player.drawTicks = ticksFor(DRAW_SEC);
+    player.triggerReady = false;
+  }
+
+  private updateWeapon(player: V4PlayerRuntime, input: V4PlayerInput, pressed: Record<string, boolean>) {
+    const slot = player.activeSlot;
     const weapon = player.loadout[slot];
-    if (held && !pressedNow && !AUTOMATIC.has(weapon)) return;
-    if (player.cooldownTicks[slot] > 0) return;
     const ammo = player.ammo[slot];
-    if (ammo && ammo.current <= 0) return;
-    const fired = this.fireWeapon(player, weapon, slot);
-    if (!fired) return;
+    if (pressed.reload) {
+      if (weapon === 'portal_projector') player.nextPortal = player.nextPortal === 0 ? 1 : 0;
+      else if (weapon === 'gravity_sling') this.dropProp(player);
+    }
+    if (player.drawTicks > 0) return;
+    if (ammo && player.reloadTicks[slot] === 0 && (ammo.current <= 0 || (pressed.reload && ammo.current < ammo.max))) player.reloadTicks[slot] = ticksFor(WEAPON_RELOAD_SEC[weapon]!);
+    if (weapon === 'gravity_sling') {
+      this.updateSling(player, input, pressed);
+      return;
+    }
+    if (weapon === 'thermal_cutter') {
+      this.updateCutter(player, input);
+      return;
+    }
+    const wants = weapon === 'kinetic_carbine' ? input.fire && player.triggerReady : pressed.fire;
+    if (!wants || player.cooldownTicks[slot] > 0) return;
+    if (ammo) {
+      if (ammo.current <= 0) return;
+      // A part-loaded launcher may fire and interrupt its reload; magazines must finish.
+      if (player.reloadTicks[slot] > 0 && weapon !== 'rocket_launcher') return;
+    }
+    if (!this.fireWeapon(player, weapon)) return;
     const cooldown = ticksFor(weaponEntry(weapon).cooldownSec);
     player.cooldownTicks[slot] = cooldown;
     player.cooldownTotalTicks[slot] = cooldown;
-    player.idleFireTicks = 0;
-    player.consecutiveShots++;
+    player.shotsFired++;
+    player.spawnProtectionTicks = 0;
     if (ammo) {
+      player.reloadTicks[slot] = 0;
       ammo.current--;
-      if (ammo.current <= 0) player.reloadTicks[slot] = ticksFor(WEAPON_RELOAD_SEC[weapon] ?? 1.5);
+      if (ammo.current <= 0) player.reloadTicks[slot] = ticksFor(WEAPON_RELOAD_SEC[weapon]!);
     }
   }
 
-  private fireWeapon(player: V4PlayerRuntime, weapon: V4WeaponId, slot: LoadoutSlot): boolean {
+  private fireWeapon(player: V4PlayerRuntime, weapon: V4WeaponId): boolean {
     const eye = eyePosition(player.mover);
     const direction = viewDirection(player.mover.yaw, player.mover.pitch);
-    const tick = this.host.tick;
+    const muzzle = addScaledVec3(eye, direction, 0.6);
     switch (weapon) {
-      case 'rocket_launcher': {
-        const muzzle = addScaledVec3(eye, direction, 0.6);
-        this.spawnProjectile('rocket', weapon, player.index, muzzle, scaleVec3(direction, WEAPON_TUNING.rocket.speed), 0, WEAPON_TUNING.rocket.lifetimeSec);
+      case 'rocket_launcher':
+        this.spawnProjectile('rocket', weapon, player.index, muzzle, scaleVec3(direction, WEAPON_TUNING.rocket.speed));
         break;
-      }
-      case 'frag_mortar': {
-        const lofted = viewDirection(player.mover.yaw, clamp(player.mover.pitch + WEAPON_TUNING.mortar.loftRad, -1.4, 1.4));
-        const muzzle = addScaledVec3(eye, lofted, 0.7);
-        this.spawnProjectile('mortar_shell', weapon, player.index, muzzle, scaleVec3(lofted, WEAPON_TUNING.mortar.speed), WEAPON_TUNING.mortar.gravity, WEAPON_TUNING.mortar.lifetimeSec);
+      case 'frag_mortar':
+        // The mark shows the starting direction of the arc: no hidden loft.
+        this.spawnProjectile('mortar_shell', weapon, player.index, muzzle, scaleVec3(direction, WEAPON_TUNING.mortar.speed));
         break;
-      }
-      case 'kinetic_rifle':
+      case 'deep_bore':
+        this.spawnProjectile('deep_bore', weapon, player.index, muzzle, scaleVec3(direction, WEAPON_TUNING.deepBore.speed));
+        break;
+      case 'faultline':
+        for (const offset of [-1, 0, 1]) {
+          const spread = viewDirection(player.mover.yaw + offset * WEAPON_TUNING.faultline.spreadRad, player.mover.pitch);
+          this.spawnProjectile('faultline_rocket', weapon, player.index, addScaledVec3(eye, spread, 0.6), scaleVec3(spread, WEAPON_TUNING.faultline.speed));
+        }
+        break;
+      case 'kinetic_carbine':
         this.fireCarbine(player, eye, direction);
-        break;
-      case 'thermal_cutter':
-        this.fireCutter(player, eye, direction);
         break;
       case 'portal_projector':
         if (!this.placePortal(player, eye, direction)) return false;
         break;
-      case 'gravity_sling':
-        if (!this.grabSling(player, eye, direction)) {
-          player.cooldownTicks[slot] = ticksFor(0.2);
-          return false;
-        }
-        break;
-      case 'structural_winch':
+      case 'winch':
         if (!this.attachWinch(player, eye, direction)) return false;
-        break;
-      case 'demo_sledge':
-      case 'grapple_blade':
-        this.swingMelee(player, weapon, eye, direction);
         break;
       case 'vortex_core':
         this.deployVortex(player, eye, direction);
         break;
-      case 'demo_charges':
-        if (!this.plantCharge(player, eye, direction)) return false;
+      case 'airstrike': {
+        const hit = this.raycastWorld(eye, direction, WEAPON_TUNING.airstrike.range, { ignorePlayer: player.index, players: false, water: false });
+        if (!hit) return false;
+        this.callAirstrike(player.index, hit.point);
         break;
-      case 'smoke_canister':
-        this.deploySmoke(player, eye, direction);
-        break;
-      case 'orbital_beacon':
-        if (player.orbitalCharge < 1 || !this.placeBeacon(player, eye, direction)) return false;
-        player.orbitalCharge = 0;
-        break;
+      }
+      default:
+        return false;
     }
-    this.host.emitCombat({ kind: 'weapon_fired', player: player.index, weapon, origin: eye, direction, tick });
+    this.host.emitCombat({ kind: 'weapon_fired', player: player.index, weapon, origin: eye, direction, tick: this.host.tick });
     return true;
   }
 
@@ -415,8 +510,10 @@ export class CombatSystem {
     if (ground && (!best || ground.distance < best.distance)) best = ground;
     if (options.players !== false) {
       const limit = best ? best.distance : maxDistance;
+      const allies = options.ignoreAlliesOf;
       for (const player of this.host.players) {
         if (!player.alive || player.index === options.ignorePlayer) continue;
+        if (allies !== undefined && allies >= 0 && player.index !== allies && !this.host.isEnemy(allies, player.index)) continue;
         const m = player.mover;
         const h = bodyHeight(m);
         const distance = rayIntersectsBox(
@@ -439,7 +536,9 @@ export class CombatSystem {
           limit,
           true,
           undefined,
-          QUERY_DYNAMIC_GROUPS
+          QUERY_DYNAMIC_GROUPS,
+          undefined,
+          options.ignoreBody ?? undefined
         );
         if (hit && (!best || hit.timeOfImpact < best.distance)) {
           const owner = this.host.registry.get(hit.collider.handle) ?? null;
@@ -505,26 +604,40 @@ export class CombatSystem {
 
   private bodyRef(owner: ColliderOwner | null): BodyRef | null {
     if (!owner) return null;
-    const traffic = this.host.traffic;
     switch (owner.type) {
+      case 'island':
+        return this.targetBody({ type: 'island', islandId: owner.islandId });
+      case 'cybercab':
+        return this.targetBody({ type: 'cybercab', cabId: owner.index });
+      case 'cable_car':
+        return this.carBody(owner.index);
+      case 'dummy':
+        return this.targetBody({ type: 'dummy', dummyIndex: owner.index });
+      default:
+        return null;
+    }
+  }
+
+  private carBody(index: number): BodyRef | null {
+    const car = this.host.traffic.cableCars[index];
+    return car ? { kind: 'cable_car', body: car.body, mass: CABLE_CAR_DIMENSIONS.massKg, car } : null;
+  }
+
+  private targetBody(target: SlingTarget): BodyRef | null {
+    const traffic = this.host.traffic;
+    switch (target.type) {
       case 'island': {
-        const island = this.host.fracture.islandById.get(owner.islandId);
+        const island = this.host.fracture.islandById.get(target.islandId);
         return island ? { kind: 'island', body: island.body, mass: island.desc.massKg, island } : null;
       }
       case 'cybercab': {
-        const cab = traffic.cabs.find((candidate) => candidate.id === owner.index);
+        const cab = traffic.cabs.find((candidate) => candidate.id === target.cabId);
         return cab ? { kind: 'cybercab', body: cab.body, mass: CYBERCAB_DIMENSIONS.massKg, cab } : null;
       }
-      case 'cable_car': {
-        const car = traffic.cableCars[owner.index];
-        return car ? { kind: 'cable_car', body: car.body, mass: CABLE_CAR_DIMENSIONS.massKg, car } : null;
-      }
       case 'dummy': {
-        const dummy = traffic.dummies[owner.index];
+        const dummy = traffic.dummies[target.dummyIndex];
         return dummy ? { kind: 'dummy', body: dummy.parts[0].body, mass: DUMMY_MASS_KG, dummy } : null;
       }
-      default:
-        return null;
     }
   }
 
@@ -543,7 +656,6 @@ export class CombatSystem {
         if (owner >= 0) {
           island.creditPlayer = owner;
           island.creditUntilTick = creditUntil;
-          island.creditCause = 'debris_crush';
         }
         break;
       }
@@ -553,7 +665,6 @@ export class CombatSystem {
         if (owner >= 0) {
           cab.creditPlayer = owner;
           cab.creditUntilTick = creditUntil;
-          cab.creditCause = 'vehicle_crush';
         }
         break;
       }
@@ -579,26 +690,36 @@ export class CombatSystem {
   }
 
   // ---------------------------------------------------------------- projectiles
-  private spawnProjectile(kind: ProjectileKind, weapon: V4WeaponId, owner: number, position: Vec3, velocity: Vec3, gravity: number, lifetimeSec: number) {
+  private spawnProjectile(kind: ProjectileKind, weapon: V4WeaponId, owner: number, position: Vec3, velocity: Vec3) {
+    const lifetime =
+      kind === 'mortar_shell'
+        ? WEAPON_TUNING.mortar.lifetimeSec
+        : kind === 'deep_bore'
+          ? WEAPON_TUNING.deepBore.lifetimeSec
+          : kind === 'faultline_rocket'
+            ? WEAPON_TUNING.faultline.lifetimeSec
+            : WEAPON_TUNING.rocket.lifetimeSec;
     this.projectiles.push({
       id: this.nextId++,
       kind,
       weapon,
       owner,
+      redirectedBy: -1,
       position: copyVec3(position),
       previousPosition: copyVec3(position),
       velocity: copyVec3(velocity),
-      gravity,
+      gravity: kind === 'mortar_shell' ? WEAPON_TUNING.mortar.gravity : 0,
       spawnTick: this.host.tick,
-      expireTick: this.host.tick + ticksFor(lifetimeSec),
+      expireTick: this.host.tick + ticksFor(lifetime),
       lastPortalTick: -1000,
+      portalBoostSpent: false,
+      fuseTick: -1,
     });
   }
 
-  /** Fire a projectile from an arbitrary origin (tests, bots). */
-  launchProjectile(kind: ProjectileKind, owner: number, position: Vec3, velocity: Vec3) {
-    const weapon: V4WeaponId = kind === 'rocket' ? 'rocket_launcher' : 'frag_mortar';
-    this.spawnProjectile(kind, weapon, owner, position, velocity, kind === 'rocket' ? 0 : WEAPON_TUNING.mortar.gravity, kind === 'rocket' ? WEAPON_TUNING.rocket.lifetimeSec : WEAPON_TUNING.mortar.lifetimeSec);
+  /** Fire a projectile from an arbitrary origin (tests and tools). */
+  launchProjectile(kind: 'rocket' | 'mortar_shell', owner: number, position: Vec3, velocity: Vec3) {
+    this.spawnProjectile(kind, kind === 'rocket' ? 'rocket_launcher' : 'frag_mortar', owner, position, velocity);
   }
 
   private stepProjectiles() {
@@ -606,29 +727,44 @@ export class CombatSystem {
     for (let index = 0; index < this.projectiles.length; ) {
       const projectile = this.projectiles[index];
       projectile.previousPosition = copyVec3(projectile.position);
+      if (projectile.fuseTick >= 0 && host.tick >= projectile.fuseTick) {
+        this.projectiles.splice(index, 1);
+        this.burst(projectile, projectile.position, [0, 1, 0], -1);
+        continue;
+      }
       projectile.velocity[1] -= projectile.gravity * FIXED_STEP_SEC;
       const travel = scaleVec3(projectile.velocity, FIXED_STEP_SEC);
       const length = lengthVec3(travel);
-      const direction = length > 1e-9 ? scaleVec3(travel, 1 / length) : [0, -1, 0] as Vec3;
+      const direction = length > 1e-9 ? scaleVec3(travel, 1 / length) : ([0, -1, 0] as Vec3);
       // Portals first: a projectile crossing a linked ring continues from the other ring.
       if (this.tryProjectilePortal(projectile, direction, length)) {
         index++;
         continue;
       }
-      const grace = host.tick - projectile.spawnTick < 6 ? projectile.owner : -1;
-      const hit = this.raycastWorld(projectile.position, direction, length, { ignorePlayer: grace, water: true });
-      this.carveSmokeAlong(projectile.position, addScaledVec3(projectile.position, direction, hit ? hit.distance : length), projectile.kind === 'rocket' ? 1.6 : 1.2);
-      if (hit) {
-        projectile.position = hit.point;
+      // The owner cannot touch their own shot for the first few ticks; allies never block it.
+      const grace = host.tick - projectile.spawnTick < 6 && projectile.redirectedBy < 0 ? projectile.owner : -1;
+      const hit = this.raycastWorld(projectile.position, direction, length, { ignorePlayer: grace, ignoreAlliesOf: projectile.owner, water: true });
+      if (this.defuseAlong(projectile.position, direction, hit ? hit.distance : length, projectile.owner)) {
         this.projectiles.splice(index, 1);
+        continue;
+      }
+      if (hit) {
         if (hit.type === 'water') {
+          this.projectiles.splice(index, 1);
           host.emitCombat({ kind: 'explosion', position: hit.point, radius: 0, strength: 0, owner: projectile.owner, source: projectile.weapon, tick: host.tick });
           continue;
         }
-        const point = addScaledVec3(hit.point, hit.normal, -0.15);
-        const spec = projectile.kind === 'rocket' ? this.rocketSpec(projectile) : this.mortarSpec(projectile);
-        if (hit.type === 'player') host.damagePlayer(hit.playerIndex, spec.damage * 0.25, projectile.owner, 'rocket', hit.point);
-        this.explode(point, spec, projectile.owner);
+        if (projectile.kind === 'mortar_shell' && hit.type !== 'player') {
+          this.bounce(projectile, hit);
+          index++;
+          continue;
+        }
+        this.projectiles.splice(index, 1);
+        if (projectile.kind === 'deep_bore' && hit.type !== 'player') this.bore(projectile, hit.point, direction);
+        else {
+          if (hit.type === 'player') this.directHit(projectile, hit.playerIndex, hit.point, direction);
+          this.burst(projectile, hit.point, hit.normal, hit.type === 'player' && hit.playerIndex !== projectile.owner ? hit.playerIndex : -1);
+        }
         continue;
       }
       projectile.position = addScaledVec3(projectile.position, direction, length);
@@ -641,145 +777,234 @@ export class CombatSystem {
     }
   }
 
-  private rocketSpec(projectile: Projectile): ExplosionSpec {
-    const t = WEAPON_TUNING.rocket;
-    return { radius: t.radius, strength: t.strength, damage: t.damage, knockback: t.knockback, lift: t.lift, selfDamageScale: t.selfDamageScale, weapon: 'rocket_launcher', seed: projectile.id * 7919 + this.host.seed };
+  private bounce(projectile: Projectile, hit: WorldRayHit) {
+    const t = WEAPON_TUNING.mortar;
+    const n = normalizeVec3(hit.normal);
+    const into = dotVec3(projectile.velocity, n);
+    const tangential = addScaledVec3(projectile.velocity, n, -into);
+    projectile.velocity = addScaledVec3(scaleVec3(tangential, t.tangentialKeep), n, -Math.min(0, into) * t.restitution);
+    projectile.position = addScaledVec3(hit.point, n, 0.08);
+    if (projectile.fuseTick < 0) {
+      projectile.fuseTick = this.host.tick + ticksFor(t.fuseSec);
+      this.host.emitCombat({ kind: 'mortar_bounce', projectileId: projectile.id, position: copyVec3(projectile.position), tick: this.host.tick });
+    }
   }
 
-  private mortarSpec(projectile: Projectile): ExplosionSpec {
-    const t = WEAPON_TUNING.mortar;
-    return { radius: t.radius, strength: t.strength, damage: t.damage, knockback: t.knockback, lift: t.lift, selfDamageScale: 0.3, weapon: 'frag_mortar', seed: projectile.id * 7919 + this.host.seed };
+  /** Whoever a shot's damage and KO should be credited to, against one victim. */
+  private attackerFor(projectile: Projectile, victim: number) {
+    return projectile.redirectedBy >= 0 && this.host.isEnemy(projectile.redirectedBy, victim) ? projectile.redirectedBy : projectile.owner;
+  }
+
+  /** Damage and launch for a projectile touching a player. Splash is skipped for this victim. */
+  private directHit(projectile: Projectile, victimIndex: number, point: Vec3, direction: Vec3) {
+    const host = this.host;
+    if (victimIndex === projectile.owner) return;
+    const victim = host.players[victimIndex];
+    const attacker = this.attackerFor(projectile, victimIndex);
+    if (!host.isEnemy(attacker, victimIndex)) return;
+    const airshot = victim.mover.airborneSec >= WEAPON_TUNING.airshot.minAirborneSec - 1e-9;
+    const launch = normalizeVec3([direction[0], Math.max(0, direction[1]) + 0.25, direction[2]]);
+    const speed = projectile.kind === 'mortar_shell' ? WEAPON_TUNING.mortar.knockback : WEAPON_TUNING.rocket.directKnockback;
+    applyKnockback(victim.mover, scaleVec3(launch, speed));
+    host.creditPlayer(victimIndex, attacker);
+    const damage =
+      projectile.kind === 'mortar_shell'
+        ? WEAPON_TUNING.mortar.directDamage
+        : projectile.kind === 'faultline_rocket'
+          ? WEAPON_TUNING.faultline.damage
+          : WEAPON_TUNING.rocket.directDamage;
+    if (airshot) host.damagePlayer(victimIndex, victim.hp + victim.shield, attacker, 'AIRSHOT', point, { airshot: true });
+    else host.damagePlayer(victimIndex, damage, attacker, 'ELIMINATION', point);
+  }
+
+  private burst(projectile: Projectile, point: Vec3, normal: Vec3, directVictim: number) {
+    const seed = (projectile.id * 7919 + this.host.seed) | 0;
+    const self = (maximum: number) => (amount: number) => Math.min(maximum, amount);
+    const half = (amount: number) => amount * 0.4;
+    let spec: ExplosionSpec;
+    if (projectile.kind === 'mortar_shell') {
+      const t = WEAPON_TUNING.mortar;
+      spec = { craterRadius: t.craterRadius, strength: t.strength, blastRadius: t.blastRadius, damage: t.splashDamage, knockback: t.knockback, selfDamage: half, source: 'frag_mortar', cause: 'mortar', seed };
+    } else if (projectile.kind === 'faultline_rocket') {
+      const t = WEAPON_TUNING.faultline;
+      spec = { craterRadius: t.craterRadius, strength: t.strength, blastRadius: t.blastRadius, damage: t.damage, knockback: t.knockback, selfDamage: half, source: 'faultline', cause: 'rocket', seed };
+    } else if (projectile.kind === 'deep_bore') {
+      const t = WEAPON_TUNING.deepBore;
+      spec = { craterRadius: t.craterRadius, strength: t.strength, blastRadius: t.blastRadius, damage: t.damage, knockback: t.knockback, selfDamage: half, source: 'deep_bore', cause: 'bore', seed };
+    } else {
+      const t = WEAPON_TUNING.rocket;
+      spec = { craterRadius: t.craterRadius, strength: t.strength, blastRadius: t.blastRadius, damage: t.splashDamage, knockback: t.knockback, selfDamage: self(t.selfDamageMax), source: 'rocket_launcher', cause: 'rocket', seed };
+    }
+    // Cut the hole from just inside the surface; measure damage from just outside it.
+    this.explode(addScaledVec3(point, normal, -0.15), addScaledVec3(point, normal, 0.1), spec, projectile.owner, directVictim, projectile.redirectedBy);
+  }
+
+  /** Deep Bore: drill three metres along the flight path, then detonate inside. */
+  private bore(projectile: Projectile, entry: Vec3, direction: Vec3) {
+    const host = this.host;
+    const t = WEAPON_TUNING.deepBore;
+    const end = addScaledVec3(entry, direction, t.depthM);
+    const result = host.fracture.carveBeam({ kind: 'beam', start: addScaledVec3(entry, direction, -0.2), end, radiusM: t.boreRadius, strength: 7 }, 'bore', projectile.owner);
+    this.creditDestruction(projectile.owner, result.voxelsRemoved);
+    this.burst(projectile, end, scaleVec3(direction, -0.01), -1);
   }
 
   // ---------------------------------------------------------------- explosions
-  /** Shared blast: carve, crater, damage, knockback, wake/wreck/derail/launch bodies, clear smoke. */
-  explode(center: Vec3, spec: ExplosionSpec, owner: number) {
+  /** Shared blast: carve, crater, damage, knockback, wake/wreck/derail/launch bodies. */
+  private explode(carveCenter: Vec3, origin: Vec3, spec: ExplosionSpec, owner: number, directVictim = -1, redirectedBy = -1) {
     const host = this.host;
     this.explosions++;
-    const cause = spec.weapon === 'impact' ? 'impact' : FRACTURE_CAUSE_BY_WEAPON[spec.weapon] ?? 'rocket';
     const result = host.fracture.carveSphere(
-      { kind: 'sphere', center: copyVec3(center), radiusM: spec.radius, strength: spec.strength, seed: spec.seed | 0, exposeStuds: true },
-      cause
+      { kind: 'sphere', center: copyVec3(carveCenter), radiusM: spec.craterRadius, strength: spec.strength, seed: spec.seed, exposeStuds: true },
+      spec.cause,
+      owner
     );
-    host.markGroundDirty(center[0], center[2], spec.radius * 1.2);
-    if (owner >= 0 && owner < host.players.length) this.creditDestruction(owner, result.voxelsRemoved);
-    host.emitCombat({ kind: 'explosion', position: copyVec3(center), radius: spec.radius, strength: spec.strength, owner, source: spec.weapon, tick: host.tick });
-    const koCause: KoCause = spec.weapon === 'impact' ? 'debris_crush' : KO_CAUSE_BY_WEAPON[spec.weapon];
+    host.markGroundDirty(carveCenter[0], carveCenter[2], spec.craterRadius * 1.2);
+    this.creditDestruction(owner, result.voxelsRemoved);
+    host.emitCombat({ kind: 'explosion', position: copyVec3(origin), radius: spec.craterRadius, strength: spec.strength, owner, source: spec.source, tick: host.tick });
 
-    // Players: falloff damage plus knockback; partial cover halves the push.
-    const reach = spec.radius * 1.6;
+    // Players: damage and push fall evenly to zero at the blast radius; intact cover blocks both.
     for (const player of host.players) {
-      if (!player.alive) continue;
-      const target = bodyCenter(player.mover);
-      const offset = subtractVec3(target, center);
-      const distance = lengthVec3(offset);
-      if (distance > reach) continue;
-      const falloff = clamp(1 - distance / reach, 0, 1);
-      const direction = distance > 1e-4 ? scaleVec3(offset, 1 / distance) : ([0, 1, 0] as Vec3);
-      const blocked = distance > 0.5 && host.field.raycast(center, direction, distance - 0.4) !== null;
-      const cover = blocked ? 0.4 : 1;
+      if (!player.alive || player.index === directVictim) continue;
+      const mover = player.mover;
+      const height = bodyHeight(mover);
+      const closest: Vec3 = [
+        clamp(origin[0], mover.position[0] - APEX_TUNING.halfWidth, mover.position[0] + APEX_TUNING.halfWidth),
+        clamp(origin[1], mover.position[1], mover.position[1] + height),
+        clamp(origin[2], mover.position[2] - APEX_TUNING.halfWidth, mover.position[2] + APEX_TUNING.halfWidth),
+      ];
+      const distance = distanceVec3(closest, origin);
+      if (distance >= spec.blastRadius) continue;
+      const offset = subtractVec3(bodyCenter(mover), origin);
+      const reach = lengthVec3(offset);
+      const direction = reach > 1e-4 ? scaleVec3(offset, 1 / reach) : ([0, 1, 0] as Vec3);
+      if (reach > 0.6 && host.field.raycast(origin, direction, reach - 0.4) !== null) continue;
       const self = player.index === owner;
-      const enemy = owner >= 0 && host.isEnemy(owner, player.index);
-      const knock = spec.knockback * falloff * cover;
-      const deltaV: Vec3 = [direction[0] * knock, direction[1] * knock * 0.6 + spec.lift * falloff * cover, direction[2] * knock];
-      if (self || enemy || owner < 0) {
-        applyKnockback(player.mover, deltaV, !self || knock > 12);
-        if (enemy) host.creditPlayer(player.index, owner, koCause);
-      }
-      const damage = spec.damage * falloff * cover * (self ? spec.selfDamageScale : 1);
-      if (damage > 0.5 && (self || enemy || owner < 0)) host.damagePlayer(player.index, damage, owner, koCause, center);
+      const attacker = !self && redirectedBy >= 0 && host.isEnemy(redirectedBy, player.index) ? redirectedBy : owner;
+      // A redirected shot can come back and hurt whoever fired it.
+      const redirectedSelf = self && redirectedBy >= 0 && host.isEnemy(redirectedBy, owner);
+      if (!self && attacker >= 0 && !host.isEnemy(attacker, player.index)) continue;
+      const falloff = 1 - distance / spec.blastRadius;
+      applyKnockback(mover, scaleVec3(direction, spec.knockback * falloff));
+      if (!self && attacker >= 0) host.creditPlayer(player.index, attacker);
+      if (redirectedSelf) host.creditPlayer(player.index, redirectedBy);
+      const damage = self && !redirectedSelf ? spec.selfDamage(spec.damage * falloff) : spec.damage * falloff;
+      if (damage > 0.5) host.damagePlayer(player.index, damage, redirectedSelf ? redirectedBy : attacker, 'ELIMINATION', origin);
     }
 
     // Bodies: blast impulse; driving cabs wreck, running cable cars derail on heavy blasts.
     let woken = 0;
     for (const island of [...host.fracture.islands]) {
-      const distance = distanceVec3(island.position, center);
-      if (distance > spec.radius * 2) continue;
+      const distance = distanceVec3(island.position, origin);
+      if (distance > spec.blastRadius) continue;
       if (island.settled) {
-        if (distance > spec.radius * 0.8 || island.desc.massKg > 2500 || woken >= 6) continue;
+        if (distance > spec.blastRadius * 0.4 || island.desc.massKg > 2500 || woken >= 6) continue;
         woken++;
       }
-      const falloff = clamp(1 - distance / (spec.radius * 2), 0, 1);
-      const away = normalizeVec3(subtractVec3(island.position, center));
+      const falloff = clamp(1 - distance / spec.blastRadius, 0, 1);
+      const away = normalizeVec3(subtractVec3(island.position, origin));
       const speed = (spec.strength * 4 * falloff * 600) / Math.max(600, island.desc.massKg * 0.5);
       this.pushBody({ kind: 'island', body: island.body, mass: island.desc.massKg, island }, [away[0] * speed, away[1] * speed + 2 * falloff, away[2] * speed], owner, 'blast');
     }
     for (const cab of host.traffic.cabs) {
-      const distance = distanceVec3(cab.position, center);
-      if (distance > spec.radius * 1.6) continue;
-      if (cab.mode === 'driving' && distance > spec.radius * 1.2) continue;
-      const falloff = clamp(1 - distance / (spec.radius * 1.6), 0, 1);
-      const away = normalizeVec3(subtractVec3(cab.position, center));
+      const distance = distanceVec3(cab.position, origin);
+      if (distance > spec.blastRadius * 1.25) continue;
+      if (cab.mode === 'driving' && distance > spec.blastRadius) continue;
+      const falloff = clamp(1 - distance / (spec.blastRadius * 1.25), 0, 1);
+      const away = normalizeVec3(subtractVec3(cab.position, origin));
       const speed = spec.strength * 3.2 * falloff;
       this.pushBody({ kind: 'cybercab', body: cab.body, mass: CYBERCAB_DIMENSIONS.massKg, cab }, [away[0] * speed, Math.max(2, away[1] * speed + 3 * falloff), away[2] * speed], owner, 'blast');
     }
     for (const car of host.traffic.cableCars) {
-      const distance = distanceVec3(car.position, center);
-      if (distance > spec.radius * 1.3) continue;
+      const distance = distanceVec3(car.position, origin);
+      if (distance > spec.blastRadius) continue;
       if (car.mode !== 'derailed' && spec.strength < 4) continue;
-      const falloff = clamp(1 - distance / (spec.radius * 1.3), 0, 1);
-      const away = normalizeVec3(subtractVec3(car.position, center));
+      const falloff = clamp(1 - distance / spec.blastRadius, 0, 1);
+      const away = normalizeVec3(subtractVec3(car.position, origin));
       const speed = spec.strength * 1.1 * falloff;
       this.pushBody({ kind: 'cable_car', body: car.body, mass: CABLE_CAR_DIMENSIONS.massKg, car }, [away[0] * speed, 1.5 * falloff, away[2] * speed], owner, 'blast');
     }
     for (const dummy of host.traffic.dummies) {
-      const distance = distanceVec3(dummy.parts[0].position, center);
-      if (distance > spec.radius * 1.6) continue;
-      const falloff = clamp(1 - distance / (spec.radius * 1.6), 0, 1);
-      const away = normalizeVec3(subtractVec3(dummy.parts[0].position, center));
+      const distance = distanceVec3(dummy.parts[0].position, origin);
+      if (distance > spec.blastRadius) continue;
+      const falloff = clamp(1 - distance / spec.blastRadius, 0, 1);
+      const away = normalizeVec3(subtractVec3(dummy.parts[0].position, origin));
       const speed = spec.knockback * 1.1 * falloff;
-      this.pushBody({ kind: 'dummy', body: dummy.parts[0].body, mass: DUMMY_MASS_KG, dummy }, [away[0] * speed, away[1] * speed * 0.6 + spec.lift * falloff + 2, away[2] * speed], owner, 'blast');
+      this.pushBody({ kind: 'dummy', body: dummy.parts[0].body, mass: DUMMY_MASS_KG, dummy }, [away[0] * speed, away[1] * speed * 0.6 + 4 * falloff + 2, away[2] * speed], owner, 'blast');
     }
-    for (const smoke of this.smokes) this.carveSmokeSphere(smoke, center, spec.radius * 1.4);
   }
 
   private creditDestruction(owner: number, voxels: number) {
     const player = this.host.players[owner];
-    player.stats.voxelsDestroyed += voxels;
-    player.orbitalCharge = Math.min(1, player.orbitalCharge + voxels / 25000);
+    if (player) player.stats.voxelsDestroyed += voxels;
   }
 
   // ---------------------------------------------------------------- hitscan and beams
   private fireCarbine(player: V4PlayerRuntime, eye: Vec3, direction: Vec3) {
     const host = this.host;
     const t = WEAPON_TUNING.carbine;
-    const bloom = t.spreadRad * (1 + Math.min(player.consecutiveShots, 8) * 0.15) * (player.mover.grounded ? 1 : 1.3);
-    const u = hashUnit3(host.tick, player.index, player.consecutiveShots, host.seed) * 2 - 1;
-    const v = hashUnit3(player.consecutiveShots, host.tick, player.index + 17, host.seed) * 2 - 1;
-    const aim = viewDirection(player.mover.yaw + u * bloom, player.mover.pitch + v * bloom);
-    const hit = this.raycastWorld(eye, aim, t.range, { ignorePlayer: player.index });
-    const end = hit ? hit.point : addScaledVec3(eye, aim, t.range);
-    this.carveSmokeAlong(eye, end, 0.5);
-    host.emitCombat({ kind: 'hitscan', player: player.index, weapon: 'kinetic_rifle', from: eye, to: end, hit: hit ? (hit.type === 'water' ? 'none' : hit.type === 'ground' ? 'ground' : hit.type) : 'none', tick: host.tick });
-    if (!hit) return;
+    const hit = this.raycastWorld(eye, direction, t.range, { ignorePlayer: player.index, ignoreAlliesOf: player.index });
+    const reach = hit ? hit.distance : t.range;
+    const defused = this.defuseAlong(eye, direction, reach, player.index);
+    const end = hit ? hit.point : addScaledVec3(eye, direction, t.range);
+    const struck = defused ? 'charge' : !hit || hit.type === 'water' ? 'none' : hit.type;
+    host.emitCombat({ kind: 'hitscan', player: player.index, weapon: 'kinetic_carbine', from: eye, to: end, hit: struck, tick: host.tick });
+    if (defused || !hit) return;
     if (hit.type === 'player') {
-      if (host.isEnemy(player.index, hit.playerIndex)) {
-        host.damagePlayer(hit.playerIndex, t.damage, player.index, 'carbine', eye);
-        addVelocity(host.players[hit.playerIndex].mover, scaleVec3(aim, t.knockback));
+      const victim = host.players[hit.playerIndex];
+      if (!host.isEnemy(player.index, victim.index)) return;
+      const critical = hit.point[1] > victim.mover.position[1] + bodyHeight(victim.mover) - t.headHeightM;
+      const shieldBefore = victim.shield;
+      host.damagePlayer(victim.index, critical ? t.headDamage : t.bodyDamage, player.index, 'ELIMINATION', eye, { critical });
+      // Breaking the shield adds one shove along the shot.
+      if (shieldBefore > 0 && victim.shield <= 0) {
+        applyKnockback(victim.mover, scaleVec3(direction, t.shieldBreakShove));
+        host.creditPlayer(victim.index, player.index);
       }
     } else if (hit.type === 'body') {
       const ref = this.bodyRef(hit.owner);
-      if (ref && ref.kind === 'dummy') this.pushBody(ref, scaleVec3(aim, 3), player.index, 'impact');
-      else if (ref && ref.body.bodyType() === R.RigidBodyType.Dynamic) ref.body.applyImpulseAtPoint({ x: aim[0] * 60, y: aim[1] * 60, z: aim[2] * 60 }, { x: hit.point[0], y: hit.point[1], z: hit.point[2] }, true);
-    } else if (hit.type === 'voxel') {
-      const result = host.fracture.carveSphere(
-        { kind: 'sphere', center: addScaledVec3(hit.point, aim, 0.08), radiusM: t.chipRadius, strength: t.chipStrength, seed: (host.tick * 31 + player.index) | 0, exposeStuds: false },
-        'carbine'
-      );
+      if (ref && ref.kind === 'dummy') this.pushBody(ref, scaleVec3(direction, 3), player.index, 'impact');
+      else if (ref && ref.body.bodyType() === R.RigidBodyType.Dynamic) ref.body.applyImpulseAtPoint({ x: direction[0] * 60, y: direction[1] * 60, z: direction[2] * 60 }, { x: hit.point[0], y: hit.point[1], z: hit.point[2] }, true);
+    } else if (hit.type === 'voxel' && WOOD_AND_GLASS.has(hit.material)) {
+      // One exposed 20 cm block of wood or glass per hit.
+      const inside = addScaledVec3(hit.point, hit.normal, -0.05);
+      const center: Vec3 = [voxelCenterX(voxelIndexX(inside[0])), voxelCenterY(voxelIndexY(inside[1])), voxelCenterZ(voxelIndexZ(inside[2]))];
+      const result = host.fracture.carveSphere({ kind: 'sphere', center, radiusM: 0.14, strength: 3, seed: (host.tick * 31 + player.index) | 0, exposeStuds: false }, 'carbine', player.index);
       this.creditDestruction(player.index, result.voxelsRemoved);
     }
   }
 
-  private fireCutter(player: V4PlayerRuntime, eye: Vec3, direction: Vec3) {
+  private updateCutter(player: V4PlayerRuntime, input: V4PlayerInput) {
+    const t = WEAPON_TUNING.cutter;
+    const cutter = player.cutter;
+    if (!input.fire || !player.triggerReady || cutter.lockTicks > 0) return;
+    player.spawnProtectionTicks = 0;
+    cutter.heatSec += FIXED_STEP_SEC;
+    cutter.contactSec += FIXED_STEP_SEC;
+    while (cutter.contactSec >= t.pulseSec - 1e-9) {
+      cutter.contactSec -= t.pulseSec;
+      this.cutterPulse(player);
+    }
+    if (cutter.heatSec >= t.maxHeatSec - 1e-9) {
+      cutter.lockTicks = ticksFor(t.coolLockSec);
+      cutter.contactSec = 0;
+      this.host.emitCombat({ kind: 'cutter_overheated', player: player.index, tick: this.host.tick });
+    }
+  }
+
+  private cutterPulse(player: V4PlayerRuntime) {
     const host = this.host;
     const t = WEAPON_TUNING.cutter;
-    const hit = this.raycastWorld(eye, direction, t.range, { ignorePlayer: player.index, water: false });
+    const eye = eyePosition(player.mover);
+    const direction = viewDirection(player.mover.yaw, player.mover.pitch);
+    const hit = this.raycastWorld(eye, direction, t.range, { ignorePlayer: player.index, ignoreAlliesOf: player.index, water: false });
+    const defused = this.defuseAlong(eye, direction, hit ? hit.distance : t.range, player.index);
     const end = hit ? hit.point : addScaledVec3(eye, direction, t.range);
-    host.emitCombat({ kind: 'hitscan', player: player.index, weapon: 'thermal_cutter', from: eye, to: end, hit: hit ? (hit.type === 'water' ? 'none' : hit.type) : 'none', tick: host.tick });
-    this.carveSmokeAlong(eye, end, 0.6);
-    if (!hit) return;
+    host.emitCombat({ kind: 'hitscan', player: player.index, weapon: 'thermal_cutter', from: eye, to: end, hit: defused ? 'charge' : hit ? (hit.type === 'water' ? 'none' : hit.type) : 'none', tick: host.tick });
+    player.shotsFired++;
+    if (defused || !hit) return;
     if (hit.type === 'player') {
-      if (host.isEnemy(player.index, hit.playerIndex)) host.damagePlayer(hit.playerIndex, t.damage, player.index, 'carbine', eye);
+      if (host.isEnemy(player.index, hit.playerIndex)) host.damagePlayer(hit.playerIndex, t.damage, player.index, 'ELIMINATION', eye);
       return;
     }
     if (hit.type === 'body') {
@@ -790,62 +1015,10 @@ export class CombatSystem {
     if (hit.type === 'voxel' || hit.type === 'ground') {
       const start = addScaledVec3(hit.point, direction, -0.1);
       const finish = addScaledVec3(hit.point, direction, t.depthM);
-      const result = host.fracture.carveBeam({ kind: 'beam', start, end: finish, radiusM: t.radius, strength: t.strength }, 'cutter');
+      const result = host.fracture.carveBeam({ kind: 'beam', start, end: finish, radiusM: t.cutRadius, strength: t.strength }, 'cutter', player.index);
       if (hit.type === 'ground') host.markGroundDirty(hit.point[0], hit.point[2], 1.5);
       this.creditDestruction(player.index, result.voxelsRemoved);
     }
-  }
-
-  // ---------------------------------------------------------------- melee
-  private swingMelee(player: V4PlayerRuntime, weapon: 'demo_sledge' | 'grapple_blade', eye: Vec3, direction: Vec3) {
-    const host = this.host;
-    const t = weapon === 'demo_sledge' ? WEAPON_TUNING.sledge : WEAPON_TUNING.blade;
-    if (weapon === 'grapple_blade') {
-      addVelocity(player.mover, scaleVec3(direction, WEAPON_TUNING.blade.lunge));
-      player.mover.momentumBoostTimer = WEAPON_TUNING.blade.boostSec;
-    }
-    let best = -1,
-      bestDistance = Infinity;
-    for (const other of host.players) {
-      if (!other.alive || !host.isEnemy(player.index, other.index)) continue;
-      const offset = subtractVec3(bodyCenter(other.mover), eye);
-      const distance = lengthVec3(offset);
-      if (distance > t.range + 0.5 || distance < 1e-4) continue;
-      if (dotVec3(offset, direction) / distance < t.coneCos) continue;
-      if (host.field.raycast(eye, scaleVec3(offset, 1 / distance), Math.max(0, distance - 0.4))) continue;
-      if (distance < bestDistance) {
-        best = other.index;
-        bestDistance = distance;
-      }
-    }
-    let hitSomething = false;
-    if (best >= 0) {
-      const victim = host.players[best];
-      const flat = normalizeVec3([direction[0], 0, direction[2]]);
-      applyKnockback(victim.mover, [flat[0] * t.knockback, t.lift, flat[2] * t.knockback]);
-      host.creditPlayer(best, player.index, 'melee');
-      host.damagePlayer(best, t.damage, player.index, 'melee', eye);
-      hitSomething = true;
-    } else {
-      const hit = this.raycastWorld(eye, direction, t.range, { ignorePlayer: player.index, water: false });
-      if (hit?.type === 'body') {
-        const ref = this.bodyRef(hit.owner);
-        if (ref) {
-          const speed = (t.knockback * 80) / Math.max(80, ref.mass * 0.25);
-          this.pushBody(ref, [direction[0] * speed, Math.max(1, direction[1] * speed + 2), direction[2] * speed], player.index, 'impact');
-          hitSomething = true;
-        }
-      } else if (hit && (hit.type === 'voxel' || hit.type === 'ground')) {
-        const result = host.fracture.carveSphere(
-          { kind: 'sphere', center: addScaledVec3(hit.point, direction, 0.3), radiusM: t.carveRadius, strength: t.carveStrength, seed: (host.tick * 17 + player.index * 3) | 0, exposeStuds: true },
-          weapon === 'demo_sledge' ? 'sledge' : 'blade'
-        );
-        if (hit.type === 'ground') host.markGroundDirty(hit.point[0], hit.point[2], 1.5);
-        this.creditDestruction(player.index, result.voxelsRemoved);
-        hitSomething = result.voxelsRemoved > 0;
-      }
-    }
-    host.emitCombat({ kind: 'melee_swing', player: player.index, weapon, hit: hitSomething, tick: host.tick });
   }
 
   // ---------------------------------------------------------------- portals
@@ -857,18 +1030,46 @@ export class CombatSystem {
 
   /** Place one end of a player's portal pair on a surface (weapon use and tests). */
   setPortal(playerIndex: number, end: 0 | 1, point: Vec3, normal: Vec3): PortalEnd | null {
-    const player = this.host.players[playerIndex];
+    const host = this.host;
+    const player = host.players[playerIndex];
     const n = normalizeVec3(normal);
     if (lengthVec3(n) < 0.5) return null;
-    const portal: PortalEnd = { center: addScaledVec3(point, n, 0.05), normal: n, radius: WEAPON_TUNING.portal.radius, placedTick: this.host.tick };
+    const t = WEAPON_TUNING.portal;
+    const reference: Vec3 = Math.abs(n[1]) > 0.7 ? viewDirection(player.mover.yaw, 0) : [0, 1, 0];
+    const right = normalizeVec3(crossVec3(reference, n));
+    const up = normalizeVec3(crossVec3(n, right));
+    const center = addScaledVec3(point, n, 0.05);
+    // A wall ring stands on the street so that a Cybercab can drive straight through.
+    if (Math.abs(n[1]) <= 0.7) {
+      const ground = host.groundHeightAt(center[0], center[2]);
+      if (center[1] - t.halfExtent < ground + 0.02) center[1] = ground + t.halfExtent + 0.02;
+    }
+    const portal: PortalEnd = { center, normal: n, right, up, halfExtent: t.halfExtent, probe: addScaledVec3(point, n, -0.1), placedTick: host.tick };
     player.portals[end] = portal;
     player.nextPortal = end === 0 ? 1 : 0;
-    this.host.emitCombat({ kind: 'portal_placed', player: playerIndex, end, center: portal.center, normal: n, tick: this.host.tick });
+    player.portalExpireTick = host.tick + ticksFor(t.lifetimeSec);
+    host.emitCombat({ kind: 'portal_placed', player: playerIndex, end, center: portal.center, normal: n, tick: host.tick });
     return portal;
   }
 
-  /** Exit velocity: the into-portal component leaves along the exit normal, tangential motion carries over, speed x1.15. */
-  static portalExitVelocity(velocity: Vec3, inNormal: Vec3, outNormal: Vec3) {
+  private stepPortalLifetimes() {
+    const host = this.host;
+    for (const player of host.players) {
+      for (const end of [0, 1] as const) {
+        const portal = player.portals[end];
+        if (!portal) continue;
+        const probe = portal.probe;
+        const expired = host.tick >= player.portalExpireTick;
+        const mounted = host.field.isSolidAt(probe[0], probe[1], probe[2]) || probe[1] <= host.groundHeightAt(probe[0], probe[2]) + 0.05;
+        if (!expired && mounted) continue;
+        player.portals[end] = null;
+        host.emitCombat({ kind: 'portal_closed', player: player.index, end, reason: expired ? 'expired' : 'mount_destroyed', tick: host.tick });
+      }
+    }
+  }
+
+  /** Exit velocity: the into-portal component leaves along the exit normal and tangential motion carries over. */
+  static portalExitVelocity(velocity: Vec3, inNormal: Vec3, outNormal: Vec3, scale: number) {
     const speed = lengthVec3(velocity);
     if (speed < 1e-6) return { velocity: scaleVec3(outNormal, 0.5), speedIn: 0, speedOut: 0.5 };
     const into = -dotVec3(velocity, inNormal);
@@ -876,7 +1077,7 @@ export class CombatSystem {
     const projected = addScaledVec3(tangential, outNormal, -dotVec3(tangential, outNormal));
     const along = Math.max(into, 0.2 * speed);
     const direction = normalizeVec3(addScaledVec3(projected, outNormal, along));
-    const speedOut = speed * WEAPON_TUNING.portal.exitScale;
+    const speedOut = speed * scale;
     return { velocity: scaleVec3(direction, speedOut), speedIn: speed, speedOut };
   }
 
@@ -890,6 +1091,11 @@ export class CombatSystem {
     return pairs;
   }
 
+  private insideOpening(point: Vec3, portal: PortalEnd, margin = 0) {
+    const offset = subtractVec3(point, portal.center);
+    return Math.abs(dotVec3(offset, portal.right)) <= portal.halfExtent + margin && Math.abs(dotVec3(offset, portal.up)) <= portal.halfExtent + margin;
+  }
+
   private tryProjectilePortal(projectile: Projectile, direction: Vec3, length: number) {
     if (this.host.tick - projectile.lastPortalTick < ticksFor(WEAPON_TUNING.portal.reentryCooldownSec)) return false;
     for (const { owner, entry, exit } of this.portalPairs()) {
@@ -897,218 +1103,224 @@ export class CombatSystem {
       const s1 = s0 + dotVec3(direction, entry.normal) * length;
       if (!(s0 > 0 && s1 <= 0)) continue;
       const t = s0 / (s0 - s1);
-      const crossing = addScaledVec3(projectile.position, direction, length * t);
-      if (distanceVec3(crossing, entry.center) > entry.radius) continue;
-      const mapped = CombatSystem.portalExitVelocity(projectile.velocity, entry.normal, exit.normal);
+      if (!this.insideOpening(addScaledVec3(projectile.position, direction, length * t), entry)) continue;
+      const mapped = CombatSystem.portalExitVelocity(projectile.velocity, entry.normal, exit.normal, projectile.portalBoostSpent ? 1 : WEAPON_TUNING.portal.exitScale);
       projectile.position = addScaledVec3(exit.center, exit.normal, 0.3);
       projectile.velocity = mapped.velocity;
       projectile.lastPortalTick = this.host.tick;
-      this.portalTraversals++;
-      this.lastPortalRatio = mapped.speedOut / Math.max(1e-9, mapped.speedIn);
-      this.host.emitCombat({ kind: 'portal_traversal', entity: 'projectile', id: projectile.id, owner, speedIn: mapped.speedIn, speedOut: mapped.speedOut, tick: this.host.tick });
+      projectile.portalBoostSpent = true;
+      if (owner !== projectile.owner && this.host.isEnemy(owner, projectile.owner)) projectile.redirectedBy = owner;
+      this.noteTraversal('projectile', projectile.id, owner, mapped.speedIn, mapped.speedOut);
       return true;
     }
     return false;
   }
 
+  private noteTraversal(entity: 'player' | 'projectile' | 'body', id: number, owner: number, speedIn: number, speedOut: number) {
+    this.portalTraversals++;
+    this.lastPortalRatio = speedOut / Math.max(1e-9, speedIn);
+    this.host.emitCombat({ kind: 'portal_traversal', entity, id, owner, speedIn, speedOut, tick: this.host.tick });
+  }
+
   /**
-   * Player traversal, run just before the movement step: the AABB will reach the ring disk this
+   * Player traversal, run just before the movement step: the AABB will reach the opening this
    * tick while moving into it. Checking first lets floor and wall rings swallow the player before
-   * voxel collision stops them.
+   * voxel collision stops them. An obstructed exit rejects the transit.
    */
   traversePlayerPortal(player: V4PlayerRuntime) {
     const host = this.host;
-    const pairs = this.portalPairs();
-    if (pairs.length === 0) return false;
-    const cooldown = ticksFor(WEAPON_TUNING.portal.reentryCooldownSec);
-    {
-      if (!player.alive || host.tick - player.lastPortalTick < cooldown) return false;
-      const mover = player.mover;
-      const height = bodyHeight(mover);
-      for (const { owner, entry, exit } of pairs) {
-        const closingSpeed = -dotVec3(mover.velocity, entry.normal);
-        if (closingSpeed < 0.3) continue;
-        const center = bodyCenter(mover);
-        const s = dotVec3(subtractVec3(center, entry.center), entry.normal);
-        const extent = Math.abs(entry.normal[0]) * APEX_TUNING.halfWidth + Math.abs(entry.normal[1]) * (height / 2) + Math.abs(entry.normal[2]) * APEX_TUNING.halfWidth;
-        if (s > extent + 0.08 + closingSpeed * FIXED_STEP_SEC || s < -0.6) continue;
-        const planar = addScaledVec3(subtractVec3(center, entry.center), entry.normal, -s);
-        if (lengthVec3(planar) > entry.radius) continue;
-        const mapped = CombatSystem.portalExitVelocity(mover.velocity, entry.normal, exit.normal);
-        const exitExtent = Math.abs(exit.normal[0]) * APEX_TUNING.halfWidth + Math.abs(exit.normal[1]) * (height / 2) + Math.abs(exit.normal[2]) * APEX_TUNING.halfWidth;
-        let exitCenter = addScaledVec3(exit.center, exit.normal, exitExtent + 0.12);
-        for (let attempt = 0; attempt < 8; attempt++) {
-          const feet = [exitCenter[0], exitCenter[1] - height / 2, exitCenter[2]];
-          if (!boxOverlapsSolid(this.movementSolid, feet[0] - APEX_TUNING.halfWidth, feet[1], feet[2] - APEX_TUNING.halfWidth, feet[0] + APEX_TUNING.halfWidth, feet[1] + height, feet[2] + APEX_TUNING.halfWidth)) break;
-          exitCenter = addScaledVec3(exitCenter, exit.normal, 0.25);
-        }
-        const yaw = Math.abs(mapped.velocity[0]) + Math.abs(mapped.velocity[2]) > 0.2 ? Math.atan2(-mapped.velocity[0], -mapped.velocity[2]) : mover.yaw;
-        const pitch = mover.pitch;
-        placeMover(mover, [exitCenter[0], exitCenter[1] - height / 2, exitCenter[2]], yaw, mapped.velocity);
-        mover.pitch = pitch;
-        player.previousPosition = copyVec3(mover.position);
-        player.lastPortalTick = host.tick;
-        if (owner !== player.index) {
-          player.portalFlingCredit = owner;
-          player.portalFlingUntilTick = host.tick + ticksFor(WEAPON_TUNING.portal.creditSec);
-          host.creditPlayer(player.index, owner, 'portal_fling');
-        }
-        this.portalTraversals++;
-        this.lastPortalRatio = mapped.speedOut / Math.max(1e-9, mapped.speedIn);
-        host.emitCombat({ kind: 'portal_traversal', entity: 'player', id: player.index, owner, speedIn: mapped.speedIn, speedOut: mapped.speedOut, tick: host.tick });
-        return true;
+    if (!player.alive || host.tick - player.lastPortalTick < ticksFor(WEAPON_TUNING.portal.reentryCooldownSec)) return false;
+    const mover = player.mover;
+    const height = bodyHeight(mover);
+    for (const { owner, entry, exit } of this.portalPairs()) {
+      const closingSpeed = -dotVec3(mover.velocity, entry.normal);
+      if (closingSpeed < 0.3) continue;
+      const center = bodyCenter(mover);
+      const s = dotVec3(subtractVec3(center, entry.center), entry.normal);
+      const extent = Math.abs(entry.normal[0]) * APEX_TUNING.halfWidth + Math.abs(entry.normal[1]) * (height / 2) + Math.abs(entry.normal[2]) * APEX_TUNING.halfWidth;
+      if (s > extent + 0.08 + closingSpeed * FIXED_STEP_SEC || s < -0.6) continue;
+      if (!this.insideOpening(addScaledVec3(center, entry.normal, -s), entry)) continue;
+      const exitExtent = Math.abs(exit.normal[0]) * APEX_TUNING.halfWidth + Math.abs(exit.normal[1]) * (height / 2) + Math.abs(exit.normal[2]) * APEX_TUNING.halfWidth;
+      let exitCenter = addScaledVec3(exit.center, exit.normal, exitExtent + 0.12);
+      let clear = false;
+      for (let attempt = 0; attempt < 4 && !clear; attempt++) {
+        const feet: Vec3 = [exitCenter[0], exitCenter[1] - height / 2, exitCenter[2]];
+        clear =
+          feet[1] >= host.groundHeightAt(feet[0], feet[2]) - 0.45 &&
+          !boxOverlapsSolid(this.movementSolid, feet[0] - APEX_TUNING.halfWidth, feet[1], feet[2] - APEX_TUNING.halfWidth, feet[0] + APEX_TUNING.halfWidth, feet[1] + height, feet[2] + APEX_TUNING.halfWidth);
+        if (!clear) exitCenter = addScaledVec3(exitCenter, exit.normal, 0.25);
       }
+      if (!clear) continue;
+      const mapped = CombatSystem.portalExitVelocity(mover.velocity, entry.normal, exit.normal, player.portalBoostSpent ? 1 : WEAPON_TUNING.portal.exitScale);
+      const yaw = Math.abs(mapped.velocity[0]) + Math.abs(mapped.velocity[2]) > 0.2 ? Math.atan2(-mapped.velocity[0], -mapped.velocity[2]) : mover.yaw;
+      const pitch = mover.pitch;
+      placeMover(mover, [exitCenter[0], exitCenter[1] - height / 2, exitCenter[2]], yaw, mapped.velocity);
+      mover.pitch = pitch;
+      player.previousPosition = copyVec3(mover.position);
+      player.lastPortalTick = host.tick;
+      player.portalBoostSpent = true;
+      if (owner !== player.index && host.isEnemy(owner, player.index)) {
+        player.portalFlingCredit = owner;
+        player.portalFlingUntilTick = host.tick + ticksFor(WEAPON_TUNING.portal.creditSec);
+        host.creditPlayer(player.index, owner);
+      }
+      this.noteTraversal('player', player.index, owner, mapped.speedIn, mapped.speedOut);
+      return true;
     }
     return false;
   }
 
-  /** Wrecked cabs, loose rubble and dummy torsos crossing a ring. */
+  /** Wrecked cabs, loose rubble and dummy torsos crossing an opening. */
   private stepBodyPortals() {
     const host = this.host;
     const pairs = this.portalPairs();
     if (pairs.length === 0) return;
-    const visit = (position: Vec3, previous: Vec3, body: R.RigidBody, id: number, credit: (owner: number) => void) => {
+    const until = host.tick + ticksFor(WEAPON_TUNING.portal.creditSec);
+    const visit = (key: string, position: Vec3, previous: Vec3, body: R.RigidBody, id: number, credit: (owner: number) => void) => {
       for (const { owner, entry, exit } of pairs) {
         const s0 = dotVec3(subtractVec3(previous, entry.center), entry.normal);
         const s1 = dotVec3(subtractVec3(position, entry.center), entry.normal);
         if (!(s0 > 0 && s1 <= 0.4)) continue;
-        const planar = addScaledVec3(subtractVec3(position, entry.center), entry.normal, -s1);
-        if (lengthVec3(planar) > entry.radius * 1.4) continue;
+        if (!this.insideOpening(addScaledVec3(position, entry.normal, -s1), entry, 0.6)) continue;
         const velocity = fromRapierVector(body.linvel());
         if (-dotVec3(velocity, entry.normal) < 0.5) continue;
-        const mapped = CombatSystem.portalExitVelocity(velocity, entry.normal, exit.normal);
+        const mapped = CombatSystem.portalExitVelocity(velocity, entry.normal, exit.normal, this.boostedBodies.has(key) ? 1 : WEAPON_TUNING.portal.exitScale);
+        this.boostedBodies.add(key);
         const target = addScaledVec3(exit.center, exit.normal, 2.2);
         body.setTranslation({ x: target[0], y: target[1], z: target[2] }, true);
         body.setLinvel({ x: mapped.velocity[0], y: mapped.velocity[1], z: mapped.velocity[2] }, true);
         credit(owner);
-        this.portalTraversals++;
-        this.lastPortalRatio = mapped.speedOut / Math.max(1e-9, mapped.speedIn);
-        host.emitCombat({ kind: 'portal_traversal', entity: 'body', id, owner, speedIn: mapped.speedIn, speedOut: mapped.speedOut, tick: host.tick });
-        return true;
+        this.noteTraversal('body', id, owner, mapped.speedIn, mapped.speedOut);
+        return;
       }
-      return false;
     };
-    const until = host.tick + ticksFor(WEAPON_TUNING.portal.creditSec);
     for (const island of host.fracture.islands) {
       if (island.settled || island.desc.massKg > 5000) continue;
-      visit(island.position, island.previousPosition, island.body, island.islandId, (owner) => {
+      visit(thrownKey('island', island.islandId), island.position, island.previousPosition, island.body, island.islandId, (owner) => {
         island.creditPlayer = owner;
         island.creditUntilTick = until;
-        island.creditCause = 'portal_fling';
       });
     }
     for (const cab of host.traffic.cabs) {
       if (cab.mode !== 'wrecked') continue;
-      visit(cab.position, cab.previousPosition, cab.body, cab.id, (owner) => {
+      visit(thrownKey('cybercab', cab.id), cab.position, cab.previousPosition, cab.body, cab.id, (owner) => {
         cab.creditPlayer = owner;
         cab.creditUntilTick = until;
-        cab.creditCause = 'portal_fling';
       });
     }
   }
 
-  private readonly movementSolid = {
-    isSolidVoxel: (ix: number, iy: number, iz: number) => this.host.field.isSolidVoxel(ix, iy, iz),
-    groundHeightAt: (x: number, z: number) => this.host.groundHeightAt(x, z),
-    raycastSolid: () => null,
+  private readonly movementSolid: MovementEnvironment = {
+    isSolidVoxel: (ix, iy, iz) => this.host.field.isSolidVoxel(ix, iy, iz),
+    groundHeightAt: (x, z) => this.host.groundHeightAt(x, z),
+    raycastAnchor: () => null,
     isAnchorValid: () => true,
   };
 
   // ---------------------------------------------------------------- gravity sling
-  private grabSling(player: V4PlayerRuntime, eye: Vec3, direction: Vec3) {
-    const host = this.host;
-    const hit = this.raycastWorld(eye, direction, WEAPON_TUNING.sling.range, { ignorePlayer: player.index, water: false });
-    if (!hit) return false;
-    let target: SlingTarget | null = null;
-    if (hit.type === 'player') {
-      if (!host.isEnemy(player.index, hit.playerIndex)) return false;
-      target = { type: 'player', playerIndex: hit.playerIndex };
-      host.creditPlayer(hit.playerIndex, player.index, 'debris_crush');
-    } else if (hit.type === 'body') {
-      const ref = this.bodyRef(hit.owner);
-      if (!ref) return false;
-      this.pushBody(ref, [0, 2, 0], player.index, 'sling');
-      if (ref.kind === 'island') target = { type: 'island', islandId: ref.island!.islandId };
-      else if (ref.kind === 'cybercab') target = { type: 'cybercab', cabId: ref.cab!.id };
-      else if (ref.kind === 'cable_car') target = { type: 'cable_car', carIndex: ref.car!.index };
-      else target = { type: 'dummy', dummyIndex: ref.dummy!.index };
-    } else if (hit.type === 'voxel') {
-      // Loose rubble stamped into the field is still an island underneath: wake the one nearest the hit.
-      let nearest: VoxelIsland | null = null,
-        nearestDistance = 3;
-      for (const island of host.fracture.islands) {
-        if (!island.settled) continue;
-        const distance = distanceVec3(island.position, hit.point);
-        if (distance < nearestDistance && island.desc.massKg <= 12000) {
-          nearest = island;
-          nearestDistance = distance;
-        }
-      }
-      if (!nearest) return false;
-      this.pushBody({ kind: 'island', body: nearest.body, mass: nearest.desc.massKg, island: nearest }, [0, 2, 0], player.index, 'sling');
-      target = { type: 'island', islandId: nearest.islandId };
+  private updateSling(player: V4PlayerRuntime, input: V4PlayerInput, pressed: Record<string, boolean>) {
+    const sling = player.sling;
+    if (!sling) {
+      if (pressed.fire && player.slingRecoverTicks === 0) this.startLift(player);
+      return;
     }
-    if (!target) return false;
-    player.sling = { target, heldTicks: 0 };
-    host.emitCombat({ kind: 'sling_grab', player: player.index, target, tick: host.tick });
-    return true;
-  }
-
-  private slingBody(target: SlingTarget): BodyRef | null {
-    const traffic = this.host.traffic;
-    switch (target.type) {
-      case 'island': {
-        const island = this.host.fracture.islandById.get(target.islandId);
-        return island ? { kind: 'island', body: island.body, mass: island.desc.massKg, island } : null;
-      }
-      case 'cybercab': {
-        const cab = traffic.cabs.find((candidate) => candidate.id === target.cabId);
-        return cab ? { kind: 'cybercab', body: cab.body, mass: CYBERCAB_DIMENSIONS.massKg, cab } : null;
-      }
-      case 'cable_car': {
-        const car = traffic.cableCars[target.carIndex];
-        return car ? { kind: 'cable_car', body: car.body, mass: CABLE_CAR_DIMENSIONS.massKg, car } : null;
-      }
-      case 'dummy': {
-        const dummy = traffic.dummies[target.dummyIndex];
-        return dummy ? { kind: 'dummy', body: dummy.parts[0].body, mass: DUMMY_MASS_KG, dummy } : null;
-      }
-      default:
-        return null;
+    if (!input.fire) {
+      if (sling.liftTicks > 0) this.dropProp(player);
+      else this.throwProp(player);
+      return;
     }
-  }
-
-  private holdSling(player: V4PlayerRuntime) {
-    const sling = player.sling!;
-    const t = WEAPON_TUNING.sling;
-    const eye = eyePosition(player.mover);
-    const direction = viewDirection(player.mover.yaw, player.mover.pitch);
-    if (sling.target.type === 'player') {
-      const victim = this.host.players[sling.target.playerIndex];
-      if (!victim.alive) {
+    if (sling.liftTicks > 0) {
+      if (sling.target && !this.targetBody(sling.target)) {
         player.sling = null;
         return;
       }
-      const hold = addScaledVec3(eye, direction, t.holdDistance);
-      const offset = subtractVec3(hold, bodyCenter(victim.mover));
-      const desired = scaleVec3(offset, t.holdGain);
-      const speed = lengthVec3(desired);
-      victim.mover.velocity = speed > t.maxHoldSpeed ? scaleVec3(desired, t.maxHoldSpeed / speed) : desired;
-      victim.mover.grounded = false;
-      if (victim.mover.state !== 'ragdoll') {
-        victim.mover.state = 'ragdoll';
-        victim.mover.ragdollTimer = APEX_TUNING.ragdollMinSec;
+      if (--sling.liftTicks > 0) return;
+      this.finishLift(player);
+    }
+    this.holdProp(player);
+  }
+
+  private propClassFor(ref: BodyRef): PropClass {
+    if (ref.kind === 'cybercab') return 'cybercab';
+    if (ref.kind === 'dummy' || ref.island?.pavingBlock) return 'sign';
+    return ref.mass < WEAPON_TUNING.sling.slabMassKg ? 'sign' : 'slab';
+  }
+
+  private startLift(player: V4PlayerRuntime) {
+    const host = this.host;
+    const t = WEAPON_TUNING.sling;
+    const eye = eyePosition(player.mover);
+    const direction = viewDirection(player.mover.yaw, player.mover.pitch);
+    // Live players are never grabbed, so the ray ignores them entirely.
+    const hit = this.raycastWorld(eye, direction, t.range, { players: false, water: false });
+    if (!hit) return;
+    let target: SlingTarget | null = null;
+    if (hit.type === 'body') {
+      const ref = this.bodyRef(hit.owner);
+      if (ref?.kind === 'island' && ref.mass <= t.maxLiftMassKg) target = { type: 'island', islandId: ref.island!.islandId };
+      else if (ref?.kind === 'cybercab') target = { type: 'cybercab', cabId: ref.cab!.id };
+      else if (ref?.kind === 'dummy') target = { type: 'dummy', dummyIndex: ref.dummy!.index };
+    } else {
+      // Rubble stamped into the field is still a prop: take the one nearest the hit.
+      let nearestDistance = 2.5;
+      for (const island of host.fracture.islands) {
+        if (!island.settled || island.desc.massKg > t.maxLiftMassKg) continue;
+        const distance = distanceVec3(island.position, hit.point);
+        if (distance < nearestDistance) {
+          target = { type: 'island', islandId: island.islandId };
+          nearestDistance = distance;
+        }
       }
+    }
+    if (target) {
+      const propClass = this.propClassFor(this.targetBody(target)!);
+      const ticks = ticksFor(t.classes[propClass].liftSec);
+      player.sling = { target, pavingPoint: null, propClass, liftTicks: ticks, liftTotalTicks: ticks };
+    } else if (hit.type === 'ground') {
+      const ticks = ticksFor(t.pavingLiftSec);
+      player.sling = { target: null, pavingPoint: copyVec3(hit.point), propClass: 'sign', liftTicks: ticks, liftTotalTicks: ticks };
+    }
+  }
+
+  private finishLift(player: V4PlayerRuntime) {
+    const host = this.host;
+    const sling = player.sling!;
+    if (!sling.target) {
+      const island = host.fracture.createPavingBlock(sling.pavingPoint!);
+      host.markGroundDirty(island.position[0], island.position[2], 1.5);
+      sling.target = { type: 'island', islandId: island.islandId };
+      host.emitCombat({ kind: 'paving_lifted', player: player.index, position: copyVec3(island.position), tick: host.tick });
+    }
+    const ref = this.targetBody(sling.target);
+    if (!ref) {
+      player.sling = null;
       return;
     }
-    const ref = this.slingBody(sling.target);
+    this.pushBody(ref, [0, 1, 0], player.index, 'sling');
+    host.emitCombat({ kind: 'sling_grab', player: player.index, target: sling.target, tick: host.tick });
+  }
+
+  /** The prop a player is carrying, once lifted. */
+  heldBody(player: V4PlayerRuntime) {
+    const sling = player.sling;
+    return sling && sling.liftTicks === 0 && sling.target ? this.targetBody(sling.target)?.body ?? null : null;
+  }
+
+  private holdProp(player: V4PlayerRuntime) {
+    const sling = player.sling;
+    if (!sling?.target) return;
+    const t = WEAPON_TUNING.sling;
+    const ref = this.targetBody(sling.target);
     if (!ref || ref.body.bodyType() !== R.RigidBodyType.Dynamic) {
       player.sling = null;
       return;
     }
-    const hold = addScaledVec3(eye, direction, t.holdDistance + (ref.kind === 'cable_car' ? 6 : ref.kind === 'cybercab' ? 2.5 : 1.5));
-    const offset = subtractVec3(hold, fromRapierVector(ref.body.translation()));
-    const desired = scaleVec3(offset, t.holdGain);
+    // Big props hang farther out by their own reach, and never drag on the street.
+    const reach = ref.kind === 'cybercab' ? CYBERCAB_DIMENSIONS.lengthM / 2 : ref.island ? Math.min(2, (Math.max(...ref.island.desc.dims) * VOXEL_SIZE_M) / 2) : 0;
+    const hold = addScaledVec3(eyePosition(player.mover), viewDirection(player.mover.yaw, player.mover.pitch), player.slingDistanceM + reach);
+    hold[1] = Math.max(hold[1], this.host.groundHeightAt(hold[0], hold[2]) + 0.4 + reach * 0.5);
+    // The center of mass rides the center mark, so a throw leaves from where the player is aiming.
+    const desired = scaleVec3(subtractVec3(hold, fromRapierVector(ref.body.worldCom())), t.holdGain);
     const speed = lengthVec3(desired);
     const limited = speed > t.maxHoldSpeed ? scaleVec3(desired, t.maxHoldSpeed / speed) : desired;
     ref.body.setLinvel({ x: limited[0], y: limited[1], z: limited[2] }, true);
@@ -1117,28 +1329,38 @@ export class CombatSystem {
     if (ref.island) ref.island.creditUntilTick = Math.max(ref.island.creditUntilTick, this.host.tick + 2);
   }
 
-  private throwSling(player: V4PlayerRuntime) {
+  private throwProp(player: V4PlayerRuntime) {
+    const sling = player.sling;
+    if (!sling?.target) return;
+    player.sling = null;
+    player.slingRecoverTicks = ticksFor(WEAPON_TUNING.sling.recoverSec);
+    const t = WEAPON_TUNING.sling;
+    const ref = this.targetBody(sling.target);
+    if (!ref || ref.body.bodyType() !== R.RigidBodyType.Dynamic) return;
+    const direction = viewDirection(player.mover.yaw, player.mover.pitch);
+    const speed = t.classes[sling.propClass].throwSpeed;
+    this.pushBody(ref, [0, 0, 0], player.index, 'sling');
+    ref.body.setLinvel({ x: direction[0] * speed, y: direction[1] * speed, z: direction[2] * speed }, true);
+    const key = thrownKey(ref.kind, sling.target.type === 'island' ? sling.target.islandId : sling.target.type === 'cybercab' ? sling.target.cabId : sling.target.dummyIndex);
+    this.thrown.set(key, { owner: player.index, propClass: sling.propClass, untilTick: this.host.tick + ticksFor(t.thrownSec), hit: new Set() });
+    this.boostedBodies.delete(key);
+    player.shotsFired++;
+    player.spawnProtectionTicks = 0;
+    this.host.emitCombat({ kind: 'sling_throw', player: player.index, target: sling.target, tick: this.host.tick });
+  }
+
+  /** Let go without throwing (swap, KO, R, or releasing before the lift completes). */
+  private dropProp(player: V4PlayerRuntime) {
     const sling = player.sling;
     if (!sling) return;
     player.sling = null;
-    const t = WEAPON_TUNING.sling;
-    const direction = viewDirection(player.mover.yaw, player.mover.pitch);
-    if (sling.target.type === 'player') {
-      const victim = this.host.players[sling.target.playerIndex];
-      if (victim.alive) {
-        victim.mover.velocity = [0, 0, 0];
-        applyKnockback(victim.mover, [direction[0] * 24, direction[1] * 24 + 4, direction[2] * 24]);
-        this.host.creditPlayer(victim.index, player.index, 'debris_crush');
-      }
-    } else {
-      const ref = this.slingBody(sling.target);
-      if (ref && ref.body.bodyType() === R.RigidBodyType.Dynamic) {
-        const speed = t.throwSpeed * Math.min(1, Math.sqrt(3500 / Math.max(1, ref.mass)));
-        ref.body.setLinvel({ x: direction[0] * speed, y: direction[1] * speed + 2, z: direction[2] * speed }, true);
-        this.pushBody(ref, [0, 0, 0], player.index, 'sling');
-      }
+    if (!sling.target || sling.liftTicks > 0) return;
+    const ref = this.targetBody(sling.target);
+    if (ref && ref.body.bodyType() === R.RigidBodyType.Dynamic) {
+      const v = player.mover.velocity;
+      ref.body.setLinvel({ x: v[0] * 0.3, y: 0, z: v[2] * 0.3 }, true);
     }
-    this.host.emitCombat({ kind: 'sling_throw', player: player.index, target: sling.target, tick: this.host.tick });
+    this.host.emitCombat({ kind: 'sling_drop', player: player.index, target: sling.target, tick: this.host.tick });
   }
 
   // ---------------------------------------------------------------- structural winch
@@ -1186,16 +1408,16 @@ export class CombatSystem {
     return addScaledVec3(fromRapierVector(body.translation()), rotateVec3(fromRapierRotation(body.rotation()), local), 1);
   }
 
-  private anchorBody(anchor: WinchAnchor): BodyRef | null {
+  private anchorBody(anchor: WinchAnchor | ChargeMount): BodyRef | null {
     switch (anchor.type) {
       case 'island':
-        return this.slingBody({ type: 'island', islandId: anchor.islandId });
+        return this.targetBody({ type: 'island', islandId: anchor.islandId });
       case 'cybercab':
-        return this.slingBody({ type: 'cybercab', cabId: anchor.cabId });
+        return this.targetBody({ type: 'cybercab', cabId: anchor.cabId });
       case 'cable_car':
-        return this.slingBody({ type: 'cable_car', carIndex: anchor.carIndex });
+        return this.carBody(anchor.carIndex);
       case 'dummy':
-        return this.slingBody({ type: 'dummy', dummyIndex: anchor.dummyIndex });
+        return this.targetBody({ type: 'dummy', dummyIndex: anchor.dummyIndex });
       default:
         return null;
     }
@@ -1217,9 +1439,20 @@ export class CombatSystem {
     }
   }
 
+  /** A grapple hook on a vehicle or loose prop rides along with it. */
+  grappleFollow(collider: R.Collider, point: Vec3): (() => Vec3 | null) | null {
+    const owner = this.host.registry.get(collider.handle);
+    if (!owner || owner.type === 'ground' || owner.type === 'member') return null;
+    const ref = this.bodyRef(owner);
+    if (!ref) return null;
+    const local = this.toLocal(ref.body, point);
+    const body = ref.body;
+    return () => (body.isValid() ? this.toWorld(body, local) : null);
+  }
+
   /** A member that ripped out became an island: re-anchor the cable to it. */
   private followDetachedMember(anchor: WinchAnchor): WinchAnchor {
-    if (anchor.type !== 'member' || !this.host.fracture.isMemberDetached(anchor.memberId)) return anchor;
+    if (anchor.type !== 'member' || !this.host.fracture.generator.detached[anchor.memberId]) return anchor;
     for (const island of this.host.fracture.islands) {
       if (island.memberIds.includes(anchor.memberId)) return { type: 'island', islandId: island.islandId, local: this.toLocal(island.body, anchor.point) };
     }
@@ -1260,9 +1493,8 @@ export class CombatSystem {
   private applyTension(cable: WinchCable, anchor: WinchAnchor, point: Vec3, direction: Vec3, force: number) {
     const host = this.host;
     const t = WEAPON_TUNING.winch;
-    const env = host.trafficEmitter;
     if (anchor.type === 'member') {
-      if (host.fracture.loadMember(anchor.memberId, force, direction)) host.emitCombat({ kind: 'winch_rip', player: cable.owner, position: point, tick: host.tick });
+      if (!host.fracture.isFailing(anchor.memberId) && host.fracture.loadMember(anchor.memberId, force, direction)) host.emitCombat({ kind: 'winch_rip', player: cable.owner, position: point, tick: host.tick });
       return;
     }
     if (anchor.type === 'ground') return;
@@ -1271,7 +1503,7 @@ export class CombatSystem {
       const deltaV = Math.min(t.maxDeltaVPerTick, (force / 85) * FIXED_STEP_SEC);
       addVelocity(player.mover, scaleVec3(direction, deltaV));
       player.mover.grounded = false;
-      if (anchor.playerIndex !== cable.owner) host.creditPlayer(anchor.playerIndex, cable.owner, 'debris_crush');
+      if (anchor.playerIndex !== cable.owner) host.creditPlayer(anchor.playerIndex, cable.owner);
       return;
     }
     const ref = this.anchorBody(anchor);
@@ -1296,13 +1528,10 @@ export class CombatSystem {
   }
 
   // ---------------------------------------------------------------- vortex
-  private aimPoint(player: V4PlayerRuntime, eye: Vec3, direction: Vec3, range: number) {
-    const hit = this.raycastWorld(eye, direction, range, { ignorePlayer: player.index, players: false, water: false });
-    return hit ? addScaledVec3(hit.point, hit.normal, 0.6) : addScaledVec3(eye, direction, range * 0.5);
-  }
-
   private deployVortex(player: V4PlayerRuntime, eye: Vec3, direction: Vec3) {
-    const center = this.aimPoint(player, eye, direction, WEAPON_TUNING.vortex.range);
+    const range = WEAPON_TUNING.vortex.range;
+    const hit = this.raycastWorld(eye, direction, range, { ignorePlayer: player.index, players: false, water: false });
+    const center = hit ? addScaledVec3(hit.point, hit.normal, 0.6) : addScaledVec3(eye, direction, range * 0.5);
     center[1] = Math.max(center[1], this.host.groundHeightAt(center[0], center[2]) + 1.6);
     this.vortices.push({ id: this.nextId++, owner: player.index, center, startTick: this.host.tick, stage: 'pull', rubbleReactivated: 0, islands: [], cabs: [], dummies: [], players: [] });
     this.host.emitCombat({ kind: 'vortex_spawn', player: player.index, position: center, tick: this.host.tick });
@@ -1356,7 +1585,6 @@ export class CombatSystem {
         cab.body.setLinvel({ x: v.x + (desired[0] - v.x) * 0.12, y: v.y + (desired[1] - v.y) * 0.12, z: v.z + (desired[2] - v.z) * 0.12 }, true);
         cab.creditPlayer = vortex.owner;
         cab.creditUntilTick = host.tick + ticksFor(3);
-        cab.creditCause = 'vehicle_crush';
       }
       for (const dummy of host.traffic.dummies) {
         const desired = pull(dummy.parts[0].position, DUMMY_MASS_KG);
@@ -1375,7 +1603,7 @@ export class CombatSystem {
         const v = player.mover.velocity;
         player.mover.velocity = lerpVec3(v, desired, 0.12);
         player.mover.grounded = false;
-        host.creditPlayer(player.index, vortex.owner, 'debris_crush');
+        host.creditPlayer(player.index, vortex.owner);
       }
     }
   }
@@ -1396,7 +1624,6 @@ export class CombatSystem {
       island.body.setLinvel({ x: out[0] * speed, y: t.flingLift, z: out[2] * speed }, true);
       island.creditPlayer = vortex.owner;
       island.creditUntilTick = until;
-      island.creditCause = 'debris_crush';
     }
     for (const id of vortex.cabs) {
       const cab = host.traffic.cabs.find((candidate) => candidate.id === id);
@@ -1405,7 +1632,6 @@ export class CombatSystem {
       cab.body.setLinvel({ x: out[0] * t.flingSpeed * 0.8, y: t.flingLift, z: out[2] * t.flingSpeed * 0.8 }, true);
       cab.creditPlayer = vortex.owner;
       cab.creditUntilTick = until;
-      cab.creditCause = 'vehicle_crush';
     }
     for (const index of vortex.dummies) {
       const dummy = host.traffic.dummies[index];
@@ -1417,204 +1643,230 @@ export class CombatSystem {
       if (!player.alive) continue;
       const out = outward(bodyCenter(player.mover));
       applyKnockback(player.mover, [out[0] * 14, 5, out[2] * 14]);
-      host.creditPlayer(index, vortex.owner, 'debris_crush');
-      host.damagePlayer(index, t.damage, vortex.owner, 'debris_crush', vortex.center);
+      host.creditPlayer(index, vortex.owner);
+      host.damagePlayer(index, t.damage, vortex.owner, 'ELIMINATION', vortex.center);
     }
     host.emitCombat({ kind: 'vortex_fling', player: vortex.owner, position: vortex.center, tick: host.tick });
   }
 
-  // ---------------------------------------------------------------- C4
-  private plantCharge(player: V4PlayerRuntime, eye: Vec3, direction: Vec3) {
-    const host = this.host;
-    const hit = this.raycastWorld(eye, direction, WEAPON_TUNING.charges.range, { ignorePlayer: player.index, players: false, water: false });
-    if (!hit) return false;
-    const owned = this.charges.filter((charge) => charge.owner === player.index);
-    if (owned.length >= WEAPON_TUNING.charges.max) this.charges.splice(this.charges.indexOf(owned[0]), 1);
-    let attachedIsland = -1;
-    let attachedLocal: Vec3 = [0, 0, 0];
-    if (hit.type === 'body' && hit.owner?.type === 'island') {
-      const island = host.fracture.islandById.get(hit.owner.islandId);
-      if (island) {
-        attachedIsland = island.islandId;
-        attachedLocal = this.toLocal(island.body, hit.point);
-      }
-    }
-    const charge: PlantedCharge = { id: this.nextId++, owner: player.index, position: addScaledVec3(hit.point, hit.normal, 0.05), attachedIsland, attachedLocal, plantedTick: host.tick, detonateTick: -1 };
-    this.charges.push(charge);
-    host.emitCombat({ kind: 'charge_planted', player: player.index, position: charge.position, tick: host.tick });
-    return true;
+  // ---------------------------------------------------------------- C4 breach charges
+  private noteC4(event: V4C4EventKind, chargeId: number, owner: number, position: Vec3) {
+    const tick = this.host.tick;
+    this.c4Events.push({ id: this.nextId++, kind: event, chargeId, owner, position: copyVec3(position), tick });
+    while (this.c4Events.length > 32 || (this.c4Events.length > 0 && tick - this.c4Events[0].tick > TICKS_PER_SECOND)) this.c4Events.shift();
+    this.host.emitCombat({ kind: 'c4', event, chargeId, player: owner, position: copyVec3(position), tick });
   }
 
-  /** Plant a satchel at an exact point (tests and bots). */
-  plantChargeAt(owner: number, position: Vec3) {
-    const charge: PlantedCharge = { id: this.nextId++, owner, position: copyVec3(position), attachedIsland: -1, attachedLocal: [0, 0, 0], plantedTick: this.host.tick, detonateTick: -1 };
+  private updateBreachCharge(player: V4PlayerRuntime, input: V4PlayerInput) {
+    if (input.breachCharge) {
+      player.c4HoldTicks++;
+      // A hold never throws a charge, armed ones or not.
+      if (!player.c4HoldSpent && player.c4HoldTicks >= ticksFor(WEAPON_TUNING.breachCharge.holdSec)) {
+        player.c4HoldSpent = true;
+        this.detonateCharges(player);
+      }
+      return;
+    }
+    if (player.c4HoldTicks > 0 && !player.c4HoldSpent) this.throwCharge(player);
+    player.c4HoldTicks = 0;
+    player.c4HoldSpent = false;
+  }
+
+  private throwCharge(player: V4PlayerRuntime) {
+    const t = WEAPON_TUNING.breachCharge;
+    let slot = -1;
+    if (this.host.mode === 'solo') {
+      const owned = this.charges.filter((charge) => charge.owner === player.index);
+      if (owned.length >= t.sandboxMaxDeployed) this.charges.splice(this.charges.indexOf(owned[0]), 1);
+    } else {
+      slot = player.c4Slots.findIndex((candidate) => candidate.chargeId < 0 && candidate.rechargeTicks === 0);
+      if (slot < 0) return;
+    }
+    const eye = eyePosition(player.mover);
+    const direction = viewDirection(player.mover.yaw, player.mover.pitch);
+    // Thrown by the left hand, along the center mark.
+    const position = addScaledVec3(eye, direction, 0.45);
+    const charge: C4Charge = { id: this.nextId++, owner: player.index, slot, position, velocity: scaleVec3(direction, t.throwSpeed), mount: null, thrownTick: this.host.tick, stuckTick: -1, armed: false };
     this.charges.push(charge);
+    if (slot >= 0) player.c4Slots[slot].chargeId = charge.id;
+    player.spawnProtectionTicks = 0;
+    this.noteC4('thrown', charge.id, player.index, position);
+  }
+
+  /** Remove a charge and start its slot's recharge timer. */
+  private removeCharge(index: number) {
+    const [charge] = this.charges.splice(index, 1);
+    const slot = this.host.players[charge.owner]?.c4Slots[charge.slot];
+    if (slot && slot.chargeId === charge.id) {
+      slot.chargeId = -1;
+      slot.rechargeTicks = ticksFor(WEAPON_TUNING.breachCharge.rechargeSec);
+    }
     return charge;
   }
 
+  /** On KO every deployed charge is removed and its timer starts. */
+  removeChargesOf(owner: number) {
+    for (let index = this.charges.length - 1; index >= 0; index--) if (this.charges[index].owner === owner) this.removeCharge(index);
+  }
+
+  /** Shoot the blinking tab: the first enemy charge on the ray (before `maxDistance`) is disabled. */
+  private defuseAlong(origin: Vec3, direction: Vec3, maxDistance: number, attacker: number) {
+    const host = this.host;
+    let best = -1,
+      bestDistance = maxDistance + WEAPON_TUNING.breachCharge.tabRadius;
+    const end = addScaledVec3(origin, direction, bestDistance);
+    for (let index = 0; index < this.charges.length; index++) {
+      const charge = this.charges[index];
+      if (host.mode !== 'solo' && !host.isEnemy(attacker, charge.owner)) continue;
+      const { distance, t } = pointSegmentDistance(charge.position, origin, end);
+      if (distance <= WEAPON_TUNING.breachCharge.tabRadius && t * bestDistance <= maxDistance + 0.05 && t * bestDistance <= bestDistance) {
+        best = index;
+        bestDistance = t * bestDistance;
+        break;
+      }
+    }
+    if (best < 0) return false;
+    const charge = this.removeCharge(best);
+    this.noteC4('defused', charge.id, charge.owner, charge.position);
+    return true;
+  }
+
+  /** Detonate every armed charge of this player together. */
   detonateCharges(player: V4PlayerRuntime) {
-    let stagger = 0;
-    for (const charge of this.charges) {
-      if (charge.owner !== player.index || charge.detonateTick >= 0) continue;
-      charge.detonateTick = this.host.tick + stagger;
-      stagger += 3;
+    const host = this.host;
+    const t = WEAPON_TUNING.breachCharge;
+    const ready: C4Charge[] = [];
+    for (let index = this.charges.length - 1; index >= 0; index--) {
+      if (this.charges[index].owner === player.index && this.charges[index].armed) ready.unshift(this.removeCharge(index));
+    }
+    for (const charge of ready) {
+      // Charges on posts and piles drop what they hold up.
+      for (const member of host.fracture.generator.members) {
+        if (member.indestructible || host.fracture.generator.detached[member.id] || (member.kind !== 'post' && member.kind !== 'pile')) continue;
+        const box = member.box;
+        const nx = clamp(charge.position[0], voxelMinX(box[0]), voxelMinX(box[3]));
+        const ny = clamp(charge.position[1], voxelMinY(box[1]), voxelMinY(box[4]));
+        const nz = clamp(charge.position[2], voxelMinZ(box[2]), voxelMinZ(box[5]));
+        if (Math.hypot(nx - charge.position[0], ny - charge.position[1], nz - charge.position[2]) > t.postRadius) continue;
+        const lean = normalizeVec3([member.center[0] - charge.position[0], 0, member.center[2] - charge.position[2]]);
+        host.fracture.failMember(member.id, lean, 'charge', 2.5, player.index);
+      }
+      this.noteC4('detonated', charge.id, charge.owner, charge.position);
+      this.explode(
+        charge.position,
+        charge.position,
+        { craterRadius: t.craterRadius, strength: t.strength, blastRadius: t.blastRadius, damage: t.damage, knockback: t.knockback, selfDamage: (amount) => amount * t.selfDamageScale, source: 'c4', cause: 'charge', seed: (charge.id * 104729 + host.seed) | 0 },
+        charge.owner
+      );
     }
   }
 
   private stepCharges() {
     const host = this.host;
-    const t = WEAPON_TUNING.charges;
+    const t = WEAPON_TUNING.breachCharge;
     for (let index = 0; index < this.charges.length; ) {
       const charge = this.charges[index];
-      if (charge.attachedIsland >= 0) {
-        const island = host.fracture.islandById.get(charge.attachedIsland);
-        if (island) charge.position = this.toWorld(island.body, charge.attachedLocal);
-      }
-      if (charge.detonateTick < 0 || charge.detonateTick > host.tick) {
-        index++;
-        continue;
-      }
-      this.charges.splice(index, 1);
-      // Satchels on piers and posts drop whole members, so a few charges can bring down a block.
-      for (const member of host.fracture.generator.members) {
-        if (member.indestructible || host.fracture.isMemberDetached(member.id)) continue;
-        const box = member.box;
-        const nx = clamp(charge.position[0], voxelMinX(box[0]), voxelMinX(box[3]));
-        const ny = clamp(charge.position[1], voxelMinY(box[1]), voxelMinY(box[4]));
-        const nz = clamp(charge.position[2], voxelMinZ(box[2]), voxelMinZ(box[5]));
-        if (Math.hypot(nx - charge.position[0], ny - charge.position[1], nz - charge.position[2]) > t.memberRadius) continue;
-        if (member.kind === 'post' || member.kind === 'pile' || member.kind === 'wall') {
-          const lean = normalizeVec3([member.center[0] - charge.position[0], 0, member.center[2] - charge.position[2]]);
-          host.fracture.failMember(member.id, lean, 'charge', 2.5);
-        }
-      }
-      this.explode(charge.position, { radius: t.radius, strength: t.strength, damage: t.damage, knockback: t.knockback, lift: t.lift, selfDamageScale: 0.3, weapon: 'demo_charges', seed: charge.id * 104729 + host.seed }, charge.owner);
-      host.emitCombat({ kind: 'charge_detonated', player: charge.owner, position: charge.position, tick: host.tick });
-    }
-  }
-
-  // ---------------------------------------------------------------- smoke
-  private deploySmoke(player: V4PlayerRuntime, eye: Vec3, direction: Vec3) {
-    const t = WEAPON_TUNING.smoke;
-    const center = this.aimPoint(player, eye, direction, t.range);
-    center[1] = Math.max(center[1], this.host.groundHeightAt(center[0], center[2]) + (t.gridDim * t.cellSizeM) / 2 - 1.5);
-    const count = t.gridDim ** 3;
-    const shape = new Float32Array(count);
-    const half = (t.gridDim * t.cellSizeM) / 2;
-    const id = this.nextId++;
-    for (let z = 0; z < t.gridDim; z++)
-      for (let y = 0; y < t.gridDim; y++)
-        for (let x = 0; x < t.gridDim; x++) {
-          const dx = (x + 0.5) * t.cellSizeM - half,
-            dy = (y + 0.5) * t.cellSizeM - half,
-            dz = (z + 0.5) * t.cellSizeM - half;
-          const r = Math.sqrt(dx * dx + dy * dy * 1.6 + dz * dz) / half;
-          const jitter = 0.85 + 0.3 * hashUnit3(x, y, z, id * 92821 + this.host.seed);
-          shape[x + t.gridDim * (y + t.gridDim * z)] = clamp((1 - r) * 1.6 * jitter, 0, 1);
-        }
-    this.smokes.push({ id, owner: player.index, center, startTick: this.host.tick, shape, intact: new Float32Array(count).fill(1) });
-    this.host.emitCombat({ kind: 'smoke_deployed', player: player.index, position: center, tick: this.host.tick });
-  }
-
-  private carveSmokeSphere(smoke: SmokeVolume, point: Vec3, radius: number) {
-    const t = WEAPON_TUNING.smoke;
-    const half = (t.gridDim * t.cellSizeM) / 2;
-    let carved = false;
-    for (let z = 0; z < t.gridDim; z++)
-      for (let y = 0; y < t.gridDim; y++)
-        for (let x = 0; x < t.gridDim; x++) {
-          const cell: Vec3 = [smoke.center[0] - half + (x + 0.5) * t.cellSizeM, smoke.center[1] - half + (y + 0.5) * t.cellSizeM, smoke.center[2] - half + (z + 0.5) * t.cellSizeM];
-          if (distanceVec3(cell, point) > radius) continue;
-          smoke.intact[x + t.gridDim * (y + t.gridDim * z)] = 0;
-          carved = true;
-        }
-    return carved;
-  }
-
-  private carveSmokeAlong(from: Vec3, to: Vec3, radius: number) {
-    if (this.smokes.length === 0) return;
-    const t = WEAPON_TUNING.smoke;
-    const half = (t.gridDim * t.cellSizeM) / 2;
-    for (const smoke of this.smokes) {
-      const { distance } = pointSegmentDistance(smoke.center, from, to);
-      if (distance > half * 1.8) continue;
-      let carved = false;
-      for (let z = 0; z < t.gridDim; z++)
-        for (let y = 0; y < t.gridDim; y++)
-          for (let x = 0; x < t.gridDim; x++) {
-            const cell: Vec3 = [smoke.center[0] - half + (x + 0.5) * t.cellSizeM, smoke.center[1] - half + (y + 0.5) * t.cellSizeM, smoke.center[2] - half + (z + 0.5) * t.cellSizeM];
-            if (pointSegmentDistance(cell, from, to).distance > radius) continue;
-            smoke.intact[x + t.gridDim * (y + t.gridDim * z)] = 0;
-            carved = true;
+      const mount = charge.mount;
+      if (mount) {
+        if (mount.type === 'surface') {
+          const probe = mount.probe;
+          const held = host.field.isSolidAt(probe[0], probe[1], probe[2]) || probe[1] <= host.groundHeightAt(probe[0], probe[2]) + 0.05;
+          if (!held) {
+            charge.mount = null;
+            charge.velocity = [0, 0, 0];
+            charge.thrownTick = host.tick;
           }
-      if (carved) this.host.emitCombat({ kind: 'smoke_carved', from: copyVec3(from), to: copyVec3(to), radius, tick: this.host.tick });
-    }
-  }
-
-  private stepSmoke() {
-    const t = WEAPON_TUNING.smoke;
-    const recover = t.recoverPerSec * FIXED_STEP_SEC;
-    for (let index = this.smokes.length - 1; index >= 0; index--) {
-      const smoke = this.smokes[index];
-      if (this.host.tick - smoke.startTick >= ticksFor(t.lifeSec)) {
-        this.smokes.splice(index, 1);
-        continue;
-      }
-      const intact = smoke.intact;
-      for (let cell = 0; cell < intact.length; cell++) if (intact[cell] < 1) intact[cell] = Math.min(1, intact[cell] + recover);
-    }
-  }
-
-  /** Density field of a smoke volume at the current tick (growth, fade and carving applied). */
-  smokeDensity(smoke: SmokeVolume) {
-    const t = WEAPON_TUNING.smoke;
-    const age = (this.host.tick - smoke.startTick) / TICKS_PER_SECOND;
-    const grow = clamp(age / t.growSec, 0, 1);
-    const fade = clamp((t.lifeSec - age) / 2, 0, 1);
-    const density = new Float32Array(smoke.shape.length);
-    for (let cell = 0; cell < density.length; cell++) density[cell] = smoke.shape[cell] * smoke.intact[cell] * grow * fade;
-    return density;
-  }
-
-  // ---------------------------------------------------------------- orbital rod
-  private placeBeacon(player: V4PlayerRuntime, eye: Vec3, direction: Vec3) {
-    const hit = this.raycastWorld(eye, direction, WEAPON_TUNING.orbital.range, { ignorePlayer: player.index, players: false, water: false });
-    if (!hit) return false;
-    this.callOrbital(player.index, hit.point);
-    return true;
-  }
-
-  /** Mark an orbital strike point (weapon use and tests). */
-  callOrbital(owner: number, position: Vec3) {
-    const beacon: OrbitalBeacon = { id: this.nextId++, owner, position: copyVec3(position), strikeTick: this.host.tick + ticksFor(WEAPON_TUNING.orbital.delaySec) };
-    this.beacons.push(beacon);
-    this.host.emitCombat({ kind: 'orbital_beacon', player: owner, position: beacon.position, tick: this.host.tick });
-    return beacon;
-  }
-
-  private stepBeacons() {
-    const host = this.host;
-    const t = WEAPON_TUNING.orbital;
-    for (let index = 0; index < this.beacons.length; ) {
-      const beacon = this.beacons[index];
-      if (beacon.strikeTick > host.tick) {
+        } else {
+          const ref = this.anchorBody(mount);
+          if (ref) charge.position = this.toWorld(ref.body, mount.local);
+          else {
+            charge.mount = null;
+            charge.velocity = [0, 0, 0];
+            charge.thrownTick = host.tick;
+          }
+        }
+        if (charge.mount && !charge.armed && host.tick - charge.stuckTick >= ticksFor(t.armSec)) {
+          charge.armed = true;
+          this.noteC4('armed', charge.id, charge.owner, charge.position);
+        }
         index++;
         continue;
       }
-      this.beacons.splice(index, 1);
-      const [x, , z] = beacon.position;
+      charge.velocity[1] -= t.gravity * FIXED_STEP_SEC;
+      const travel = scaleVec3(charge.velocity, FIXED_STEP_SEC);
+      const length = lengthVec3(travel);
+      if (length > 1e-9) {
+        const direction = scaleVec3(travel, 1 / length);
+        // Charges never stick to living players.
+        const hit = this.raycastWorld(charge.position, direction, length, { players: false, water: true });
+        if (hit && hit.type !== 'water') {
+          charge.position = addScaledVec3(hit.point, hit.normal, 0.06);
+          charge.velocity = [0, 0, 0];
+          charge.stuckTick = host.tick;
+          const ref = hit.type === 'body' ? this.bodyRef(hit.owner) : null;
+          if (ref) {
+            const local = this.toLocal(ref.body, charge.position);
+            charge.mount =
+              ref.kind === 'island'
+                ? { type: 'island', islandId: ref.island!.islandId, local }
+                : ref.kind === 'cybercab'
+                  ? { type: 'cybercab', cabId: ref.cab!.id, local }
+                  : ref.kind === 'cable_car'
+                    ? { type: 'cable_car', carIndex: ref.car!.index, local }
+                    : { type: 'dummy', dummyIndex: ref.dummy!.index, local };
+          } else charge.mount = { type: 'surface', probe: addScaledVec3(hit.point, hit.normal, -0.1) };
+          this.noteC4('stuck', charge.id, charge.owner, charge.position);
+          index++;
+          continue;
+        }
+        charge.position = addScaledVec3(charge.position, direction, length);
+        const lost = hit?.type === 'water' || host.tick - charge.thrownTick > ticksFor(t.flightSec) || charge.position[1] < -10;
+        if (lost) {
+          this.removeCharge(index);
+          continue;
+        }
+      }
+      index++;
+    }
+  }
+
+  // ---------------------------------------------------------------- overhead strike
+  /** Mark an overhead strike point (weapon use and tests). */
+  callAirstrike(owner: number, position: Vec3) {
+    const strike: Airstrike = { id: this.nextId++, owner, position: copyVec3(position), strikeTick: this.host.tick + ticksFor(WEAPON_TUNING.airstrike.delaySec) };
+    this.airstrikes.push(strike);
+    this.host.emitCombat({ kind: 'airstrike_marked', player: owner, position: strike.position, tick: this.host.tick });
+    return strike;
+  }
+
+  private stepAirstrikes() {
+    const host = this.host;
+    const t = WEAPON_TUNING.airstrike;
+    for (let index = 0; index < this.airstrikes.length; ) {
+      const strike = this.airstrikes[index];
+      if (strike.strikeTick > host.tick) {
+        index++;
+        continue;
+      }
+      this.airstrikes.splice(index, 1);
+      const [x, , z] = strike.position;
       const ground = host.groundHeightAt(x, z);
       // Lean split sections toward the bay (-Z) so towers fall into the water.
-      host.fracture.failColumn(x, z, t.columnRadius, ground - 1, [0, 0, -1.4]);
-      const beam = host.fracture.carveBeam({ kind: 'beam', start: [x, 95, z], end: [x, ground - 0.4, z], radiusM: t.beamRadius, strength: 6 }, 'orbital');
-      this.creditDestruction(beacon.owner, beam.voxelsRemoved);
-      this.explode([x, ground + 0.4, z], { radius: t.blastRadius, strength: 5, damage: t.damage, knockback: t.knockback, lift: 8, selfDamageScale: 0.5, weapon: 'orbital_beacon', seed: beacon.id * 15485863 + host.seed }, beacon.owner);
-      host.emitCombat({ kind: 'orbital_strike', player: beacon.owner, position: [x, ground, z], tick: host.tick });
+      host.fracture.failColumn(x, z, t.columnRadius, ground - 1, [0, 0, -1.4], strike.owner);
+      const beam = host.fracture.carveBeam({ kind: 'beam', start: [x, 95, z], end: [x, ground - 0.4, z], radiusM: t.beamRadius, strength: 6 }, 'airstrike', strike.owner);
+      this.creditDestruction(strike.owner, beam.voxelsRemoved);
+      this.explode(
+        [x, ground + 0.4, z],
+        [x, ground + 0.4, z],
+        { craterRadius: t.blastRadius, strength: 5, blastRadius: t.blastRadius * 1.6, damage: t.damage, knockback: t.knockback, selfDamage: (amount) => amount * 0.5, source: 'airstrike', cause: 'airstrike', seed: (strike.id * 15485863 + host.seed) | 0 },
+        strike.owner
+      );
+      host.emitCombat({ kind: 'airstrike_impact', player: strike.owner, position: [x, ground, z], tick: host.tick });
     }
   }
 
   // ---------------------------------------------------------------- step
-  /** Advance projectiles, tethers, vortices, charges, smoke and beacons. Runs before the Rapier step. */
+  /** Tethers and vortices push bodies before the Rapier step. */
   stepBeforePhysics() {
     this.stepWinches();
     this.stepVortices();
@@ -1623,10 +1875,11 @@ export class CombatSystem {
   /** Runs after the Rapier step and after player movement. */
   stepAfterPhysics() {
     this.stepProjectiles();
+    this.stepPortalLifetimes();
     this.stepBodyPortals();
     this.stepCharges();
-    this.stepBeacons();
-    this.stepSmoke();
+    this.stepAirstrikes();
+    for (const [key, prop] of this.thrown) if (this.host.tick > prop.untilTick) this.thrown.delete(key);
   }
 
   // ---------------------------------------------------------------- output
@@ -1635,7 +1888,7 @@ export class CombatSystem {
       snapshot.projectiles.push({ id: projectile.id, kind: projectile.kind, position: lerpVec3(projectile.previousPosition, projectile.position, alpha), velocity: copyVec3(projectile.velocity) });
     for (const player of this.host.players)
       player.portals.forEach((portal, end) => {
-        if (portal) snapshot.portals.push({ owner: player.index, end: end as 0 | 1, center: copyVec3(portal.center), normal: copyVec3(portal.normal), radius: portal.radius });
+        if (portal) snapshot.portals.push({ owner: player.index, end: end as 0 | 1, center: copyVec3(portal.center), normal: copyVec3(portal.normal), up: copyVec3(portal.up), halfExtent: portal.halfExtent });
       });
     for (const cable of this.cables) {
       const a = this.anchorPoint(cable.a),
@@ -1644,18 +1897,8 @@ export class CombatSystem {
     }
     for (const vortex of this.vortices)
       snapshot.vortices.push({ id: vortex.id, center: copyVec3(vortex.center), radius: WEAPON_TUNING.vortex.radius, stage: vortex.stage, ageSec: (this.host.tick - vortex.startTick) / TICKS_PER_SECOND });
-    for (const smoke of this.smokes)
-      snapshot.smokeVolumes.push({
-        id: smoke.id,
-        center: copyVec3(smoke.center),
-        radius: (WEAPON_TUNING.smoke.gridDim * WEAPON_TUNING.smoke.cellSizeM) / 2,
-        ageSec: (this.host.tick - smoke.startTick) / TICKS_PER_SECOND,
-        cellSizeM: WEAPON_TUNING.smoke.cellSizeM,
-        gridDim: WEAPON_TUNING.smoke.gridDim,
-        density: this.smokeDensity(smoke),
-      });
-    for (const charge of this.charges) snapshot.charges.push({ id: charge.id, owner: charge.owner, position: copyVec3(charge.position) });
-    for (const beacon of this.beacons) snapshot.beacons.push({ id: beacon.id, owner: beacon.owner, position: copyVec3(beacon.position), secondsLeft: (beacon.strikeTick - this.host.tick) / TICKS_PER_SECOND });
+    for (const charge of this.charges) snapshot.charges.push({ id: charge.id, owner: charge.owner, position: copyVec3(charge.position), stuck: charge.mount !== null, armed: charge.armed });
+    for (const strike of this.airstrikes) snapshot.airstrikes.push({ id: strike.id, owner: strike.owner, position: copyVec3(strike.position), secondsLeft: (strike.strikeTick - this.host.tick) / TICKS_PER_SECOND });
   }
 
   hashInto(hasher: StateHasher) {
@@ -1666,15 +1909,21 @@ export class CombatSystem {
       hasher.addInteger(projectile.id);
       hasher.addVec3(projectile.position);
       hasher.addVec3(projectile.velocity);
+      hasher.addInteger(projectile.fuseTick);
     }
     for (const cable of this.cables) hasher.addNumber(cable.tensionN);
     for (const vortex of this.vortices) hasher.addInteger(vortex.islands.length + vortex.cabs.length * 100);
-    for (const charge of this.charges) hasher.addVec3(charge.position);
-    for (const smoke of this.smokes) {
-      let sum = 0;
-      for (let cell = 0; cell < smoke.intact.length; cell++) sum += smoke.intact[cell];
-      hasher.addNumber(sum);
+    for (const charge of this.charges) {
+      hasher.addVec3(charge.position);
+      hasher.addBoolean(charge.armed);
     }
-    hasher.addInteger(this.beacons.length);
+    for (const [key, prop] of this.thrown) {
+      hasher.addString(key);
+      hasher.addInteger(prop.hit.size);
+    }
+    hasher.addInteger(this.airstrikes.length);
   }
 }
+
+/** Hit feedback strength, strongest last. */
+export const HITMARKER_ORDER: readonly HitmarkerKind[] = ['body', 'head', 'shield_break', 'airshot', 'ko'];

@@ -5,11 +5,14 @@
 import type {
   ApexMovementState,
   DamageFeedbackEvent,
+  HitmarkerKind,
   KoCause,
   LoadoutSlot,
   PlayerLoadout,
   Quat,
+  V4C4EventKind,
   V4KillFeedEntry,
+  V4KoEvent,
   V4MatchMode,
   V4MatchPhase,
   V4WeaponId,
@@ -28,20 +31,22 @@ export interface V4PlayerInput {
   jump: boolean;
   crouch: boolean;
   sprint: boolean;
-  /** Use the active slot (hold for automatic weapons, cutter beam, sling grab). */
+  /** Left mouse: use the active weapon. */
   fire: boolean;
-  /** Hold V: universal Pathfinder-style grapple. */
+  /** Right mouse: left-arm grapple. Never interrupts firing, reloading or C4. */
   grapple: boolean;
-  /** F: quick melee with the equipped melee item. */
-  quickMelee: boolean;
-  /** Q: quick utility. */
-  quickUtility: boolean;
-  /** K: detonate planted C4 satchels. */
-  detonate: boolean;
-  /** M: open the quick loadout switch during KO cam / countdown (solo: any time). */
+  /** G: tap to throw a sticky C4 charge, hold 0.35 s to detonate all armed charges. */
+  breachCharge: boolean;
+  /** R: reload; on the Portal Ring flip which end is placed next; on the Sling drop gently. */
+  reload: boolean;
+  /** M: reopen the loadout picker while down (any time in Solo Sandbox). */
   switchLoadout: boolean;
-  /** Keys 1-4 select the active slot. */
+  /** Solo Sandbox: rebuild the city. */
+  resetCity: boolean;
+  /** Keys 1-2 select the active slot. */
   selectSlot: LoadoutSlot | null;
+  /** Mouse wheel steps. Carrying a prop: positive pushes it away. Otherwise any step swaps slots. */
+  wheelSteps: number;
 }
 
 export const NEUTRAL_INPUT: V4PlayerInput = {
@@ -54,20 +59,26 @@ export const NEUTRAL_INPUT: V4PlayerInput = {
   sprint: false,
   fire: false,
   grapple: false,
-  quickMelee: false,
-  quickUtility: false,
-  detonate: false,
+  breachCharge: false,
+  reload: false,
   switchLoadout: false,
+  resetCity: false,
   selectSlot: null,
+  wheelSteps: 0,
 };
 
-export const BUTTON_FIELDS = ['jump', 'crouch', 'sprint', 'fire', 'grapple', 'quickMelee', 'quickUtility', 'detonate', 'switchLoadout'] as const;
+export const BUTTON_FIELDS = ['jump', 'crouch', 'sprint', 'fire', 'grapple', 'breachCharge', 'reload', 'switchLoadout', 'resetCity'] as const;
 export type ButtonField = (typeof BUTTON_FIELDS)[number];
 
 export interface PortalEnd {
   center: Vec3;
   normal: Vec3;
-  radius: number;
+  /** In-plane axes of the 3 x 3 m opening. */
+  right: Vec3;
+  up: Vec3;
+  halfExtent: number;
+  /** Point just inside the mounting surface; the end closes when it is destroyed. */
+  probe: Vec3;
   placedTick: number;
 }
 
@@ -80,22 +91,46 @@ export type WinchAnchor =
   | { type: 'player'; playerIndex: number }
   | { type: 'ground'; point: Vec3 };
 
-export type SlingTarget =
-  | { type: 'island'; islandId: number }
-  | { type: 'cybercab'; cabId: number }
-  | { type: 'cable_car'; carIndex: number }
-  | { type: 'dummy'; dummyIndex: number }
-  | { type: 'player'; playerIndex: number };
+/** What the Gravity Sling can lift. Live players are never liftable. */
+export type SlingTarget = { type: 'island'; islandId: number } | { type: 'cybercab'; cabId: number } | { type: 'dummy'; dummyIndex: number };
 
-export interface PlantedCharge {
+/** Lift time, throw speed and damage depend on the class of prop. */
+export type PropClass = 'sign' | 'slab' | 'cybercab';
+
+export interface SlingState {
+  /** Null while ripping a paving block out of the street. */
+  target: SlingTarget | null;
+  pavingPoint: Vec3 | null;
+  propClass: PropClass;
+  liftTicks: number;
+  liftTotalTicks: number;
+}
+
+export type ChargeMount =
+  | { type: 'surface'; probe: Vec3 }
+  | { type: 'island'; islandId: number; local: Vec3 }
+  | { type: 'cybercab'; cabId: number; local: Vec3 }
+  | { type: 'cable_car'; carIndex: number; local: Vec3 }
+  | { type: 'dummy'; dummyIndex: number; local: Vec3 };
+
+export interface C4Charge {
   id: number;
   owner: number;
+  /** Inventory slot the charge occupies, -1 in Solo Sandbox. */
+  slot: number;
   position: Vec3;
-  /** Body the satchel is stuck to (moves with it), if any. */
-  attachedIsland: number;
-  attachedLocal: Vec3;
-  plantedTick: number;
-  detonateTick: number;
+  velocity: Vec3;
+  /** Null while in flight. */
+  mount: ChargeMount | null;
+  thrownTick: number;
+  stuckTick: number;
+  armed: boolean;
+}
+
+export interface C4SlotState {
+  /** Deployed charge occupying this slot, or -1. */
+  chargeId: number;
+  rechargeTicks: number;
 }
 
 export interface V4PlayerRuntime {
@@ -114,35 +149,48 @@ export interface V4PlayerRuntime {
   respawnTicks: number;
   spawnProtectionTicks: number;
   loadout: PlayerLoadout;
-  /** Slots chosen in the current picker pass. */
-  pickedSlots: Set<LoadoutSlot>;
+  /** Weapons clicked so far in the open two-pick picker. */
+  pendingPicks: V4WeaponId[];
   pickerOpen: boolean;
   activeSlot: LoadoutSlot;
-  slotSwitchTicks: number;
+  drawTicks: number;
+  /** A fresh left press is required after a swap. */
+  triggerReady: boolean;
   cooldownTicks: Record<LoadoutSlot, number>;
   cooldownTotalTicks: Record<LoadoutSlot, number>;
   ammo: Partial<Record<LoadoutSlot, { current: number; max: number }>>;
-  reloadTicks: Partial<Record<LoadoutSlot, number>>;
-  idleFireTicks: number;
-  consecutiveShots: number;
-  orbitalCharge: number;
+  reloadTicks: Record<LoadoutSlot, number>;
+  cutter: { heatSec: number; lockTicks: number; contactSec: number };
+  sling: SlingState | null;
+  slingDistanceM: number;
+  slingRecoverTicks: number;
   portals: [PortalEnd | null, PortalEnd | null];
   nextPortal: 0 | 1;
+  portalExpireTick: number;
+  /** The 1.15x portal boost has been used on this flight. */
+  portalBoostSpent: boolean;
   winchAnchor: WinchAnchor | null;
-  sling: { target: SlingTarget; heldTicks: number } | null;
+  c4Slots: C4SlotState[];
+  c4HoldTicks: number;
+  /** This G hold already detonated, so releasing it throws nothing. */
+  c4HoldSpent: boolean;
   lastDamager: number;
   lastDamagerTick: number;
-  lastDamageCause: KoCause;
   portalFlingCredit: number;
   portalFlingUntilTick: number;
   lastPortalTick: number;
-  pendingKo: { cause: KoCause; killer: number } | null;
+  pendingKo: { cause: KoCause; killer: number; impactSpeedMps: number } | null;
   held: Record<ButtonField, boolean>;
   lastInput: V4PlayerInput;
   damageEvents: DamageFeedbackEvent[];
+  hitmarker: { kind: HitmarkerKind; tick: number } | null;
   comboTarget: number;
   comboTotal: number;
   comboTick: number;
+  koEvent: V4KoEvent | null;
+  /** Shots and hits this match, for the bot's difficulty adjustment. */
+  shotsFired: number;
+  shotsHit: number;
   stats: { kos: number; deaths: number; damageDealt: number; voxelsDestroyed: number };
 }
 
@@ -163,6 +211,7 @@ export interface V4PlayerSnapshot {
   activeSlot: LoadoutSlot;
   activeWeapon: V4WeaponId;
   loadout: PlayerLoadout;
+  leftArmGrappleActive: boolean;
   grappleAnchor: Vec3 | null;
 }
 
@@ -185,34 +234,35 @@ export interface V4RenderSnapshot {
   cableCars: (V4BodySnapshot & { mode: 'running' | 'dwell' | 'derailed'; speed: number })[];
   dummies: { index: number; mode: 'standing' | 'ragdoll' | 'recovering'; parts: (V4BodySnapshot & { halfExtents: Vec3 })[] }[];
   projectiles: { id: number; kind: ProjectileKind; position: Vec3; velocity: Vec3 }[];
-  portals: { owner: number; end: 0 | 1; center: Vec3; normal: Vec3; radius: number }[];
+  portals: { owner: number; end: 0 | 1; center: Vec3; normal: Vec3; up: Vec3; halfExtent: number }[];
   winchCables: { id: number; a: Vec3; b: Vec3; tensionN: number }[];
   vortices: { id: number; center: Vec3; radius: number; stage: 'pull' | 'fling'; ageSec: number }[];
-  smokeVolumes: { id: number; center: Vec3; radius: number; ageSec: number; cellSizeM: number; gridDim: number; density: Float32Array }[];
-  charges: { id: number; owner: number; position: Vec3 }[];
-  beacons: { id: number; owner: number; position: Vec3; secondsLeft: number }[];
+  charges: { id: number; owner: number; position: Vec3; stuck: boolean; armed: boolean }[];
+  airstrikes: { id: number; owner: number; position: Vec3; secondsLeft: number }[];
+  collapseWarnings: { id: number; position: Vec3; secondsLeft: number }[];
   craterCount: number;
   flythroughCamera: { position: Vec3; target: Vec3 } | null;
 }
 
-export type ProjectileKind = 'rocket' | 'mortar_shell';
+export type ProjectileKind = 'rocket' | 'mortar_shell' | 'deep_bore' | 'faultline_rocket';
 
 export type CombatEvent =
   | { kind: 'weapon_fired'; player: number; weapon: V4WeaponId; origin: Vec3; direction: Vec3; tick: number }
-  | { kind: 'hitscan'; player: number; weapon: V4WeaponId; from: Vec3; to: Vec3; hit: 'voxel' | 'ground' | 'player' | 'body' | 'none'; tick: number }
-  | { kind: 'explosion'; position: Vec3; radius: number; strength: number; owner: number; source: V4WeaponId | 'impact'; tick: number }
+  | { kind: 'hitscan'; player: number; weapon: V4WeaponId; from: Vec3; to: Vec3; hit: 'voxel' | 'ground' | 'player' | 'body' | 'charge' | 'none'; tick: number }
+  | { kind: 'explosion'; position: Vec3; radius: number; strength: number; owner: number; source: V4WeaponId | 'c4' | 'impact'; tick: number }
+  | { kind: 'mortar_bounce'; projectileId: number; position: Vec3; tick: number }
   | { kind: 'portal_placed'; player: number; end: 0 | 1; center: Vec3; normal: Vec3; tick: number }
+  | { kind: 'portal_closed'; player: number; end: 0 | 1; reason: 'mount_destroyed' | 'expired'; tick: number }
   | { kind: 'portal_traversal'; entity: 'player' | 'projectile' | 'body'; id: number; owner: number; speedIn: number; speedOut: number; tick: number }
-  | { kind: 'sling_grab' | 'sling_throw'; player: number; target: SlingTarget; tick: number }
+  | { kind: 'sling_grab' | 'sling_throw' | 'sling_drop'; player: number; target: SlingTarget; tick: number }
+  | { kind: 'paving_lifted'; player: number; position: Vec3; tick: number }
   | { kind: 'winch_attach' | 'winch_snap' | 'winch_rip'; player: number; position: Vec3; tick: number }
   | { kind: 'vortex_spawn' | 'vortex_fling'; player: number; position: Vec3; tick: number }
-  | { kind: 'charge_planted' | 'charge_detonated'; player: number; position: Vec3; tick: number }
-  | { kind: 'smoke_deployed'; player: number; position: Vec3; tick: number }
-  | { kind: 'smoke_carved'; from: Vec3; to: Vec3; radius: number; tick: number }
-  | { kind: 'orbital_beacon' | 'orbital_strike'; player: number; position: Vec3; tick: number }
-  | { kind: 'melee_swing'; player: number; weapon: V4WeaponId; hit: boolean; tick: number }
-  | { kind: 'damage'; victim: number; attacker: number; amount: number; cause: KoCause; shieldBroken: boolean; tick: number }
-  | { kind: 'ko'; victim: number; killer: number; cause: KoCause; position: Vec3; tick: number }
+  | { kind: 'c4'; event: V4C4EventKind; chargeId: number; player: number; position: Vec3; tick: number }
+  | { kind: 'airstrike_marked' | 'airstrike_impact'; player: number; position: Vec3; tick: number }
+  | { kind: 'cutter_overheated'; player: number; tick: number }
+  | { kind: 'damage'; victim: number; attacker: number; amount: number; cause: KoCause; hit: HitmarkerKind; shieldBroken: boolean; tick: number }
+  | { kind: 'ko'; victim: number; killer: number; cause: KoCause; position: Vec3; impactSpeedMps: number; tick: number }
   | { kind: 'movement'; player: number; action: 'jump' | 'slide' | 'slide_hop' | 'wallrun' | 'wall_kick' | 'wall_jump' | 'mantle' | 'superglide' | 'lurch' | 'grapple_latch' | 'grapple_release' | 'land'; speed: number; tick: number }
   | { kind: 'phase_change'; phase: V4MatchPhase; previous: V4MatchPhase; tick: number }
   | { kind: 'match_end'; winnerTeam: number; scores: [number, number]; tick: number }

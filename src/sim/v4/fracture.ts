@@ -74,6 +74,10 @@ import {
 const AIR = VoxelMat.Air as number;
 const VOXEL_VOLUME_M3 = VOXEL_SIZE_M * VOXEL_SIZE_M * VOXEL_SIZE_M;
 const CASCADE_DELAY_TICKS = 5;
+/** 0.6 s of cracking timber before a detached wall, floor or roof section drops. */
+export const COLLAPSE_WARNING_TICKS = 36;
+/** How long whoever broke a support keeps credit for what falls. */
+const INSTIGATOR_CREDIT_TICKS = 240;
 const FRESH_GRACE_TICKS = 12;
 const SETTLE_QUIET_TICKS = 45;
 const MAX_ACTIVE_ISLANDS = 220;
@@ -130,10 +134,9 @@ export type FractureCause =
   | 'mortar'
   | 'carbine'
   | 'cutter'
-  | 'sledge'
-  | 'blade'
   | 'charge'
-  | 'orbital'
+  | 'bore'
+  | 'airstrike'
   | 'impact'
   | 'winch'
   | 'vortex'
@@ -162,7 +165,11 @@ export interface VoxelIsland {
   /** Player index credited for crushes while thrown (sling, vortex, winch), else -1. */
   creditPlayer: number;
   creditUntilTick: number;
-  creditCause: 'debris_crush' | 'portal_fling';
+  /** Player who broke the support that set this section falling, else -1. */
+  instigator: number;
+  instigatorUntilTick: number;
+  /** A block ripped out of the pavement by the Gravity Sling. */
+  pavingBlock: boolean;
 }
 
 export type FractureEvent =
@@ -180,20 +187,30 @@ export type FractureEvent =
   | { kind: 'island_settled'; islandId: number; position: Vec3; rotation: Quat; tick: number }
   | { kind: 'island_removed'; islandId: number; tick: number }
   | { kind: 'rail_broken'; railIndex: number; trackIndex: number; segmentIndex: number; position: Vec3; tick: number }
-  | { kind: 'collapse_cascade'; buildingId: number; story: number; position: Vec3; tick: number };
+  | { kind: 'collapse_cascade'; buildingId: number; story: number; position: Vec3; tick: number }
+  | { kind: 'collapse_warning'; memberId: number; buildingId: number; story: number; position: Vec3; secondsUntilDrop: number; tick: number };
 
 interface PendingCollapse {
   tick: number;
   memberId: number;
   lean: Vec3;
   cause: FractureCause;
+  kick: number;
+  /** The cracking-timber warning has been given; the section drops when `tick` is reached. */
+  warned: boolean;
+  instigator: number;
 }
+
+/** Walls, floors, roofs and whole tower tiers are big enough to need a warning before they drop. */
+const needsWarning = (member: StructuralMemberDef) => member.kind === 'wall' || member.kind === 'slab' || member.kind === 'roof' || member.group >= 0;
 
 export class FractureSystem {
   readonly islands: VoxelIsland[] = [];
   readonly islandById = new Map<number, VoxelIsland>();
   readonly brokenRails = new Uint8Array(RAIL_LINE_COUNT * RAIL_SEGMENTS_PER_RAIL);
   readonly events: FractureEvent[] = [];
+  /** Rail segment index to the player who broke it. */
+  private readonly railInstigators = new Map<number, number>();
   private readonly totalSolid: Int32Array;
   private readonly removed: Int32Array;
   private readonly layerTotals: (Int32Array | null)[];
@@ -269,13 +286,18 @@ export class FractureSystem {
     return this.brokenRails[railIndex * RAIL_SEGMENTS_PER_RAIL + segmentIndex] === 1;
   }
 
-  private breakRail(x: number, z: number, depth: number) {
+  railInstigator(railIndex: number, segmentIndex: number) {
+    return this.railInstigators.get(railIndex * RAIL_SEGMENTS_PER_RAIL + segmentIndex) ?? -1;
+  }
+
+  private breakRail(x: number, z: number, depth: number, instigator: number) {
     if (depth < 0.12) return false;
     const rail = railTrackAt(x, z);
     if (!rail) return false;
     const index = rail.railIndex * RAIL_SEGMENTS_PER_RAIL + rail.segmentIndex;
     if (this.brokenRails[index]) return false;
     this.brokenRails[index] = 1;
+    if (instigator >= 0) this.railInstigators.set(index, instigator);
     this.railSegmentsBroken++;
     this.emit({
       kind: 'rail_broken',
@@ -342,7 +364,7 @@ export class FractureSystem {
   }
 
   /** Remove voxels inside a jagged sphere. */
-  carveSphere(op: VoxelCarveSphereOp, cause: FractureCause): VoxelCarveResult {
+  carveSphere(op: VoxelCarveSphereOp, cause: FractureCause, instigator = -1): VoxelCarveResult {
     const [cx, cy, cz] = op.center;
     const radius = op.radiusM;
     const reach = radius * 1.32;
@@ -400,10 +422,10 @@ export class FractureSystem {
     if (cy - radius < street) {
       const penetration = clamp((op.strength - 1.0) / 2.5, 0, 1);
       this.craters.carveSphere(op.center, radius * 0.88, penetration, op.seed, (x, z, depth) => {
-        if (this.breakRail(x, z, depth)) railBroken = true;
+        if (this.breakRail(x, z, depth, instigator)) railBroken = true;
       });
     }
-    const detachedIslands = this.evaluateTouched(touched, op.center, op.strength, cause);
+    const detachedIslands = this.evaluateTouched(touched, op.center, op.strength, cause, instigator);
     const result: VoxelCarveResult = {
       voxelsRemoved: removedCount,
       dirtyChunkKeys: [...dirty].sort((a, b) => a - b).map(chunkKeyLabel),
@@ -415,8 +437,8 @@ export class FractureSystem {
     return result;
   }
 
-  /** Remove voxels inside a capsule (thermal cutter, orbital rod). Cuts clean edges through studs. */
-  carveBeam(op: VoxelCarveBeamOp, cause: FractureCause): VoxelCarveResult {
+  /** Remove voxels inside a capsule (thermal cutter, Deep Bore, overhead strike). Cuts clean edges through studs. */
+  carveBeam(op: VoxelCarveBeamOp, cause: FractureCause, instigator = -1): VoxelCarveResult {
     const { start, end } = op;
     const radius = op.radiusM;
     const dirty = new Set<number>();
@@ -459,11 +481,11 @@ export class FractureSystem {
     const endStreet = streetElevationAt(end[0], end[2]);
     if (end[1] - radius < endStreet && op.strength > 2) {
       this.craters.carveSphere(end, radius * 1.4, 1, 0x0b17, (x, z, depth) => {
-        if (this.breakRail(x, z, depth)) railBroken = true;
+        if (this.breakRail(x, z, depth, instigator)) railBroken = true;
       });
     }
     const center: Vec3 = [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2, (start[2] + end[2]) / 2];
-    const detachedIslands = this.evaluateTouched(touched, center, 1.5, cause);
+    const detachedIslands = this.evaluateTouched(touched, center, 1.5, cause, instigator);
     const result: VoxelCarveResult = {
       voxelsRemoved: removedCount,
       dirtyChunkKeys: [...dirty].sort((a, b) => a - b).map(chunkKeyLabel),
@@ -475,7 +497,7 @@ export class FractureSystem {
     return result;
   }
 
-  private evaluateTouched(touched: Set<number>, source: Vec3, strength: number, cause: FractureCause) {
+  private evaluateTouched(touched: Set<number>, source: Vec3, strength: number, cause: FractureCause, instigator: number) {
     const islands: DynamicVoxelIslandDesc[] = [];
     const ordered = [...touched].sort((a, b) => a - b);
     for (const memberId of ordered) {
@@ -483,23 +505,50 @@ export class FractureSystem {
       const member = this.generator.members[memberId];
       const lean = horizontalDirection(member.center, source);
       const kick = clamp(strength * 0.9, 0.5, 6);
-      const island = this.detachMember(memberId, lean, cause, kick);
+      const island = this.detachMember(memberId, lean, cause, kick, instigator);
       if (island) islands.push(island.desc);
     }
     return islands;
   }
 
-  /** Fail a member immediately (impact, winch, orbital). Returns the island, if any voxels remained. */
-  failMember(memberId: number, lean: Vec3, cause: FractureCause, kick = 1.5) {
+  /** Fail a member (impact, winch, airstrike). Walls and floors creak for 0.6 s before dropping. */
+  failMember(memberId: number, lean: Vec3, cause: FractureCause, kick = 1.5, instigator = -1) {
     if (this.generator.detached[memberId]) return null;
-    return this.detachMember(memberId, lean, cause, kick);
+    return this.detachMember(memberId, lean, cause, kick, instigator);
+  }
+
+  /** True once a member has dropped or is creaking toward a drop. */
+  isFailing(memberId: number) {
+    return this.generator.detached[memberId] === 1 || this.pending.some((entry) => entry.memberId === this.collapseKey(memberId));
+  }
+
+  /** Every section currently creaking. */
+  collapseWarnings() {
+    return this.pending.filter((entry) => entry.warned).map((entry) => ({ memberId: entry.memberId, position: this.generator.members[entry.memberId].center, dropTick: entry.tick }));
+  }
+
+  /** A grouped tower tier creaks and drops as one section. */
+  private collapseKey(memberId: number) {
+    const group = this.generator.members[memberId].group;
+    return group >= 0 ? group : memberId;
   }
 
   /**
    * Detach a member (or its whole group) into a dynamic island and propagate the loss of
    * support to everything resting on it.
    */
-  private detachMember(memberId: number, lean: Vec3, cause: FractureCause, kick: number): VoxelIsland | null {
+  private detachMember(memberId: number, lean: Vec3, cause: FractureCause, kick: number, instigator: number): VoxelIsland | null {
+    const member = this.generator.members[memberId];
+    if (member.indestructible || isAnchored(member) || this.generator.detached[memberId]) return null;
+    if (needsWarning(member)) {
+      this.schedule(this.collapseKey(memberId), this.tick + COLLAPSE_WARNING_TICKS, lean, cause, kick, true, instigator);
+      return null;
+    }
+    return this.dropMember(memberId, lean, cause, kick, instigator);
+  }
+
+  /** Turn the member (or its whole group) into an island now. */
+  private dropMember(memberId: number, lean: Vec3, cause: FractureCause, kick: number, instigator: number): VoxelIsland | null {
     const generator = this.generator;
     const member = generator.members[memberId];
     if (member.indestructible || isAnchored(member) || generator.detached[memberId]) return null;
@@ -510,6 +559,10 @@ export class FractureSystem {
       }
     } else ids.push(memberId);
     const island = this.extractIsland(ids, lean, cause, kick);
+    if (island && instigator >= 0) {
+      island.instigator = instigator;
+      island.instigatorUntilTick = this.tick + INSTIGATOR_CREDIT_TICKS;
+    }
     for (const id of ids) {
       this.membersFailed++;
       const collider = this.staticColliders[id];
@@ -519,17 +572,17 @@ export class FractureSystem {
         this.staticColliders[id] = null;
       }
     }
-    for (const id of ids) this.propagateSupportLoss(id, lean, cause);
+    for (const id of ids) this.propagateSupportLoss(id, lean, cause, instigator);
     return island;
   }
 
-  private propagateSupportLoss(memberId: number, lean: Vec3, cause: FractureCause) {
+  private propagateSupportLoss(memberId: number, lean: Vec3, cause: FractureCause, instigator: number) {
     const generator = this.generator;
     for (const dependentId of generator.members[memberId].dependents) {
       if (generator.detached[dependentId]) continue;
       const dependent = generator.members[dependentId];
       if (dependent.supportRule === 'single') {
-        this.detachMember(dependentId, lean, 'collapse', 0.4);
+        this.detachMember(dependentId, lean, 'collapse', 0.4, instigator);
         continue;
       }
       if (dependent.supportRule !== 'fraction') continue;
@@ -556,17 +609,76 @@ export class FractureSystem {
         const length = Math.hypot(tilt[0], tilt[2]);
         if (length > 0.05) direction = [tilt[0] / length, 0, tilt[2] / length];
       }
-      this.schedule(dependentId, this.tick + CASCADE_DELAY_TICKS, direction, cause);
+      const warned = needsWarning(dependent);
+      this.schedule(this.collapseKey(dependentId), this.tick + (warned ? COLLAPSE_WARNING_TICKS : CASCADE_DELAY_TICKS), direction, cause, 0.6, warned, instigator);
     }
   }
 
-  private schedule(memberId: number, tick: number, lean: Vec3, cause: FractureCause) {
+  private schedule(memberId: number, tick: number, lean: Vec3, cause: FractureCause, kick: number, warned: boolean, instigator: number) {
     if (this.pending.some((entry) => entry.memberId === memberId)) return;
-    this.pending.push({ tick, memberId, lean, cause });
+    this.pending.push({ tick, memberId, lean, cause, kick, warned, instigator });
     this.pending.sort((a, b) => a.tick - b.tick || a.memberId - b.memberId);
     this.cascadeEvents++;
     const member = this.generator.members[memberId];
-    this.emit({ kind: 'collapse_cascade', buildingId: member.buildingId, story: member.story, position: member.center, tick });
+    if (warned) {
+      const secondsUntilDrop = (tick - this.tick) * FIXED_STEP_SEC;
+      this.emit({ kind: 'collapse_warning', memberId, buildingId: member.buildingId, story: member.story, position: member.center, secondsUntilDrop, tick: this.tick });
+    } else this.emit({ kind: 'collapse_cascade', buildingId: member.buildingId, story: member.story, position: member.center, tick });
+  }
+
+  /** Rip a 0.8 x 0.4 x 0.8 m block out of the pavement for the Gravity Sling. */
+  createPavingBlock(point: Vec3): VoxelIsland {
+    const dims: [number, number, number] = [4, 2, 4];
+    const voxels = new Uint8Array(dims[0] * dims[1] * dims[2]).fill(VoxelMat.Sidewalk);
+    const half: Vec3 = [(dims[0] * VOXEL_SIZE_M) / 2, (dims[1] * VOXEL_SIZE_M) / 2, (dims[2] * VOXEL_SIZE_M) / 2];
+    const center: Vec3 = [point[0], this.craters.groundHeightAt(point[0], point[2]) + half[1] + 0.05, point[2]];
+    const mass = voxels.length * MATERIAL_PROPERTIES[VoxelMat.Sidewalk].density * VOXEL_VOLUME_M3;
+    this.craters.carveSphere([point[0], center[1] - half[1], point[2]], 0.6, 0.6, (this.seed + this.nextIslandId * 977) | 0);
+    const body = this.world.createRigidBody(R.RigidBodyDesc.dynamic().setTranslation(center[0], center[1], center[2]).setLinearDamping(0.05).setAngularDamping(0.25).setCanSleep(true));
+    const islandId = this.nextIslandId++;
+    const collider = this.world.createCollider(
+      R.ColliderDesc.cuboid(half[0] - 0.02, half[1] - 0.02, half[2] - 0.02)
+        .setMass(mass)
+        .setFriction(0.85)
+        .setRestitution(0.05)
+        .setCollisionGroups(DEBRIS_GROUPS)
+        .setActiveEvents(R.ActiveEvents.CONTACT_FORCE_EVENTS)
+        .setContactForceEventThreshold(CONTACT_FORCE_THRESHOLD_N),
+      body
+    );
+    this.registry.set(collider.handle, { type: 'island', islandId });
+    const desc: DynamicVoxelIslandDesc = { islandId, voxelSizeM: VOXEL_SIZE_M, dims, voxels, position: center, rotation: [0, 0, 0, 1], massKg: mass, kind: 'debris' };
+    const originVoxel: [number, number, number] = [voxelIndexX(center[0] - half[0] + 0.01), voxelIndexY(center[1] - half[1] + 0.01), voxelIndexZ(center[2] - half[2] + 0.01)];
+    const island: VoxelIsland = {
+      islandId,
+      desc,
+      body,
+      colliders: [collider],
+      shapes: [new R.Cuboid(half[0] - 0.02, half[1] - 0.02, half[2] - 0.02)],
+      buildingId: -1,
+      memberIds: [],
+      originVoxel,
+      createdTick: this.tick,
+      quietTicks: 0,
+      settled: false,
+      fresh: false,
+      stamped: null,
+      position: [center[0], center[1], center[2]],
+      rotation: [0, 0, 0, 1],
+      previousPosition: [center[0], center[1], center[2]],
+      previousRotation: [0, 0, 0, 1],
+      linearVelocity: [0, 0, 0],
+      creditPlayer: -1,
+      creditUntilTick: 0,
+      instigator: -1,
+      instigatorUntilTick: 0,
+      pavingBlock: true,
+    };
+    this.islands.push(island);
+    this.islandById.set(islandId, island);
+    this.islandsDetached++;
+    this.emit({ kind: 'island_detached', island: desc, originVoxel, buildingId: -1, memberIds: [], cause: 'impact', tick: this.tick });
+    return island;
   }
 
   private extractIsland(ids: number[], lean: Vec3, cause: FractureCause, kick: number): VoxelIsland | null {
@@ -732,7 +844,9 @@ export class FractureSystem {
       linearVelocity: linear,
       creditPlayer: -1,
       creditUntilTick: 0,
-      creditCause: 'debris_crush',
+      instigator: -1,
+      instigatorUntilTick: 0,
+      pavingBlock: false,
     };
     this.islands.push(island);
     this.islandById.set(islandId, island);
@@ -815,11 +929,11 @@ export class FractureSystem {
     if (member.indestructible) return false;
     if (force < WINCH_CAPACITY[member.kind] * (member.group >= 0 ? 3 : 1)) return false;
     this.failMember(memberId, horizontalDirection(direction, [0, 0, 0]), 'winch', 2);
-    return this.generator.detached[memberId] === 1;
+    return this.isFailing(memberId);
   }
 
-  /** Fail every member whose box intersects a vertical column (orbital rod), splitting towers. */
-  failColumn(x: number, z: number, radius: number, bottomY: number, bias: Vec3) {
+  /** Fail every member whose box intersects a vertical column (overhead strike), splitting towers. */
+  failColumn(x: number, z: number, radius: number, bottomY: number, bias: Vec3, instigator = -1) {
     const failed: number[] = [];
     for (const member of this.generator.members) {
       if (this.generator.detached[member.id] || member.indestructible || isAnchored(member)) continue;
@@ -834,7 +948,7 @@ export class FractureSystem {
       const member = this.generator.members[id];
       const away = horizontalDirection(member.center, [x, 0, z]);
       const lean = horizontalDirection([away[0] + bias[0], 0, away[2] + bias[2]], [0, 0, 0]);
-      this.failMember(id, lean, 'orbital', 3);
+      this.failMember(id, lean, 'airstrike', 3, instigator);
     }
     return failed.length;
   }
@@ -935,7 +1049,8 @@ export class FractureSystem {
     while (this.pending.length > 0 && this.pending[0].tick <= this.tick) {
       const entry = this.pending.shift()!;
       if (this.generator.detached[entry.memberId]) continue;
-      this.detachMember(entry.memberId, entry.lean, entry.cause, 0.6);
+      if (entry.warned) this.dropMember(entry.memberId, entry.lean, entry.cause, entry.kick, entry.instigator);
+      else this.detachMember(entry.memberId, entry.lean, entry.cause, entry.kick, entry.instigator);
     }
     let active = 0;
     for (let index = this.islands.length - 1; index >= 0; index--) {
