@@ -69,6 +69,7 @@ layout(std140) uniform FrameBlock {
   vec4 scattering;
   vec4 quality;
   vec4 sunFootprint;
+  vec4 tracks;
   vec4 smokeCarves[${C.maxSmokeCarves * 2}];
 } frame;
 

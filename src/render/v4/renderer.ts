@@ -18,6 +18,7 @@ import { CHUNK_DIM, GRID_X, GRID_Y, GRID_Z, WORLD_ORIGIN, VoxelWorld, chunkCoord
 import { carveBeam, carveSphere, type VoxelCarveResultEx } from '../../voxel/carve';
 import { mulberry32 } from '../../voxel/noise';
 import type { WireSpan } from '../../voxel/city_layout';
+import { RAIL_TERMINUS_Z } from '../../voxel/city_ground';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend, type RenderBackendKind } from './backend';
 import {
   ENTITY_FLAG_CASTS,
@@ -893,6 +894,11 @@ export class RumbleV4Renderer {
       F.set([e.center[0], e.center[1] + rise, e.center[2], r, age01, e.seed, Math.max(e.intensity, 0), e.smoke], o);
       n++;
     }
+    const slots = this.world?.road?.slots;
+    F[FRAME.tracks] = slots?.length ? WORLD_ORIGIN[0] + (slots[0] + 0.5) * VOXEL_SIZE_M : -1000;
+    F[FRAME.tracks + 1] = slots && slots.length > 1 ? WORLD_ORIGIN[0] + (slots[1] + 0.5) * VOXEL_SIZE_M : 1000;
+    F[FRAME.tracks + 2] = RAIL_TERMINUS_Z;
+    F[FRAME.tracks + 3] = 0.034;
     F.fill(0, FRAME.smokeCarves, FRAME.smokeCarves + MAX_SMOKE_CARVES * 8);
     this.smokeCarves.forEach((c, i) => F.set([...c.a, c.radius, ...c.b, c.strength], FRAME.smokeCarves + i * 8));
     F.set([this.frameIndex, 0, n, 0], FRAME.frameInfo);
@@ -1055,6 +1061,7 @@ export class RumbleV4Renderer {
       debris: D,
       debrisCount: count,
       drawWires: this.wiresUploaded,
+      drawDistrict: !!this.world?.road,
     });
     this.sunInvalid = false;
     this.shadowRect = null;

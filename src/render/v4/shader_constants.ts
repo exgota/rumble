@@ -75,7 +75,8 @@ export const FRAME = {
   scattering: 132 + MAX_EXPLOSIONS * 8,
   quality: 136 + MAX_EXPLOSIONS * 8, // tier, GI contact budget, volume steps, resolution scale
   sunFootprint: 140 + MAX_EXPLOSIONS * 8, // NDC rectangle invalidated by a carve
-  smokeCarves: 144 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
+  tracks: 144 + MAX_EXPLOSIONS * 8, // slot centres, rail terminus and the cable channel half-width
+  smokeCarves: 148 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
 } as const;
 export const MAX_SMOKE_CARVES = 4;
 export const FRAME_FLOATS = FRAME.smokeCarves + MAX_SMOKE_CARVES * 8;

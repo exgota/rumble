@@ -54,7 +54,7 @@ const CONTROL = {
 
 const GOLDEN = {
   sunDir: normalize([0.239, 0.197, -1.0]),
-  sunIntensity: 3.8,
+  sunIntensity: 4.85,
   sunColor: [1.0, 0.76, 0.49] as Vec3,
   skyZenith: [0.74, 0.74, 0.82] as Vec3,
   skyHorizon: [1.38, 1.15, 0.88] as Vec3,
@@ -64,11 +64,11 @@ const GOLDEN = {
   fogDensity: 0.00275,
   fogHeightFalloff: 0.028,
   shaftStrength: 1.2,
-  giStrength: 1.03,
+  giStrength: 0.9,
   reflectionStrength: 1.1,
-  exposure: 0.88,
+  exposure: 0.84,
   ambientGround: [0.38, 0.32, 0.26] as Vec3,
-  grade: { contrast: 1.06, saturation: 0.90, warmth: 0.46, vignette: 0.14 },
+  grade: { contrast: 1.18, saturation: 0.96, warmth: 0.52, vignette: 0.16 },
 };
 
 const smooth = (t: number): number => t * t * (3 - 2 * t);

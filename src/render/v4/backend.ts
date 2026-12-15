@@ -28,6 +28,7 @@ export interface FrameSubmission {
   debrisCount: number;
   /** Wire ribbon vertex count currently uploaded. */
   drawWires: boolean;
+  drawDistrict: boolean;
 }
 
 export const ENTITY_FLOATS = 60; // two transforms, bounds and previous local-to-world

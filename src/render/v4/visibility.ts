@@ -118,7 +118,8 @@ fn visibleFaces(chunk: Chunk, sun: bool, useDepth: bool) -> u32 {
   let index = i32(chunk.index);
   let coord = vec3<i32>(index % CHUNKS.x, (index / CHUNKS.x) % CHUNKS.y, index / (CHUNKS.x * CHUNKS.y));
   let center = ORIGIN + (vec3<f32>(coord) * 16.0 + 8.0) * VOXEL;
-  let radius = vec3<f32>(1.601, 1.725, 1.601);
+  // Include both the sub-cell cable lips and the fitted road elevation.
+  let radius = vec3<f32>(1.670, 1.725, 1.601);
   var m = frame.viewProj;
   if (sun) { m = frame.sunViewProj; }
   let clip = m * vec4<f32>(center, 1.0);

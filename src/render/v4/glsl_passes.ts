@@ -15,8 +15,8 @@
 import { SHADER_CONSTANTS as C } from './shader_constants';
 import { GLSL_COMMON, GLSL_FRAME, GLSL_TRACE, glslHeader, type GlslOptions } from './glsl_common';
 
-export type GbufferVertexVariant = 'world' | 'entity' | 'debris' | 'water' | 'wire';
-export type GbufferFragmentVariant = 'voxel' | 'water' | 'wire';
+export type GbufferVertexVariant = 'world' | 'entity' | 'debris' | 'water' | 'wire' | 'district';
+export type GbufferFragmentVariant = 'voxel' | 'water' | 'wire' | 'district';
 
 /** Mobile ray budgets. */
 export interface IndirectBudget {
@@ -60,6 +60,16 @@ const DECODE_CORNER = /* glsl */ `
 vec3 decodeCorner(uint w0) {
   return vec3(float(w0 & 1023u), float((w0 >> 10u) & 511u), float((w0 >> 19u) & 1023u));
 }
+vec3 streetCorner(vec3 c, uint attributes) {
+  vec3 p = ORIGIN + c * VOXEL;
+  p.y += float(int(attributes) >> 20) * 0.001;
+  vec2 centers = frame.tracks.xy;
+  float offset = p.x - (p.x > 0.5 * (centers.x + centers.y) ? centers.y : centers.x);
+  if (abs(offset) < 0.51 * VOXEL && p.z >= frame.tracks.z && (attributes & 63u) <= 5u) {
+    p.x += sign(offset) * (frame.tracks.w - VOXEL * 0.5);
+  }
+  return p;
+}
 `;
 
 export function gbufferVertexShader(o: GlslOptions, variant: GbufferVertexVariant): string {
@@ -70,7 +80,7 @@ export function gbufferVertexShader(o: GlslOptions, variant: GbufferVertexVarian
 layout(location = 0) in uvec2 aPacked;
 void main() {
   vec3 c = decodeCorner(aPacked.x);
-  vec3 wp = ORIGIN + c * VOXEL + vec3(0.0, float(int(aPacked.y) >> 20) * 0.001, 0.0);
+  vec3 wp = streetCorner(c, aPacked.y);
   gl_Position = frame.viewProj * vec4(wp, 1.0);
   vWorldPos = wp;
   vVoxelPos = c;
@@ -149,6 +159,17 @@ void main() {
   vKind = 3u;
 }
 `;
+    case 'district':
+      return /* glsl */ `${head}
+layout(location = 0) in vec4 aPosition;
+layout(location = 1) in vec4 aSurface;
+void main() {
+  gl_Position = frame.viewProj * vec4(aPosition.xyz, 1.0);
+  vWorldPos = aPosition.xyz;
+  vWorldNormal = aSurface.xyz;
+  vVoxelPos = vec3(aPosition.w, aSurface.w, 0.0);
+}
+`;
     case 'water':
       return /* glsl */ `${head}
 // Bay water: analytic plane at y = -1.2 from the seawall to the horizon.
@@ -193,6 +214,24 @@ void main() {
 
 export function gbufferFragmentShader(o: GlslOptions, variant: GbufferFragmentVariant): string {
   const head = `${glslHeader(o)}${GLSL_FRAME}${GLSL_COMMON}${VARYINGS_IN}${GBUFFER_OUTPUTS}`;
+  if (variant === 'district') {
+    return /* glsl */ `${head}
+void main() {
+  vec3 n = vWorldNormal;
+  float tint = vVoxelPos.x;
+  float course = (vVoxelPos.y - vWorldPos.y) / 3.45;
+  float bay = dot(abs(n.zx), vWorldPos.xz) / (1.42 + tint * 0.84);
+  vec2 panes = abs(fract(vec2(bay, course)) - 0.5);
+  float opening = (1.0 - smoothstep(0.29, 0.4, panes.x)) * (1.0 - smoothstep(0.21, 0.29, panes.y));
+  vec3 wall = mix(vec3(0.25, 0.24, 0.22), vec3(0.61, 0.46, 0.31), tint);
+  vec3 color = wall * (1.0 - opening * 0.72) * (0.88 + 0.12 * abs(n.x));
+  oAlbedo = vec4(sqrt(color), 1.0);
+  oNormal = vec4(n, 0.0);
+  oMaterial = vec4(40.0 / 255.0, 0.7, 0.0, 0.0);
+  oMotion = vec4(0.0);
+}
+`;
+  }
   if (variant === 'water') {
     return /* glsl */ `${head}
 void main() {
@@ -256,7 +295,7 @@ void main() {
   // World-scale surface patterns (siding rows, brick courses, timber grain, street wetness) are
   // authored for 0.2 m world voxels. Finer entity volumes skip them.
   bool worldVoxel = vKind == 0u;
-  bool asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u);
+  bool asphaltTop = worldVoxel && axis == 1u && (m == 1u || m == 2u || m == 5u);
   float bevel = mix(0.8, 1.0, smoothstep(0.0, 0.075, edge));
   if (vKind == 2u) bevel = mix(0.86, 1.0, smoothstep(0.0, 0.1, edge));
   vec4 road = vec4(0.0);
@@ -268,9 +307,13 @@ void main() {
     // 0.2 m grid (the shader owns wetness instead of the per-voxel dry/wet stamp).
     vec3 wp = vWorldPos;
     float grain = hashf(hash3i(ivec3(floor(wp * 65.0))));
-    vec2 seams = abs(fract(wp.xz * vec2(0.57, 0.36) + road.ba * 0.067) - 0.5);
-    float joint = smoothstep(0.0015, 0.009, min(seams.x, seams.y));
-    albedo = palette.entries[3].rgb * (0.80 + 0.88 * road.r + 0.43 * road.b) * (0.56 + 0.88 * grain);
+    vec2 seams = abs(fract(wp.xz * vec2(0.57, 0.36) + road.ba * 0.14 + grain * 0.006) - 0.5);
+    float joint = smoothstep(0.003, 0.012, min(seams.x, seams.y));
+    albedo = palette.entries[3].rgb * (0.49 + 1.03 * road.r + 0.82 * road.b) * (0.36 + 1.28 * grain);
+    if (m == 5u) {
+      float paint = smoothstep(0.17, 0.31, min(fp.x, 1.0 - fp.x)) * smoothstep(0.52, 0.77, road.r + (grain - 0.5) * 0.52);
+      albedo = mix(albedo, p0.rgb * 0.52, paint);
+    }
     bevel = mix(0.24, 1.0, joint);
   } else {
     // per-voxel colour jitter (the micro-voxel signature)
@@ -299,10 +342,6 @@ void main() {
       rough = clamp(rough + 0.16 * (surface.b - 0.5) - wear * 0.14, 0.36, 0.76);
       bevel = 1.0;
     }
-  }
-  if (m == 5u && worldVoxel) {
-    float paint = smoothstep(0.12, 0.25, min(fp.x, 1.0 - fp.x)) * smoothstep(0.26, 0.66, road.r + (h2 - 0.5) * 0.38);
-    albedo = mix(palette.entries[3].rgb, albedo * 0.64, paint);
   }
   if (m == 14u && worldVoxel) {
     float moulding = abs(fract(vVoxelPos.y * 2.0) - 0.5);
@@ -343,11 +382,10 @@ void main() {
   }
   bool wetFlag = (flags & 4u) != 0u;
   if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
-    // Damp street: the whole asphalt plane carries a glossy film, standing-water puddles sit in the
-    // low fbm basins with smooth sub-voxel edges; lane paint only wets inside puddles.
-    float basin = road.g + (road.b - 0.5) * 0.27;
-    float puddle = smoothstep(0.45, 0.565, basin + (h2 - 0.5) * 0.035);
-    wet = asphaltTop ? mix(0.1, 1.0, puddle) : puddle * 0.85;
+    // Carry the film through worn paint. The street atlas includes wheel ruts.
+    float basin = road.g + (road.b - 0.5) * 0.23;
+    float puddle = smoothstep(0.425, 0.535, basin + (h2 - 0.5) * 0.046);
+    wet = asphaltTop ? mix(0.14, 1.0, puddle) : puddle * 0.85;
   } else if (wetFlag) {
     wet = 1.0;
   }
@@ -355,9 +393,19 @@ void main() {
     // Rail top face: a polished ~8 cm head down the middle of the cell, dull flangeway grooves.
     float railFootprint = clamp(frame.camBasis.w * frame.resolution.w / (gl_FragCoord.w * VOXEL), 0.01, 0.45);
     float steel = 1.0 - smoothstep(0.2 - railFootprint, 0.2 + railFootprint, abs(fp.x - 0.5));
-    albedo *= mix(0.2, 1.0, steel);
-    rough = mix(0.52, 0.16, steel);
+    albedo *= mix(0.26, 1.0, steel);
+    rough = mix(0.52, 0.105, steel);
     wet = mix(0.25, 1.0, steel);
+  }
+  if (asphaltTop && vWorldPos.z >= frame.tracks.z) {
+    vec2 delta = abs(frame.tracks.xy - vWorldPos.x);
+    float lip = min(delta.x, delta.y) - frame.tracks.w;
+    float halfPixel = clamp(frame.camBasis.w * frame.resolution.w / gl_FragCoord.w, 0.002, 0.09);
+    float rim = 1.0 - smoothstep(0.085 - halfPixel, 0.085 + halfPixel, lip);
+    float head = smoothstep(0.05, 0.07, lip);
+    albedo = mix(albedo, mix(vec3(0.13, 0.11, 0.088), vec3(0.33, 0.29, 0.22), head), rim);
+    metal = rim * 0.87;
+    wet = mix(wet, 0.85, rim);
   }
   float emissive = 0.0;
   if (length(p1.rgb) > 0.0) {
@@ -379,13 +427,13 @@ void main() {
   // wet darkening (porous) + glossier response
   albedo *= mix(1.0, 0.72, wet * (1.0 - metal));
   // damp film stays slightly blurry; only standing water (and wet steel) approach mirror roughness
-  if (asphaltTop && !scorched) rough = mix(0.33, 0.13, wet);
+  if (asphaltTop && !scorched) rough = mix(0.34, 0.09, wet);
   else if (m != 4u) rough = mix(rough, metal > 0.5 ? 0.16 : 0.08, wet * wet);
   float emisOut = cinder ? 1.6 : emissive * (vKind == 2u ? 0.28 : 1.0);
   if (worldVoxel && m == 26u) emisOut *= 0.38;
   float kindFlag = (vKind != 0u ? 16.0 : 0.0) + (vKind == 2u ? 32.0 : 0.0);
   oAlbedo = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), vAo);
-  vec2 ripple = asphaltTop ? (road.ba - 0.5) * 0.026 : vec2(0.0);
+  vec2 ripple = asphaltTop ? (road.ba - 0.5) * vec2(0.032, 0.065) : vec2(0.0);
   oNormal = vec4(normalize(vWorldNormal + vec3(ripple.x, 0.0, ripple.y)), emisOut + kindFlag);
   oMaterial = vec4(float(cinder ? 33 : mi) / 255.0, rough, metal, wet);
   oMotion = vec4(0.0);
@@ -404,7 +452,7 @@ layout(location = 0) in uvec2 aPacked;
 ${entity ? 'uniform int uEntity;' : ''}
 void main() {
   vec3 c = decodeCorner(aPacked.x);
-  vec3 wp = ${entity ? '(entityMat(uEntity, 4) * vec4(c, 1.0)).xyz' : 'ORIGIN + c * VOXEL + vec3(0.0, float(int(aPacked.y) >> 20) * 0.001, 0.0)'};
+  vec3 wp = ${entity ? '(entityMat(uEntity, 4) * vec4(c, 1.0)).xyz' : 'streetCorner(c, aPacked.y)'};
   gl_Position = frame.sunViewProj * vec4(wp, 1.0);
 }
 `;
@@ -691,24 +739,12 @@ vec3 farField(vec3 ro, vec3 rd, vec3 col) {
         bool towerLeg = tower > 6.1 && tower < 10.0;
         bool brace = tower < 7.5 && (abs(tower - abs(rung - 0.25) * 30.0) < 1.28 || rung < 0.044);
         bool wires = abs(y - cable) < 1.55 || (y < cable && y > 97.0 && truss < 0.065);
-        bool girder = deck < 4.5 && (deck > 2.7 || abs(truss * 16.0 - 4.0 - (y - 97.0)) < 1.2);
+        bool girder = deck < 5.0 && (deck > 1.5 || abs(truss * 16.0 - 4.0 - (y - 97.0)) < 1.8);
         if (towerLeg || brace || wires || girder) {
-          float extinction = exp(-tb * frame.fogColor.a * 0.62);
-          c = mix(haze * 1.53, vec3(0.13, 0.13, 0.12), extinction);
+          float extinction = exp(-tb * frame.fogColor.a * 0.68);
+          c = mix(haze * 1.26, vec3(0.13, 0.13, 0.12), extinction);
         }
       }
-    }
-  }
-  if (rd.z < -0.25 && rd.y < 0.16) {
-    float farT = (-365.0 - ro.z) / rd.z;
-    vec3 block = ro + farT * rd;
-    float lane = block.x * 0.063;
-    float building = floor(lane);
-    float variation = hashf(pcg(uint(int(building))));
-    float roof = 25.0 + 31.0 * variation - (abs(fract(lane) - 0.5) > 0.32 ? 6.0 : 0.0);
-    if (block.y > 0.0 && block.y < roof && fract(lane) > 0.05) {
-      float windows = step(0.55, fract(block.y * 0.3)) * step(0.26, fract(lane * 7.0));
-      c = mix(c, haze * (1.18 + variation * 0.37 - windows * 0.07), 0.76);
     }
   }
   return c;
@@ -860,16 +896,17 @@ void main() {
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
     if (rough < 0.35 || wet > 0.25) {
       vec3 refl = upsample(uRefl, p, ndcZ, n, false);
-      float standing = mat == 1 || mat == 2 ? smoothstep(0.52, 0.92, wet) : 0.0;
-      float coverage = mat == 1 || mat == 2 ? mix(0.28, 1.0, wet) : 1.0;
-      float broad = mat == 1 || mat == 2 ? 0.48 - wet * 0.44 : 0.0;
+      bool asphalt = mat == 1 || mat == 2 || mat == 5;
+      float standing = asphalt ? smoothstep(0.52, 0.92, wet) : 0.0;
+      float coverage = asphalt ? mix(0.28, 1.0, wet) : 1.0;
+      float broad = asphalt ? 0.48 - wet * 0.44 : 0.0;
       float film = 0.021 + 0.979 * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
-      c = c * (1.0 - 0.42 * standing) + mix(refl, frame.skyHorizon.rgb, broad) * mix(F, vec3(film), standing)
+      c = c * (1.0 - 0.30 * standing) + mix(refl, frame.skyHorizon.rgb, broad) * mix(F, vec3(film), standing)
         * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
-      if (mat == 1 || mat == 2) {
+      if (asphalt) {
         float aggregate = clamp(dot(albedo, vec3(0.2126, 0.7152, 0.0722)) * 17.5, 0.30, 1.75);
         float exposure = clamp(dot(gi, vec3(0.2126, 0.7152, 0.0722)) / max(0.05, dot(frame.skyZenith.rgb, vec3(0.2126, 0.7152, 0.0722))), 0.1, 1.2);
-        c += frame.skyHorizon.rgb * (0.057 + 0.085 * wet) * exposure * aggregate * (1.0 - 0.63 * standing);
+        c += frame.skyHorizon.rgb * (0.072 + 0.100 * wet) * exposure * aggregate * (1.0 - 0.61 * standing);
       }
       if (mat == 4) c += albedo * frame.skyHorizon.rgb * 0.28;
     } else if (metal > 0.5) {
@@ -906,6 +943,12 @@ void main() {
       float wrap = max(dot(n, Ld) * 0.8 + 0.2, 0.0);
       vec3 fireCol = blackbody(950.0 + 1700.0 * min(heat, 1.0));
       c += albedo * kd * fireCol * heat * wrap * (R * R * 2.5) / (d2 + R * R);
+    }
+    if (mat == 40) {
+      float distanceBeyondVolume = max(0.0, dist - 195.0);
+      c = mix(frame.fogColor.rgb, c, exp(-distanceBeyondVolume * frame.fogColor.a * 0.82));
+    } else if (mat == 34) {
+      c = mix(c, frame.fogColor.rgb * 0.72, smoothstep(115.0, 290.0, dist));
     }
     color = c;
   }

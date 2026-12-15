@@ -14,7 +14,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
   let uv = (vec2<f32>(id.xy) + 0.5) / f32(${STREET_TEXELS});
   let p = ORIGIN.xz + uv * GRID.xz * VOXEL;
   let repair = fbm3(vec3<f32>(p.x * 0.45, 3.1, p.y * 0.45));
-  let basin = fbm3(vec3<f32>(p.x * 0.42, 0.0, p.y * 0.22));
+  let rut = valueNoise3(vec3<f32>(p.x * 1.4, 2.9, p.y * 0.17));
+  let basin = fbm3(vec3<f32>(p.x * 0.42, 0.0, p.y * 0.22)) + (rut - 0.5) * 0.22;
   let aggregate = valueNoise3(vec3<f32>(p * vec2<f32>(2.6, 1.8), 3.8));
   let cracks = valueNoise3(vec3<f32>(p * 1.1, 0.2));
   textureStore(street, id.xy, vec4<f32>(repair, basin, aggregate, cracks));
@@ -27,7 +28,8 @@ out vec4 terms;
 void main() {
   vec2 p = ORIGIN.xz + gl_FragCoord.xy / ${STREET_TEXELS}.0 * GRID.xz * VOXEL;
   float repair = fbm3(vec3(p.x * 0.45, 3.1, p.y * 0.45));
-  float basin = fbm3(vec3(p.x * 0.42, 0.0, p.y * 0.22));
+  float rut = valueNoise3(vec3(p.x * 1.4, 2.9, p.y * 0.17));
+  float basin = fbm3(vec3(p.x * 0.42, 0.0, p.y * 0.22)) + (rut - 0.5) * 0.22;
   float aggregate = valueNoise3(vec3(p * vec2(2.6, 1.8), 3.8));
   float cracks = valueNoise3(vec3(p * 1.1, 0.2));
   terms = vec4(repair, basin, aggregate, cracks);

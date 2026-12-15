@@ -14,6 +14,7 @@ import { COLUMN_COUNT, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGri
 import { NOISE_SIDE, volumeNoise } from './volume_noise';
 import { asphaltShader, STREET_TEXELS } from './asphalt';
 import { Atmosphere } from './atmosphere';
+import { buildDistantDistrict } from './district';
 import { IrradianceCache } from './irradiance_cache';
 import { debrisCulling } from './debris_culling';
 import { WorldGeometry, sunHorizonShader } from './visibility';
@@ -81,6 +82,7 @@ export class WebGpuBackend implements RenderBackend {
   private readonly debrisDraw = new Uint32Array([36, 0, 0, 0, 0]);
   private indexBuffer: GPUBuffer;
   private wireBuffer: GPUBuffer | null = null;
+  private readonly district: GPUBuffer;
   private wireVertexCount = 0;
   private readonly geometry: WorldGeometry;
   readonly irradiance: IrradianceCache;
@@ -164,6 +166,10 @@ export class WebGpuBackend implements RenderBackend {
     const d = device;
     this.frameBuffer = d.createBuffer({ size: Math.ceil((FRAME_FLOATS * 4) / 16) * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.paletteBuffer = d.createBuffer({ size: 192 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const district = buildDistantDistrict();
+    this.district = d.createBuffer({ size: district.byteLength, usage: GPUBufferUsage.VERTEX, mappedAtCreation: true });
+    new Float32Array(this.district.getMappedRange()).set(district);
+    this.district.unmap();
     this.skylineBuffer = d.createBuffer({ size: COLUMN_COUNT * 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.chunkTableBuffer = d.createBuffer({ size: CHUNK_COUNT * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.poolBuffer = d.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -299,6 +305,8 @@ export class WebGpuBackend implements RenderBackend {
     this.pipelines.entity = makeG('g-entity', 'vsEntity', 'fsVoxel', [voxelVertex], 'back');
     this.pipelines.debris = makeG('g-debris', 'vsDebris', 'fsVoxel', [], 'back', debrisLayout);
     this.pipelines.water = makeG('g-water', 'vsWater', 'fsWater', [], 'none');
+    this.pipelines.district = makeG('g-district', 'vsDistrict', 'fsDistrict',
+      [{ arrayStride: 32, attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }, { shaderLocation: 1, offset: 16, format: 'float32x4' }] }], 'back');
     this.pipelines.wire = makeG(
       'g-wire',
       'vsWire',
@@ -801,6 +809,11 @@ export class WebGpuBackend implements RenderBackend {
     }
     gpass.setPipeline(this.pipelines.water);
     gpass.draw(6);
+    if (s.drawDistrict) {
+      gpass.setPipeline(this.pipelines.district);
+      gpass.setVertexBuffer(0, this.district);
+      gpass.draw(this.district.size / 32);
+    }
     if (s.drawWires && this.wireBuffer) {
       gpass.setPipeline(this.pipelines.wire);
       gpass.setVertexBuffer(0, this.wireBuffer);

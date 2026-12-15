@@ -98,9 +98,9 @@ fn skyView(@builtin(global_invocation_id) id: vec3<u32>) {
   let marine = frame.skyHorizon.rgb * exp(-mu * 4.5) * frame.skyZenith.w;
   let golden = smoothstep(0.0, 1.0, frame.prevCamPos.w);
   let halo = smoothstep(0.58, 0.96, cosAngle);
-  let warmFill = frame.skyZenith.rgb * 0.70 + frame.skyHorizon.rgb * (0.36 + halo * 0.56);
+  let warmFill = frame.skyZenith.rgb * 0.57 + frame.skyHorizon.rgb * (0.19 + halo * 0.41);
   let horizonFill = mix(frame.skyZenith.rgb * 0.38, warmFill, golden);
-  let sky = (daylight * (1.0 + 0.18 * golden) + marine + horizonFill) * mix(vec3<f32>(1.0), vec3<f32>(1.08, 1.0, 0.83), golden * halo);
+  let sky = (daylight * (1.0 - 0.12 * golden) + marine + horizonFill) * mix(vec3<f32>(1.0), vec3<f32>(1.08, 1.0, 0.76), golden * halo);
   textureStore(outputLut, id.xy, vec4<f32>(sky, 1.0));
 }
 `;
@@ -151,7 +151,7 @@ fn integrate(@builtin(global_invocation_id) id: vec3<u32>) {
     let lit = sunVisibility(p);
     let sea = 1.0 - smoothstep(-88.0, 30.0, p.z);
     let marine = sea * smoothstep(10.0, 78.0, distanceM);
-    let density = frame.fogColor.a * exp(-max(p.y, 0.0) * frame.fogParams.x) * (0.52 + 3.06 * marine);
+    let density = frame.fogColor.a * exp(-max(p.y, 0.0) * frame.fogParams.x) * (0.33 + 2.42 * marine);
     var dust = 0.0;
     for (var e = 0; e < i32(frame.frameInfo.z); e++) {
       let a = frame.explosions[2 * e];

@@ -24,6 +24,7 @@ import { SLOT_MASK_OFFSET, SLOT_WORDS, type OccupancyUploads, type VoxelOccupanc
 import { WORDS_PER_QUAD, regionOfChunk, type WorldMeshCache } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
 import { FRAME_FLOATS, HEAP_TEXTURE_WIDTH, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
+import { buildDistantDistrict } from './district';
 import { POOL_SLOTS_PER_ROW, POOL_SLOTS_SHIFT, SUB_BRICKS_X, SUB_BRICKS_Y, SUB_BRICKS_Z, type GlslOptions } from './glsl_common';
 import {
   compositeShader,
@@ -138,6 +139,7 @@ type ProgramName =
   | 'entity'
   | 'debris'
   | 'water'
+  | 'district'
   | 'wire'
   | 'shadowWorld'
   | 'shadowEntity'
@@ -166,6 +168,9 @@ export class WebGl2Backend implements RenderBackend {
   private readonly debrisVao: WebGLVertexArrayObject;
   private readonly debrisBuffer: WebGLBuffer;
   private readonly wireVao: WebGLVertexArrayObject;
+  private readonly districtVao: WebGLVertexArrayObject;
+  private readonly district: WebGLBuffer;
+  private readonly districtCount: number;
   private wireBuffer: WebGLBuffer | null = null;
   private wireVertexCount = 0;
   private readonly emptyVao: WebGLVertexArrayObject;
@@ -271,6 +276,18 @@ export class WebGl2Backend implements RenderBackend {
     }
 
     this.wireVao = gl.createVertexArray()!;
+    const district = buildDistantDistrict();
+    this.districtCount = district.length / 8;
+    this.districtVao = gl.createVertexArray()!;
+    this.district = gl.createBuffer()!;
+    gl.bindVertexArray(this.districtVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.district);
+    gl.bufferData(gl.ARRAY_BUFFER, district, gl.STATIC_DRAW);
+    for (let i = 0; i < 2; i++) {
+      gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(i, 4, gl.FLOAT, false, 32, i * 16);
+    }
+    gl.bindVertexArray(null);
     this.emptyVao = gl.createVertexArray()!;
     gl.bindVertexArray(null);
 
@@ -374,6 +391,7 @@ export class WebGl2Backend implements RenderBackend {
       entity: [gbufferVertexShader(o, 'entity'), gbufferFragmentShader(o, 'voxel')],
       debris: [gbufferVertexShader(o, 'debris'), gbufferFragmentShader(o, 'voxel')],
       water: [gbufferVertexShader(o, 'water'), gbufferFragmentShader(o, 'water')],
+      district: [gbufferVertexShader(o, 'district'), gbufferFragmentShader(o, 'district')],
       wire: [gbufferVertexShader(o, 'wire'), gbufferFragmentShader(o, 'wire')],
       shadowWorld: [shadowVertexShader(o, false), depthOnlyFragmentShader(o)],
       shadowEntity: [shadowVertexShader(o, true), depthOnlyFragmentShader(o)],
@@ -900,6 +918,11 @@ export class WebGl2Backend implements RenderBackend {
       this.use('debris');
       gl.drawArraysInstanced(gl.TRIANGLES, 0, 36, debrisCount);
     }
+    if (s.drawDistrict) {
+      gl.bindVertexArray(this.districtVao);
+      this.use('district');
+      gl.drawArrays(gl.TRIANGLES, 0, this.districtCount);
+    }
     gl.disable(gl.CULL_FACE);
     gl.bindVertexArray(this.emptyVao);
     this.use('water');
@@ -1077,8 +1100,8 @@ export class WebGl2Backend implements RenderBackend {
     gl.deleteTexture(this.street);
     gl.deleteFramebuffer(this.staticShadowFbo);
     gl.deleteFramebuffer(this.shadowFbo);
-    for (const buffer of [this.frameUbo, this.paletteUbo, this.indexBuffer, this.debrisBuffer, this.wireBuffer]) if (buffer) gl.deleteBuffer(buffer);
-    for (const vao of [this.voxelVao, this.debrisVao, this.wireVao, this.emptyVao]) gl.deleteVertexArray(vao);
+    for (const buffer of [this.frameUbo, this.paletteUbo, this.indexBuffer, this.debrisBuffer, this.wireBuffer, this.district]) if (buffer) gl.deleteBuffer(buffer);
+    for (const vao of [this.voxelVao, this.debrisVao, this.wireVao, this.emptyVao, this.districtVao]) gl.deleteVertexArray(vao);
     for (const query of this.freeQueries) gl.deleteQuery(query);
     for (const entry of this.pendingQueries) for (const pass of entry.passes) gl.deleteQuery(pass.query);
   }
