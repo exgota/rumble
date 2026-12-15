@@ -182,10 +182,10 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
   const uploading = city ? renderer.streamWorld(city, () => { corridorReadyMs = performance.now(); }) : renderer.setWorld(world);
   renderer.setOverheadWires(layout.overheadWires);
 
-  const cab = buildCybercabAsset();
-  const silver = buildCybercabAsset('silver');
-  const hands = buildFirstPersonHands();
-  const cableCar = buildCableCarAsset();
+  const cab = city?.assets.cab ?? buildCybercabAsset();
+  const silver = city?.assets.silver ?? buildCybercabAsset('silver');
+  const hands = city?.assets.hands ?? buildFirstPersonHands();
+  const cableCar = city?.assets.cableCar ?? buildCableCarAsset();
   const dummyParts = buildCrashTestDummyParts();
   const weaponIds: ViewmodelWeaponId[] = ['rocket_launcher', 'structural_winch', 'gravity_sling', 'portal_projector'];
   const weapons = Object.fromEntries(weaponIds.map((id) => [id, buildWeaponViewmodelAsset(id)])) as Record<ViewmodelWeaponId, HeroVoxelAsset>;
@@ -537,6 +537,8 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
       traffic: traffic.length,
       assetDims: {
         cybercab: [cab.volume.sx, cab.volume.sy, cab.volume.sz, cab.volume.voxelSizeM],
+        silver: [silver.volume.sx, silver.volume.sy, silver.volume.sz, silver.volume.voxelSizeM],
+        hands: [hands.volume.sx, hands.volume.sy, hands.volume.sz, hands.volume.voxelSizeM],
         cableCar: [cableCar.volume.sx, cableCar.volume.sy, cableCar.volume.sz, cableCar.volume.voxelSizeM],
         launcher: [launcher.volume.sx, launcher.volume.sy, launcher.volume.sz, launcher.volume.voxelSizeM],
       },

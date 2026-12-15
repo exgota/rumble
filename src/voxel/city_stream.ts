@@ -1,18 +1,29 @@
+import type { HeroVoxelAsset } from './assets';
+import { VoxelVolume } from './sculpt';
 import type { SanFranciscoCityLayout } from './city_layout';
 import { fitRoadSurface, WORDS_PER_QUAD } from './mesher';
 import { VoxelOccupancyGrid } from './occupancy';
 import { CHUNK_COUNT, chunkCoordsOf, VoxelWorld } from './world';
 
-export const CITY_FORMAT = 0x31534652;
+export const CITY_FORMAT = 0x32534652;
 export const MESH_FORMAT = 0x314d4652;
 
+interface StreetAssets {
+  cab: HeroVoxelAsset;
+  silver: HeroVoxelAsset;
+  cableCar: HeroVoxelAsset;
+  hands: HeroVoxelAsset;
+}
+
 interface Metadata {
+  assets: Array<{ key: keyof StreetAssets; name: string; pivot: [number, number, number]; grid: [number, number, number, number] }>;
   revision: number;
   layout: SanFranciscoCityLayout;
   road: { first: number; end: number; slots: number[]; heights: number[] };
 }
 
 export interface CityStream {
+  assets: StreetAssets;
   world: VoxelWorld;
   layout: SanFranciscoCityLayout;
   occupancy: VoxelOccupancyGrid;
@@ -80,8 +91,8 @@ export function decodeMeshes(bytes: Uint8Array, road: VoxelWorld['road']): Map<n
 }
 
 export function decodeSpawn(bytes: Uint8Array) {
-  const [json, recordBytes, materialBytes, occupancyBytes, meshBytes] = sections(bytes, CITY_FORMAT, 5);
-  const { layout, revision, road } = JSON.parse(new TextDecoder().decode(json)) as Metadata;
+  const [json, recordBytes, materialBytes, occupancyBytes, meshBytes, assetBytes] = sections(bytes, CITY_FORMAT, 6);
+  const { layout, revision, road, assets: descriptions } = JSON.parse(new TextDecoder().decode(json)) as Metadata;
   // JSON omits optional properties set to undefined by the generator.
   for (const house of layout.houses) if (house.exposedSideNormal === null) house.exposedSideNormal = undefined;
   const records = words(recordBytes);
@@ -97,7 +108,19 @@ export function decodeSpawn(bytes: Uint8Array) {
   if (first !== runs.length || world.solidVoxelCount !== layout.solidVoxelCount) throw new Error('Inconsistent city voxel count');
   world.revision = revision;
   const occupancy = VoxelOccupancyGrid.restore(records, words(occupancyBytes));
-  return { world, layout, occupancy, spawn: decodeMeshes(meshBytes, world.road) };
+  let offset = 0;
+  const assets = {} as StreetAssets;
+  for (const description of descriptions) {
+    const [x, y, z, size] = description.grid;
+    const end = offset + x * y * z;
+    if (end > assetBytes.length || x < 1 || y < 1 || z < 1) throw new Error('Invalid street asset dimensions');
+    const volume = new VoxelVolume(x, y, z, size);
+    volume.data.set(assetBytes.subarray(offset, end));
+    assets[description.key] = { name: description.name, pivot: description.pivot, volume };
+    offset = end;
+  }
+  if (offset !== assetBytes.length || !assets.cab || !assets.silver || !assets.cableCar || !assets.hands) throw new Error('Incomplete street assets');
+  return { world, layout, occupancy, assets, spawn: decodeMeshes(meshBytes, world.road) };
 }
 
 async function download(url: URL) {

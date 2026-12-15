@@ -12,6 +12,8 @@ const output = new URL('../src/voxel/city_data/', import.meta.url);
 const module = await build({
   stdin: {
     contents: `
+      export { buildCybercabAsset, buildCableCarAsset } from './src/voxel/assets';
+      export { buildFirstPersonHands } from './src/voxel/assets_hands';
       export { buildSanFranciscoVoxelWorld } from './src/voxel/city';
       export { CITY_FORMAT, MESH_FORMAT, decodeMeshes, decodeSpawn } from './src/voxel/city_stream';
       export { VoxelOccupancyGrid, SLOT_WORDS } from './src/voxel/occupancy';
@@ -23,7 +25,7 @@ const module = await build({
   write: false, bundle: true, platform: 'node', format: 'esm',
 });
 const {
-  buildSanFranciscoVoxelWorld, VoxelOccupancyGrid, WorldMeshCache, chunkCoordsOf, WORLD_ORIGIN,
+  buildCybercabAsset, buildCableCarAsset, buildFirstPersonHands, buildSanFranciscoVoxelWorld, VoxelOccupancyGrid, WorldMeshCache, chunkCoordsOf, WORLD_ORIGIN,
   CITY_FORMAT, MESH_FORMAT, decodeMeshes, decodeSpawn, SLOT_WORDS,
 } = await import('data:text/javascript;base64,' + Buffer.from(module.outputFiles[0].contents).toString('base64'));
 
@@ -96,11 +98,16 @@ function encodeMeshes(chunks) {
   return sections(MESH_FORMAT, new Uint32Array(directory), planes);
 }
 
+const assets = { cab: buildCybercabAsset(), silver: buildCybercabAsset('silver'), cableCar: buildCableCarAsset(), hands: buildFirstPersonHands() };
+const assetData = Buffer.concat(Object.values(assets).map((asset) => buffer(asset.volume.data)));
 const metadata = Buffer.from(JSON.stringify({
+  assets: Object.entries(assets).map(([key, { name, volume, pivot }]) => ({
+    key, name, pivot, grid: [volume.sx, volume.sy, volume.sz, volume.voxelSizeM],
+  })),
   layout, revision: world.revision, road: { ...world.road, heights: Array.from(world.road.heights) },
 }, (key, value) => key === 'exposedSideNormal' && value === undefined ? null : value));
 const city = sections(CITY_FORMAT, metadata, new Uint32Array(entries), new Uint16Array(runs),
-  occupancy.pool.subarray(0, occupancy.highWater * SLOT_WORDS), encodeMeshes(spawn));
+  occupancy.pool.subarray(0, occupancy.highWater * SLOT_WORDS), encodeMeshes(spawn), assetData);
 const blocks = encodeMeshes(remaining);
 const packets = { spawn: gzipSync(city, { level: 9 }), blocks: gzipSync(blocks, { level: 9 }) };
 
@@ -108,6 +115,7 @@ const packets = { spawn: gzipSync(city, { level: 9 }), blocks: gzipSync(blocks, 
 const restored = decodeSpawn(gunzipSync(packets.spawn));
 const rest = decodeMeshes(gunzipSync(packets.blocks), restored.world.road);
 assert.deepEqual(restored.layout, layout);
+assert.deepEqual(restored.assets, assets);
 assert.equal(restored.world.solidVoxelCount, world.solidVoxelCount);
 for (const chunk of world.chunks) if (chunk?.solidCount) {
   assert.equal(Buffer.compare(buffer(chunk.voxels), buffer(restored.world.chunkAt(chunk.index).voxels)), 0, 'voxel chunk ' + chunk.index);
