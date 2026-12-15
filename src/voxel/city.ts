@@ -3,6 +3,7 @@ import { bellHall } from './city_bell';
 import { block, gate, tank } from './city_blocks';
 import { CityBuilder, brick, trim } from './city_construction';
 import { type SanFranciscoCityLayout } from './city_layout';
+import { dressUrbanCohesion } from './fine_urban_cohesion';
 import { buildExchangeStreets, dressExchangeStreets } from './city_streets';
 import { library, lowerHall, studio } from './city_studio';
 import { parcels, point, street } from './city_survey';
@@ -44,6 +45,7 @@ export function buildSanFranciscoVoxelWorld(seed: number) {
   // Cut the access stairs through both ground slabs after construction.
   lowerHall(builder);
   dressExchangeStreets(builder, seed);
+  dressUrbanCohesion(builder, seed);
   world.compact();
   primeArchitecturalDetails(world);
   const pose = (x: number, z: number, yawRad = 0) => ({ position: point(x, street(x), z), yawRad });
