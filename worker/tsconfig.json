@@ -8,9 +8,8 @@
     "noEmit": true,
     "skipLibCheck": true,
     "isolatedModules": true,
-    "verbatimModuleSyntax": true,
-    "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true,
     "types": []
   },
-  "include": ["src/**/*.ts", "../src/shared/contracts.ts"]
+  "include": ["src/**/*.ts"]
 }
