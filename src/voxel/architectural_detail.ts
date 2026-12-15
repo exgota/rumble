@@ -605,8 +605,7 @@ function supportStateOf(world: VoxelWorld, detail: ArchitecturalDetail): [Suppor
 
 /** Solid cells that an edit may have cut loose. Call after the edit's cells were written. */
 function supportSeeds(world: VoxelWorld, detail: ArchitecturalDetail, edit: CellEdit | null): [SupportState, number[]] {
-  const { data, sx, sy, sz } = detail.volume;
-  const layer = sx * sy;
+  const { data } = detail.volume;
   const { base: first, strides: [sa, sb, sc] } = placementOf(detail);
   const seeds: number[] = [];
   const [state, created] = supportStateOf(world, detail);
@@ -643,20 +642,33 @@ function supportSeeds(world: VoxelWorld, detail: ArchitecturalDetail, edit: Cell
       state.signature = signature;
     }
   }
-  if (edit)
-    for (const index of edit.removed) {
-      const x = index % sx, y = Math.floor(index / sx) % sy, z = Math.floor(index / layer);
-      if (y > 0 && data[index - sx]) seeds.push(index - sx);
-      if (x > 0 && data[index - 1]) seeds.push(index - 1);
-      if (x + 1 < sx && data[index + 1]) seeds.push(index + 1);
-      if (z > 0 && data[index - layer]) seeds.push(index - layer);
-      if (z + 1 < sz && data[index + layer]) seeds.push(index + layer);
-      if (y + 1 < sy && data[index + sx]) seeds.push(index + sx);
-    }
+  if (edit) neighbourSeeds(detail, edit.removed, seeds);
   return [state, seeds];
 }
 
-function editDetails(world: VoxelWorld, op: VoxelCarveSphereOp | VoxelCarveBeamOp | null): ArchitecturalCarveResult {
+/** The solid face neighbours of cells just cleared: the pieces those cells may have cut loose. */
+function neighbourSeeds(detail: ArchitecturalDetail, removed: readonly number[], seeds: number[]): void {
+  const { data, sx, sy, sz } = detail.volume;
+  const layer = sx * sy;
+  for (const index of removed) {
+    const x = index % sx, y = Math.floor(index / sx) % sy, z = Math.floor(index / layer);
+    if (y > 0 && data[index - sx]) seeds.push(index - sx);
+    if (x > 0 && data[index - 1]) seeds.push(index - 1);
+    if (x + 1 < sx && data[index + 1]) seeds.push(index + 1);
+    if (z > 0 && data[index - layer]) seeds.push(index - layer);
+    if (z + 1 < sz && data[index + layer]) seeds.push(index + layer);
+    if (y + 1 < sy && data[index + sx]) seeds.push(index + sx);
+  }
+}
+
+/** Fine cells cleared outside the carve ops, by detail, as volume indices. */
+export type ClearedArchitecturalCells = ReadonlyMap<ArchitecturalDetail, readonly number[]>;
+
+function editDetails(
+  world: VoxelWorld,
+  op: VoxelCarveSphereOp | VoxelCarveBeamOp | null,
+  cleared?: ClearedArchitecturalCells,
+): ArchitecturalCarveResult {
   const changed: ArchitecturalDetail[] = [];
   let samples: ArchitecturalCarveResult['samples'] = [];
   let removed = 0;
@@ -683,6 +695,8 @@ function editDetails(world: VoxelWorld, op: VoxelCarveSphereOp | VoxelCarveBeamO
       edit.removed.forEach((index, n) => record(index, edit.materials[n]));
     }
     const [state, seeds] = supportSeeds(world, detail, edit);
+    const loose = cleared?.get(detail);
+    if (loose) neighbourSeeds(detail, loose, seeds);
     if (seeds.length) removeUnsupported(detail, state, seeds, record, () => writable(detail));
     if (removed > before || edit?.scorched.length) changed.push(detail);
   }
@@ -698,13 +712,21 @@ function editDetails(world: VoxelWorld, op: VoxelCarveSphereOp | VoxelCarveBeamO
  * without support. Call after `carveSphere` / `carveBeam`, so lost support is seen. A detail whose
  * volume is shared gets its own copy before its first changed cell.
  */
-export function carveArchitecturalDetails(world: VoxelWorld, op: VoxelCarveSphereOp | VoxelCarveBeamOp): ArchitecturalCarveResult {
-  return editDetails(world, op);
+export function carveArchitecturalDetails(
+  world: VoxelWorld,
+  op: VoxelCarveSphereOp | VoxelCarveBeamOp,
+  cleared?: ClearedArchitecturalCells,
+): ArchitecturalCarveResult {
+  return editDetails(world, op, cleared);
 }
 
-/** Drop fine pieces whose support was removed by a 20 cm edit that was not a carve op. */
-export function settleArchitecturalDetails(world: VoxelWorld): ArchitecturalCarveResult {
-  return editDetails(world, null);
+/**
+ * Drop fine pieces whose support was removed by a 20 cm edit that was not a carve op. `cleared`
+ * names fine cells removed directly since the last settle: a piece they cut off from its anchors
+ * is found even where no anchor changed under it.
+ */
+export function settleArchitecturalDetails(world: VoxelWorld, cleared?: ClearedArchitecturalCells): ArchitecturalCarveResult {
+  return editDetails(world, null, cleared);
 }
 
 /** Record which 20 cm voxels support each detail. Call once the world and details are complete. */

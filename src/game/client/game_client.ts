@@ -86,7 +86,7 @@ export async function startGameClient(host: HTMLElement) {
   // This district has no straight road cap or off-map financial district mesh.
   city.world.road = undefined;
   await renderer.streamWorld(city, () => progress(0.6));
-  extendCityView(renderer, city.world);
+  extendCityView(renderer);
   renderer.setOverheadWires(city.layout.overheadWires);
   progress(0.72);
   const simulationCity = createSanFranciscoCity(city.world, city.layout);

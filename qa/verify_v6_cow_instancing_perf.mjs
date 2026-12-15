@@ -97,7 +97,7 @@ async function bootHarness(browser, origin, configuration) {
     city.world.road = undefined;
     await renderer.streamWorld(city);
     await renderer.finishMeshing();
-    extendCityView(renderer, city.world);
+    extendCityView(renderer);
     renderer.setOverheadWires(city.layout.overheadWires);
     window.v6 = { renderer, city, timings };
   }, configuration);
