@@ -526,6 +526,7 @@ uniform highp sampler2D uSunVis;
 uniform highp sampler2D uGi;
 uniform highp sampler2D uRefl;
 uniform highp sampler2DShadow uShadowMap;
+uniform highp sampler3D uTurbulence;
 out vec4 oColor;
 
 // Depth/normal-aware upsample of a half-res signal (3x3 or 5x5 half-res footprint).
@@ -579,7 +580,8 @@ float hgPhase(float cosT, float g) {
 }
 
 float fogDensity(vec3 p) {
-  return frame.fogColor.a * exp(-max(p.y - 0.0, 0.0) * frame.fogParams.x);
+  float marine = 1.0 - smoothstep(-88.0, 30.0, p.z);
+  return frame.fogColor.a * exp(-max(p.y, 0.0) * frame.fogParams.x) * (0.60 + 2.45 * marine);
 }
 
 float shadowLit(vec3 p) {
@@ -598,43 +600,37 @@ float shadowLit(vec3 p) {
 vec3 farField(vec3 ro, vec3 rd, vec3 col) {
   vec3 c = col;
   vec3 haze = frame.fogColor.rgb;
-  if (rd.y < 0.18 && rd.z < 0.0) {
+  if (rd.y < 0.46 && rd.z < -0.001) {
     float th = (-5200.0 - ro.z) / rd.z;
     if (th > 0.0) {
       vec3 hp = ro + rd * th;
       float ridge = 90.0 + 110.0 * fbm3(vec3(hp.x * 0.0012, 0.0, 3.0)) + 60.0 * fbm3(vec3(hp.x * 0.004, 1.0, 7.0));
       if (hp.y < ridge && hp.y > -2.0) c = mix(haze * 0.92, c, 0.42);
     }
-    float tb = (-1150.0 - ro.z) / rd.z;
-    if (tb > 0.0) {
+    // Perspective intersection with a distant bridge crossing the bay obliquely.
+    // Tower legs, cross bracing, deck truss, hangers and parabolic main cables
+    // remain fixed in world coordinates as the camera travels downhill.
+    float denominator = rd.z - 0.76 * rd.x;
+    float tb = (-660.0 - ro.z + 0.76 * ro.x) / min(-0.001, denominator);
+    if (denominator < -0.01 && tb > 0.0) {
       vec3 bp = ro + rd * tb;
       float x = bp.x;
-      if (x > 120.0 && x < 2600.0) {
-        bool solid = false;
-        if (abs(bp.y - 58.0) < 3.2) solid = true;
-        float towers[3] = float[3](520.0, 1080.0, 1640.0);
-        for (int k = 0; k < 3; k++) {
-          float dx = abs(x - towers[k]);
-          if (bp.y > 0.0 && bp.y < 160.0 && dx < 7.0 && (dx > 3.2 || bp.y < 12.0 || fract(bp.y / 38.0) < 0.12)) solid = true;
-        }
-        for (int k = 0; k < 2; k++) {
-          float a = towers[k];
-          float b = towers[k + 1];
-          if (x > a && x < b) {
-            float s = (x - a) / (b - a);
-            float cy = 60.0 + 100.0 * (4.0 * (s - 0.5) * (s - 0.5));
-            if (abs(bp.y - cy) < 1.6) solid = true;
-            if (fract(x / 18.0) < 0.06 && bp.y > 58.0 && bp.y < cy) solid = true;
-          }
-        }
-        if (x < 520.0 && x > 120.0) {
-          float s = (x - 120.0) / 400.0;
-          float cy = 60.0 + 100.0 * s * s;
-          if (abs(bp.y - cy) < 1.6) solid = true;
-        }
-        if (solid) {
-          float fogAmt = 1.0 - exp(-tb * frame.fogColor.a * 0.55);
-          c = mix(vec3(0.05, 0.05, 0.06), haze, clamp(fogAmt, 0.55, 0.9));
+      float y = bp.y;
+      if (x > -165.0 && x < 465.0 && y > 0.0 && y < 185.0) {
+        float span = (x - 29.0) / 143.0;
+        float along = fract(span);
+        float tower = abs(fract(span + 0.5) - 0.5) * 143.0;
+        float cable = 111.0 + 69.0 * (2.0 * along - 1.0) * (2.0 * along - 1.0);
+        float rung = abs(fract(y / 24.0) - 0.5);
+        float truss = abs(fract(x / 9.5) - 0.5);
+        float deck = abs(y - 97.0);
+        bool towerLeg = tower > 6.2 && tower < 9.6;
+        bool brace = tower < 7.5 && (abs(tower - abs(rung - 0.25) * 30.0) < 1.28 || rung < 0.044);
+        bool wires = abs(y - cable) < 1.35 || (y < cable && y > 97.0 && truss < 0.044);
+        bool girder = deck < 4.5 && (deck > 2.7 || abs(truss * 16.0 - 4.0 - (y - 97.0)) < 1.2);
+        if (towerLeg || brace || wires || girder) {
+          float extinction = exp(-tb * frame.fogColor.a * 0.62);
+          c = mix(haze * 1.7, vec3(0.13, 0.13, 0.12), extinction);
         }
       }
     }
@@ -708,8 +704,12 @@ vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
       vec3 lp = (p - center) / R;
       float r = length(lp);
       vec3 rise = vec3(0.0, frame.camPos.w * 0.35 + age * 1.2, 0.0);
-      float n = fbm3(lp * 2.4 + vec3(seed) - rise);
-      float n2 = fbm3(lp * 5.1 + vec3(seed * 1.7) - rise * 1.6);
+      vec3 noiseUv = (lp * 3.0 + vec3(seed) - rise) / vec3(textureSize(uTurbulence, 0));
+      vec2 noisePair = textureLod(uTurbulence, noiseUv, 0.0).rg * 0.57
+        + textureLod(uTurbulence, noiseUv.yzx * 2.03 + 0.13, 0.0).rg * 0.29
+        + textureLod(uTurbulence, noiseUv.zxy * 4.11 - 0.09, 0.0).rg * 0.14;
+      float n = noisePair.x;
+      float n2 = noisePair.y;
       float dens = clamp((1.0 - r) * 1.9 + (n - 0.5) * 1.6 + (n2 - 0.5) * 0.6, 0.0, 1.0);
       dens *= smokeCarve(p) * densScale;
       if (dens > 0.0005) {
@@ -815,14 +815,14 @@ void main() {
 
   // ---- volumetric sun shafts through the sun shadow map + height fog ----
   float marchLen = min(dist, 190.0);
-  const int steps = 30;
+  const int steps = 12;
   float ds = marchLen / float(steps);
   float trans = 1.0;
   vec3 inscatter = vec3(0.0);
   float cosT = dot(rd, frame.sunDir.xyz);
   float phase = hgPhase(cosT, 0.62) * 4.0 * PI * 0.35 + 0.65;
   vec3 sunE = frame.sunColor.rgb * frame.sunDir.w;
-  vec3 ambientFog = frame.fogColor.rgb * 0.62;
+  vec3 ambientFog = frame.fogColor.rgb * 0.6 + min(vec3(3.0), skyRadiance(rd, true)) * 0.22;
   for (int s = 0; s < steps; s++) {
     float t = (float(s) + ign) * ds;
     vec3 x = cam + rd * t;

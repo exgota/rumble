@@ -35,6 +35,7 @@ struct Frame {
   entityMax: vec4<f32>,
   jitter: vec4<f32>,
   outputSize: vec4<f32>,
+  scattering: vec4<f32>,
   smokeCarves: array<vec4<f32>, ${C.maxSmokeCarves * 2}>,
 };
 
@@ -117,26 +118,20 @@ fn normalFromId(id: u32) -> vec3<f32> {
   }
 }
 
-// Physically-motivated analytic sky (no textures): zenith/horizon gradient, Mie sun glow, disk.
+@group(0) @binding(2) var skyView: texture_2d<f32>;
+@group(0) @binding(3) var skySampler: sampler;
+
 fn skyRadiance(dir: vec3<f32>, withSun: bool) -> vec3<f32> {
-  let sunDir = frame.sunDir.xyz;
-  let up = max(dir.y, -0.02);
-  let horizonBlend = pow(1.0 - clamp(up, 0.0, 1.0), 4.0);
-  var col = mix(frame.skyZenith.rgb, frame.skyHorizon.rgb, horizonBlend);
-  let mu = max(dot(dir, sunDir), 0.0);
-  let glow = frame.skyHorizon.a;
-  col += frame.sunColor.rgb * (pow(mu, 6.0) * 0.22 * glow + pow(mu, 48.0) * 0.55 * glow);
-  // warm haze band near horizon
-  col = mix(col, frame.fogColor.rgb * 1.05, frame.skyZenith.a * exp(-max(up, 0.0) * 14.0));
-  if (dir.y < 0.0) {
-    col = mix(col, frame.fogColor.rgb * 0.9, clamp(-dir.y * 6.0, 0.0, 1.0));
-  }
+  let sun = frame.sunDir.xyz;
+  let azimuth = dot(normalize(dir.xz + vec2<f32>(1e-7)), normalize(sun.xz));
+  let uv = vec2<f32>(0.5 + 0.5 * azimuth, sqrt(max(0.0, dir.y)));
+  var col = textureSampleLevel(skyView, skySampler, uv, 0.0).rgb;
+  if (dir.y < 0.0) { col = mix(col, frame.fogColor.rgb, clamp(-dir.y * 5.0, 0.0, 1.0)); }
   if (withSun) {
-    col *= 2.6;
-    let disk = smoothstep(0.99985, 0.99993, mu);
-    col += frame.sunColor.rgb * frame.sunDir.w * disk * 40.0;
+    let disk = smoothstep(0.999925, 0.999975, dot(sun, dir));
+    return col + frame.sunColor.rgb * frame.sunDir.w * disk * 24.0;
   }
-  return col;
+  return min(col * 0.36, vec3<f32>(1.75));
 }
 `;
 
@@ -858,6 +853,16 @@ ${FULLSCREEN_VS}
 @group(2) @binding(6) var reflTex: texture_2d<f32>;
 @group(2) @binding(7) var shadowMap: texture_depth_2d;
 @group(2) @binding(8) var shadowSampler: sampler_comparison;
+@group(2) @binding(9) var aerial: texture_3d<f32>;
+@group(2) @binding(10) var turbulence: texture_3d<f32>;
+@group(2) @binding(11) var noiseSampler: sampler;
+
+fn volumeNoise(p: vec3<f32>) -> vec2<f32> {
+  let uv = p / vec3<f32>(textureDimensions(turbulence));
+  return textureSampleLevel(turbulence, noiseSampler, uv, 0.0).rg * 0.57
+    + textureSampleLevel(turbulence, noiseSampler, uv.yzx * 2.03 + 0.13, 0.0).rg * 0.29
+    + textureSampleLevel(turbulence, noiseSampler, uv.zxy * 4.11 - 0.09, 0.0).rg * 0.14;
+}
 
 fn reconstruct(px: vec2<f32>, depth: f32) -> vec3<f32> {
   let uv = px * frame.resolution.zw;
@@ -915,10 +920,6 @@ fn hgPhase(cosT: f32, g: f32) -> f32 {
   return (1.0 - g2) / (4.0 * PI * pow(1.0 + g2 - 2.0 * g * cosT, 1.5));
 }
 
-fn fogDensity(p: vec3<f32>) -> f32 {
-  return frame.fogColor.a * exp(-max(p.y - 0.0, 0.0) * frame.fogParams.x);
-}
-
 fn shadowLit(p: vec3<f32>) -> f32 {
   let c = frame.sunViewProj * vec4<f32>(p, 1.0);
   let uv = vec2<f32>(c.x * 0.5 + 0.5, 0.5 - c.y * 0.5);
@@ -930,7 +931,7 @@ fn shadowLit(p: vec3<f32>) -> f32 {
 fn farField(ro: vec3<f32>, rd: vec3<f32>, col: vec3<f32>) -> vec3<f32> {
   var c = col;
   let haze = frame.fogColor.rgb;
-  if (rd.y < 0.18 && rd.z < 0.0) {
+  if (rd.y < 0.46 && rd.z < -0.001) {
     // hills on a far plane
     let th = (-5200.0 - ro.z) / rd.z;
     if (th > 0.0) {
@@ -938,38 +939,30 @@ fn farField(ro: vec3<f32>, rd: vec3<f32>, col: vec3<f32>) -> vec3<f32> {
       let ridge = 90.0 + 110.0 * fbm3(vec3<f32>(hp.x * 0.0012, 0.0, 3.0)) + 60.0 * fbm3(vec3<f32>(hp.x * 0.004, 1.0, 7.0));
       if (hp.y < ridge && hp.y > -2.0) { c = mix(haze * 0.92, c, 0.42); }
     }
-    // bay bridge: deck + two towers + catenary cables on plane z = -1150
-    let tb = (-1150.0 - ro.z) / rd.z;
-    if (tb > 0.0) {
+    // Perspective intersection with a distant bridge crossing the bay obliquely.
+    // Tower legs, cross bracing, deck truss, hangers and parabolic main cables
+    // remain fixed in world coordinates as the camera travels downhill.
+    let denominator = rd.z - 0.76 * rd.x;
+    let tb = (-660.0 - ro.z + 0.76 * ro.x) / min(-0.001, denominator);
+    if (denominator < -0.01 && tb > 0.0) {
       let bp = ro + rd * tb;
       let x = bp.x;
-      if (x > 120.0 && x < 2600.0) {
-        var solid = false;
-        if (abs(bp.y - 58.0) < 3.2) { solid = true; }
-        var towers = array<f32, 3>(520.0, 1080.0, 1640.0);
-        for (var k = 0; k < 3; k++) {
-          let dx = abs(x - towers[k]);
-          if (bp.y > 0.0 && bp.y < 160.0 && dx < 7.0 && (dx > 3.2 || bp.y < 12.0 || fract(bp.y / 38.0) < 0.12)) { solid = true; }
-        }
-        // cables
-        for (var k = 0; k < 2; k++) {
-          let a = towers[k];
-          let b = towers[k + 1];
-          if (x > a && x < b) {
-            let s = (x - a) / (b - a);
-            let cy = 60.0 + 100.0 * (4.0 * (s - 0.5) * (s - 0.5));
-            if (abs(bp.y - cy) < 1.6) { solid = true; }
-            if (fract(x / 18.0) < 0.06 && bp.y > 58.0 && bp.y < cy) { solid = true; }
-          }
-        }
-        if (x < 520.0 && x > 120.0) {
-          let s = (x - 120.0) / 400.0;
-          let cy = 60.0 + 100.0 * s * s;
-          if (abs(bp.y - cy) < 1.6) { solid = true; }
-        }
-        if (solid) {
-          let fogAmt = 1.0 - exp(-tb * frame.fogColor.a * 0.55);
-          c = mix(vec3<f32>(0.05, 0.05, 0.06), haze, clamp(fogAmt, 0.55, 0.9));
+      let y = bp.y;
+      if (x > -165.0 && x < 465.0 && y > 0.0 && y < 185.0) {
+        let span = (x - 29.0) / 143.0;
+        let along = fract(span);
+        let tower = abs(fract(span + 0.5) - 0.5) * 143.0;
+        let cable = 111.0 + 69.0 * (2.0 * along - 1.0) * (2.0 * along - 1.0);
+        let rung = abs(fract(y / 24.0) - 0.5);
+        let truss = abs(fract(x / 9.5) - 0.5);
+        let deck = abs(y - 97.0);
+        let towerLeg = tower > 6.2 && tower < 9.6;
+        let brace = tower < 7.5 && (abs(tower - abs(rung - 0.25) * 30.0) < 1.28 || rung < 0.044);
+        let wires = abs(y - cable) < 1.35 || (y < cable && y > 97.0 && truss < 0.044);
+        let girder = deck < 4.5 && (deck > 2.7 || abs(truss * 16.0 - 4.0 - (y - 97.0)) < 1.2);
+        if (towerLeg || brace || wires || girder) {
+          let extinction = exp(-tb * frame.fogColor.a * 0.62);
+          c = mix(haze * 1.7, vec3<f32>(0.13, 0.13, 0.12), extinction);
         }
       }
     }
@@ -1019,9 +1012,8 @@ fn explosions(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, jitter: f32) -> vec4<f32>
     let R = a.w;
     let age = b.x;
     let seed = b.y;
-    let dustMode = b.z < 0.0;
+    if (b.z < 0.0) { continue; } // Cold dust is integrated once in the shaft volume.
     let heatScale = max(b.z, 0.0);
-    let densScale = select(1.0, -b.z, dustMode);
     let smoke = b.w;
     let outer = R * 1.25;
     let oc = ro - center;
@@ -1036,31 +1028,28 @@ fn explosions(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, jitter: f32) -> vec4<f32>
     let steps = 28;
     let dt = (t1 - t0) / f32(steps);
     var t = t0 + dt * jitter;
-    // forward-scattering lobe for fine dust, near-isotropic for thick soot
-    let lobe = select(0.55 + 0.45 * hgPhase(cosSun, 0.35) * 4.0 * PI, 0.35 + hgPhase(cosSun, 0.6) * 4.0 * PI * 0.65, dustMode);
+    let lobe = 0.55 + 0.45 * hgPhase(cosSun, 0.35) * 4.0 * PI;
     for (var s = 0; s < steps; s++) {
       let p = ro + rd * t;
       let lp = (p - center) / R;
       let r = length(lp);
       let rise = vec3<f32>(0.0, frame.camPos.w * 0.35 + age * 1.2, 0.0);
-      let n = fbm3(lp * 2.4 + vec3<f32>(seed) - rise);
-      let n2 = fbm3(lp * 5.1 + vec3<f32>(seed * 1.7) - rise * 1.6);
+      let noise = volumeNoise(lp * 3.0 + vec3<f32>(seed) - rise);
+      let n = noise.x;
+      let n2 = noise.y;
       var dens = clamp((1.0 - r) * 1.9 + (n - 0.5) * 1.6 + (n2 - 0.5) * 0.6, 0.0, 1.0);
-      dens *= smokeCarve(p) * densScale;
+      dens *= smokeCarve(p);
       if (dens > 0.0005) {
         let core = clamp(1.0 - r * 1.15 + (n - 0.5) * 0.8, 0.0, 1.0);
         let heat = core * pow(max(1.0 - age, 0.0), 1.6) * heatScale;
         let tempK = 950.0 + 2300.0 * heat;
         let emission = blackbody(tempK) * heat * 3.2;
         // soot / dust albedo darkens as the fireball cools, lit by the sun (through the shadow map) + sky
-        let sootAlb = select(
-          mix(vec3<f32>(0.035, 0.032, 0.03), vec3<f32>(0.42, 0.36, 0.29), clamp(age * 1.4 - 0.2, 0.0, 1.0) * smoke),
-          vec3<f32>(0.62, 0.55, 0.46),
-          dustMode);
+        let sootAlb = mix(vec3<f32>(0.035, 0.032, 0.03), vec3<f32>(0.42, 0.36, 0.29), clamp(age * 1.4 - 0.2, 0.0, 1.0) * smoke);
         let shadow = shadowLit(p);
         let selfShade = 0.35 + 0.65 * clamp(dot(normalize(lp + vec3<f32>(0.0001)), frame.sunDir.xyz) * 0.5 + 0.5, 0.0, 1.0);
-        let sunLit = select(selfShade * mix(0.3, 1.0, shadow), shadow, dustMode);
-        let ambientK = select(0.7, 0.35, dustMode);
+        let sunLit = selfShade * mix(0.3, 1.0, shadow);
+        let ambientK = 0.7;
         let scatter = sootAlb * (sunE * sunLit * lobe * 0.35 + frame.ambient.rgb * ambientK);
         let sigma = dens * (2.4 + smoke * 2.0) / R;
         let stepT = exp(-sigma * dt);
@@ -1150,38 +1139,10 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     color = c;
   }
 
-  // ---- volumetric sun shafts through the sun shadow map + height fog ----
-  let marchLen = min(dist, 190.0);
-  let steps = 30;
-  let ds = marchLen / f32(steps);
-  var trans = 1.0;
-  var inscatter = vec3<f32>(0.0);
-  let cosT = dot(rd, frame.sunDir.xyz);
-  let phase = hgPhase(cosT, 0.62) * 4.0 * PI * 0.35 + 0.65;
-  let sunE = frame.sunColor.rgb * frame.sunDir.w;
-  // Open-shade airlight: the fog colour is the horizon-sky radiance; in-volume ambient light is
-  // a fraction of it (sky dome is partially occluded by the canyon walls near the camera).
-  let ambientFog = frame.fogColor.rgb * 0.62;
-  for (var s = 0; s < steps; s++) {
-    let t = (f32(s) + ign) * ds;
-    let x = cam + rd * t;
-    let dens = fogDensity(x);
-    let lit = shadowLit(x);
-    let stepT = exp(-dens * ds);
-    let src = sunE * phase * lit * frame.fogParams.y * 0.075 + ambientFog;
-    inscatter += trans * (1.0 - stepT) * src;
-    trans *= stepT;
-  }
-  if (dist > marchLen) {
-    let rest = min(dist, 3000.0) - marchLen;
-    let avgDens = fogDensity(cam + rd * (marchLen + rest * 0.3)) * 0.85;
-    let restT = exp(-avgDens * rest);
-    let src = ambientFog + sunE * phase * frame.fogParams.y * 0.035;
-    inscatter += trans * (1.0 - restT) * src;
-    trans *= restT;
-  }
-  if (depth <= 0.0) { trans = mix(1.0, trans, 0.35); inscatter *= 0.35; }
-  color = color * trans + inscatter;
+  let slices = f32(textureDimensions(aerial).z);
+  let slice = clamp(log2(1.0 + 0.5 * dist) / 7.0, 0.0, 1.0);
+  let air = textureSampleLevel(aerial, skySampler, vec3<f32>(fc.xy * frame.resolution.zw, (slice * (slices - 1.0) + 0.5) / slices), 0.0);
+  color = mix(color, color * air.a + air.rgb, select(1.0, 0.12, depth <= 0.0));
 
   // ---- blackbody fireballs, soot and dust ----
   let ex = explosions(cam, rd, select(dist, 4000.0, depth <= 0.0), ign);

@@ -727,6 +727,7 @@ export class RumbleV4Renderer {
     F.set([...w.skyZenith, w.hazeStrength], FRAME.skyZenith);
     F.set([...w.skyHorizon, w.sunGlow], FRAME.skyHorizon);
     F.set([...w.fogColor, w.fogDensity], FRAME.fogColor);
+    F.set(w.scattering, FRAME.scattering);
     F.set([w.fogHeightFalloff, w.shaftStrength, w.giStrength, w.reflectionStrength], FRAME.fogParams);
     F.set([width, height, 1 / width, 1 / height], FRAME.resolution);
     F.set([w.grade.contrast, w.grade.saturation, w.grade.warmth, w.grade.vignette], FRAME.grade);

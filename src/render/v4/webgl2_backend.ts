@@ -13,6 +13,7 @@
  * available so stored depth equals WebGPU NDC z, otherwise stored depth = 0.5 + 0.5 * ndc z and
  * the shaders convert (see glsl_common.ts).
  */
+import { NOISE_SIDE, volumeNoise } from './volume_noise';
 import { temporalGlShader } from './temporal';
 import { BIN_DIMENSIONS, BIN_TEXTURE_HEIGHT } from './entity_bins';
 import { GpuTimings } from './gpu_timing';
@@ -53,6 +54,7 @@ interface TimerFrame {
 /** Fixed texture units per sampler name, shared by every program. */
 const SAMPLER_UNITS: Record<string, number> = {
   uChunkTable: 0,
+  uTurbulence: 0,
   uSubBricks: 1,
   uPool: 2,
   uEntities: 3,
@@ -175,6 +177,7 @@ export class WebGl2Backend implements RenderBackend {
   private readonly entityTexture: WebGLTexture;
   private heapTexture: WebGLTexture;
   private heapRows = 1;
+  private readonly turbulence: WebGLTexture;
   private readonly staticShadow: WebGLTexture;
   private readonly staticShadowFbo: WebGLFramebuffer;
   private readonly shadowMap: WebGLTexture;
@@ -279,6 +282,13 @@ export class WebGl2Backend implements RenderBackend {
     this.entityBinTexture = this.texture2d(gl.RGBA32UI, BIN_DIMENSIONS[0], BIN_TEXTURE_HEIGHT, gl.NEAREST);
     this.entityTexture = this.texture2d(gl.RGBA32UI, ENTITY_TEXELS, MAX_ENTITIES, gl.NEAREST);
     this.heapTexture = this.texture2d(gl.R32UI, HEAP_TEXTURE_WIDTH, 1, gl.NEAREST);
+
+    this.turbulence = gl.createTexture()!;
+    this.bindScratch(gl.TEXTURE_3D, this.turbulence);
+    gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RG8, NOISE_SIDE, NOISE_SIDE, NOISE_SIDE);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, NOISE_SIDE, NOISE_SIDE, NOISE_SIDE, gl.RG, gl.UNSIGNED_BYTE, volumeNoise());
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
     // Sun shadow map: depth with hardware comparison (PCF via LINEAR).
     this.staticShadow = this.texture2d(gl.DEPTH_COMPONENT32F, SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, gl.NEAREST);
@@ -944,6 +954,7 @@ export class WebGl2Backend implements RenderBackend {
     // ---- composite ----
     if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
     beginPass('composite');
+    this.bindTexture(SAMPLER_UNITS.uTurbulence, gl.TEXTURE_3D, this.turbulence);
     this.bindTexture(SAMPLER_UNITS.uSunVis, gl.TEXTURE_2D, t.sunVis);
     this.bindTexture(SAMPLER_UNITS.uGi, gl.TEXTURE_2D, t.gi[p]);
     this.bindTexture(SAMPLER_UNITS.uRefl, gl.TEXTURE_2D, t.refl[p]);
@@ -1039,7 +1050,7 @@ export class WebGl2Backend implements RenderBackend {
     this.regionMeshes.clear();
     this.entityMeshes.clear();
     for (const program of Object.values(this.programs)) gl.deleteProgram(program.program);
-    for (const texture of [this.skylineTexture, this.chunkTableTexture, this.subBrickTexture, this.poolTexture, this.entityBinTexture, this.entityTexture, this.heapTexture, this.staticShadow, this.shadowMap]) gl.deleteTexture(texture);
+    for (const texture of [this.skylineTexture, this.chunkTableTexture, this.subBrickTexture, this.poolTexture, this.entityBinTexture, this.entityTexture, this.heapTexture, this.turbulence, this.staticShadow, this.shadowMap]) gl.deleteTexture(texture);
     gl.deleteFramebuffer(this.staticShadowFbo);
     gl.deleteFramebuffer(this.shadowFbo);
     for (const buffer of [this.frameUbo, this.paletteUbo, this.indexBuffer, this.debrisBuffer, this.wireBuffer]) if (buffer) gl.deleteBuffer(buffer);

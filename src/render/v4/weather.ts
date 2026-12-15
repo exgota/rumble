@@ -13,6 +13,8 @@ import { lerp, lerp3, normalize, slerpDir } from './math';
 
 export interface WeatherState {
   phase: number;
+  /** Rayleigh multiplier, Mie scattering per km, anisotropy, ozone multiplier. */
+  scattering: [number, number, number, number];
   sunDir: Vec3;
   sunIntensity: number;
   sunColor: Vec3;
@@ -78,6 +80,7 @@ export function weatherAt(phaseIn: number): WeatherState {
   const fogDensity = Math.exp(lerp(Math.log(CONTROL.fogDensity), Math.log(GOLDEN.fogDensity), t));
   return {
     phase,
+    scattering: [lerp(1.02, 0.93, t), lerp(0.0042, 0.0108, t), lerp(0.74, 0.68, t), lerp(1.0, 0.82, t)],
     sunDir: slerpDir(CONTROL.sunDir, GOLDEN.sunDir, t),
     sunIntensity: lerp(CONTROL.sunIntensity, GOLDEN.sunIntensity, t),
     sunColor: lerp3(CONTROL.sunColor, GOLDEN.sunColor, t),

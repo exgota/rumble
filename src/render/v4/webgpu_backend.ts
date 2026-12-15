@@ -10,6 +10,8 @@ import { ENTITY_BIN_COUNT } from './entity_bins';
 import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT } from '../../voxel/world';
 import { COLUMN_COUNT, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
+import { NOISE_SIDE, volumeNoise } from './volume_noise';
+import { Atmosphere } from './atmosphere';
 import { WorldGeometry } from './visibility';
 import { WORDS_PER_QUAD, type WorldMeshCache } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
@@ -72,6 +74,9 @@ export class WebGpuBackend implements RenderBackend {
   private wireBuffer: GPUBuffer | null = null;
   private wireVertexCount = 0;
   private readonly geometry: WorldGeometry;
+  private readonly atmosphere: Atmosphere;
+  private readonly turbulence: GPUTexture;
+  private readonly noiseSampler: GPUSampler;
   private readonly entityMeshes = new Map<number, MeshBuffer>();
   private readonly bgl: Record<string, GPUBindGroupLayout> = {};
   private readonly pipelines: Record<string, GPURenderPipeline> = {};
@@ -168,6 +173,10 @@ export class WebGpuBackend implements RenderBackend {
       this.querySet = d.createQuerySet({ type: 'timestamp', count: QUERY_COUNT });
       this.queryResolve = d.createBuffer({ size: QUERY_COUNT * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
     }
+    this.turbulence = d.createTexture({ size: [NOISE_SIDE, NOISE_SIDE, NOISE_SIDE], dimension: '3d', format: 'rg8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    d.queue.writeTexture({ texture: this.turbulence }, volumeNoise(), { bytesPerRow: NOISE_SIDE * 2, rowsPerImage: NOISE_SIDE }, [NOISE_SIDE, NOISE_SIDE, NOISE_SIDE]);
+    this.noiseSampler = d.createSampler({ minFilter: 'linear', magFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', addressModeW: 'repeat' });
+    this.atmosphere = new Atmosphere(d, this.frameBuffer, this.linearSampler, this.shadowMap, this.shadowSampler);
     this.createLayoutsAndPipelines();
     this.geometry = new WorldGeometry(d, this.bgl.g0);
   }
@@ -180,6 +189,8 @@ export class WebGpuBackend implements RenderBackend {
       entries: [
         { binding: 0, visibility: VFC, buffer: { type: 'uniform' } },
         { binding: 1, visibility: VFC, buffer: { type: 'uniform' } },
+        { binding: 2, visibility: FC, texture: { sampleType: 'float' } },
+        { binding: 3, visibility: FC, sampler: { type: 'filtering' } },
       ],
     });
     this.bgl.g1 = d.createBindGroupLayout({
@@ -220,6 +231,9 @@ export class WebGpuBackend implements RenderBackend {
         tex(6),
         tex(7, 'depth'),
         { binding: 8, visibility: FC, sampler: { type: 'comparison' } },
+        { binding: 9, visibility: FC, texture: { sampleType: 'float', viewDimension: '3d' } },
+        { binding: 10, visibility: FC, texture: { sampleType: 'float', viewDimension: '3d' } },
+        { binding: 11, visibility: FC, sampler: { type: 'filtering' } },
       ],
     });
     this.bgl.temporal = d.createBindGroupLayout({
@@ -329,6 +343,8 @@ export class WebGpuBackend implements RenderBackend {
       entries: [
         { binding: 0, resource: { buffer: this.frameBuffer } },
         { binding: 1, resource: { buffer: this.paletteBuffer } },
+        { binding: 2, resource: this.atmosphere.sky.createView() },
+        { binding: 3, resource: this.linearSampler },
       ],
     });
     this.debrisGroup = d.createBindGroup({ layout: this.bgl.debris, entries: [{ binding: 0, resource: { buffer: this.debrisBuffer } }] });
@@ -439,6 +455,9 @@ export class WebGpuBackend implements RenderBackend {
           { binding: 6, resource: v(t.refl[p]) },
           { binding: 7, resource: v(this.shadowMap) },
           { binding: 8, resource: this.shadowSampler },
+          { binding: 9, resource: v(this.atmosphere.volume[p]) },
+          { binding: 10, resource: v(this.turbulence) },
+          { binding: 11, resource: this.noiseSampler },
         ],
       }),
     ) as [GPUBindGroup, GPUBindGroup];
@@ -675,6 +694,8 @@ export class WebGpuBackend implements RenderBackend {
       gpass.draw(this.wireVertexCount);
     }
     endPass(gpass);
+
+    this.atmosphere.encode(s.frame, p, (label) => enc.beginComputePass({ label, timestampWrites: timestamps(label) }), endPass);
 
     // ---- ray-traced direct sun + indirect ----
     const cpass = enc.beginComputePass({ label: 'direct', timestampWrites: timestamps('direct') });
