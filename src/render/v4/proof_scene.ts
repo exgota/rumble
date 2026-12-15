@@ -192,9 +192,9 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
   const launcher = weapons.rocket_launcher;
 
   // ---- persistent traffic: layout placements + Embarcadero boulevard cabs ----
-  const traffic: Array<{ id: number; position: Vec3 }> = [];
+  const traffic: Array<{ id: number; position: Vec3; rotation: Quat }> = [];
   const addTraffic = (asset: HeroVoxelAsset, position: Vec3, rotation: Quat) =>
-    traffic.push({ id: renderer.addVoxelEntity(asset.volume, { pivot: asset.pivot, position, rotation }), position });
+    traffic.push({ id: renderer.addVoxelEntity(asset.volume, { pivot: asset.pivot, position, rotation }), position, rotation });
   for (const pose of layout.placements.cybercabsParked) addTraffic(pose.position[2] > 55 ? silver : cab, pose.position, poseRotation(pose));
   for (const pose of layout.placements.cybercabsDriving) addTraffic(cab, pose.position, poseRotation(pose));
   for (const pose of layout.placements.cableCars) addTraffic(cableCar, pose.position, poseRotation(pose));
@@ -257,6 +257,7 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
     else renderer.setViewmodel(null);
   };
   const resetShot = (r: RumbleV4Renderer, phase: number, viewmodel: boolean) => {
+    for (const t of traffic) r.setEntityTransform(t.id, t.position, t.rotation);
     resetTransient();
     setShowcase(false);
     showTraffic();
@@ -545,6 +546,15 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
     },
     preparePerf(r: RumbleV4Renderer) {
       resetShot(r, 0.85, true);
+    },
+    animateTraffic(r: RumbleV4Renderer, seconds: number) {
+      const firstCab = layout.placements.cybercabsParked.length;
+      const firstCableCar = firstCab + layout.placements.cybercabsDriving.length;
+      for (const [index, speed] of [[firstCab, -5.4], [firstCableCar + 1, 2.6]]) {
+        const actor = traffic[index];
+        const z = actor.position[2] + speed * seconds;
+        r.setEntityTransform(actor.id, [actor.position[0], californiaStreetSurfaceY(z), z], actor.rotation);
+      }
     },
     perfCamera(r: RumbleV4Renderer, t: number) {
       const z = 74 - t * 9;

@@ -141,7 +141,9 @@ export class WebGpuBackend implements RenderBackend {
     if (!context) return null;
     const info = (adapter as GPUAdapter & { info?: GPUAdapterInfo }).info;
     device.addEventListener('uncapturederror', (event) => console.error(`[webgpu] ${(event as GPUUncapturedErrorEvent).error.message}`));
-    void device.lost.then((lost) => console.error(`[webgpu] device lost: ${lost.message}`));
+    void device.lost.then((lost) => {
+      if (lost.reason !== 'destroyed') console.error(`[webgpu] device lost: ${lost.message}`);
+    });
     device.pushErrorScope('validation');
     const backend = new WebGpuBackend(device, context, wantTimestamps, settings);
     const error = await device.popErrorScope();

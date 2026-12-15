@@ -25,6 +25,8 @@ export interface ProofScene {
   perfCamera(renderer: RumbleV4Renderer, t: number): void;
   /** Optional reset before performance measurement (clear shot-specific effects, set weather). */
   preparePerf?(renderer: RumbleV4Renderer): void;
+  /** Only the visual motion audit advances traffic, leaving the timed route comparable. */
+  animateTraffic?(renderer: RumbleV4Renderer, seconds: number): void;
   info: Record<string, unknown>;
 }
 
@@ -154,7 +156,7 @@ async function boot() {
       const samples = [];
       for (let i = start; i <= stop; i++) {
         if (mode === 'weather') renderer.setWeatherPhase(0.5 - 0.5 * Math.cos(Math.PI * i / 60));
-        else scene.perfCamera(renderer, i / 60);
+        else { scene.perfCamera(renderer, i / 60); scene.animateTraffic?.(renderer, i / 60); }
         renderer.update(1 / 60);
         renderer.render();
         meterContext.drawImage(canvas, 0, 0, meter.width, meter.height);
@@ -167,7 +169,9 @@ async function boot() {
           if (blue >= 200 && blue >= Math.max(red, green) && delta > 0.65 * blue && Math.abs(red - green) < delta * 55 / 60) neon++;
         }
         await renderer.finish();
-        samples.push({ frame: i, phase: renderer.weatherPhase, luma: luma * 4 / data.length, neon });
+        const stats = renderer.stats();
+        samples.push({ frame: i, phase: renderer.weatherPhase, luma: luma * 4 / data.length, neon,
+          shadowRedraws: stats.shadowRedraws, casterRedraws: stats.casterRedraws, scale: stats.resolutionScale });
       }
       await new Promise((resolve) => requestAnimationFrame(resolve));
       return samples;
@@ -189,8 +193,9 @@ async function boot() {
         renderer.update(1 / 60);
         renderer.render();
         cpu.push(performance.now() - c0);
-        // Bound the queue on uncapped headless Chromium. rAF alone can enqueue hundreds of frames.
-        if (i % 3 === 2) await renderer.finish();
+        // Uncapped Chromium can enqueue rAF callbacks faster than it renders.
+        // Record the interval between completed frames, not the enqueue rate.
+        await renderer.finish();
       }
       await renderer.finish();
       const gpu = measurements(first + 5);
