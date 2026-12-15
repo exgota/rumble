@@ -549,14 +549,21 @@ fn debrisVertex(vi: u32, inst: u32) -> VsOut {
   let v = (axis + 2u) % 3u;
   c[axis] = select(0.0, 1.0, positive);
   if (positive) { c[u] = corner.x; c[v] = corner.y; } else { c[u] = corner.y; c[v] = corner.x; }
-  let local = (c - 0.5) * d.posSize.w;
+  let material = u32(d.info.x) & 63u;
+  var shape = vec3<f32>(1.0, 0.8, 0.92);
+  if (material <= 5u) { shape = vec3<f32>(1.18, 0.25 + 0.35 * d.info.y, 0.8); }
+  if (material == 6u || material == 7u) { shape = vec3<f32>(1.15, 0.47, 0.72); }
+  if (material >= 14u && material <= 16u) { shape = vec3<f32>(0.52, 1.6 + 1.50 * d.info.y, 0.34); }
+  if (material == 17u || material == 18u) { shape = vec3<f32>(0.68, 1.24, 0.08); }
+  if (material == 33u) { shape = vec3<f32>(0.78, max(1.0, d.info.w), 0.78); }
+  let local = (c - 0.5) * d.posSize.w * shape;
   let wp = d.posSize.xyz + quatRotate(d.rot, local);
   o.pos = frame.viewProj * vec4<f32>(wp, 1.0);
   o.worldPos = wp;
   o.voxelPos = c;
   o.normalId = face;
   o.mat = u32(d.info.x);
-  o.ao = 1.0;
+  o.ao = select(1.0, d.info.z, material == 33u);
   o.worldNormal = quatRotate(d.rot, n);
   o.previousClip = frame.prevViewProj * vec4<f32>(d.previousPosSize.xyz + quatRotate(d.previousRot, local), 1.0);
   o.kind = 3u;
@@ -750,6 +757,7 @@ fn fsVoxel(i: VsOut) -> GOut {
     rough = mix(rough, select(0.08, 0.16, metal > 0.5), wet * wet);
   }
   var emisOut = emissive * select(1.0, 0.28, i.kind == 2u);
+  if (i.kind == 3u && m == 33u) { emisOut = 0.2 + 8.0 * i.ao; }
   if (worldVoxel && m == 26u) { emisOut *= 0.38; }
   if (cinder) { emisOut = 1.6; }
   let kindFlag = select(0.0, 16.0, i.kind != 0u) + select(0.0, 32.0, i.kind == 2u);
@@ -1101,11 +1109,8 @@ ${FULLSCREEN_VS}
 @group(2) @binding(10) var turbulence: texture_3d<f32>;
 @group(2) @binding(11) var noiseSampler: sampler;
 
-fn volumeNoise(p: vec3<f32>) -> vec2<f32> {
-  let uv = p / vec3<f32>(textureDimensions(turbulence));
-  return textureSampleLevel(turbulence, noiseSampler, uv, 0.0).rg * 0.57
-    + textureSampleLevel(turbulence, noiseSampler, uv.yzx * 2.03 + 0.13, 0.0).rg * 0.29
-    + textureSampleLevel(turbulence, noiseSampler, uv.zxy * 4.11 - 0.09, 0.0).rg * 0.14;
+fn volumeNoise(p: vec3<f32>) -> vec4<f32> {
+  return textureSampleLevel(turbulence, noiseSampler, p, 0.0);
 }
 
 fn reconstruct(px: vec2<f32>, depth: f32) -> vec3<f32> {
@@ -1324,37 +1329,41 @@ fn explosions(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, jitter: f32) -> vec4<f32>
     let t0 = max(-bq - sq, 0.0);
     let t1 = min(-bq + sq, maxT);
     if (t1 <= t0) { continue; }
-    let steps = i32(frame.quality.z);
+    let steps = i32(frame.quality.z) + select(0, 12, frame.quality.x < 0.5 && heatScale > 0.55);
     let dt = (t1 - t0) / f32(steps);
-    var t = t0 + dt * jitter;
+    var t = t0 + dt * (0.25 + 0.5 * jitter);
     let lobe = 0.55 + 0.45 * hgPhase(cosSun, 0.35) * 4.0 * PI;
     for (var s = 0; s < steps; s++) {
       let p = ro + rd * t;
       let lp = (p - center) / R;
-      let r = length(lp);
-      let rise = vec3<f32>(0.0, frame.camPos.w * 0.35 + age * 1.2, 0.0);
-      let noise = volumeNoise(lp * 3.0 + vec3<f32>(seed) - rise);
-      let n = noise.x;
-      let n2 = noise.y;
-      var dens = clamp((1.0 - r) * 1.9 + (n - 0.5) * 1.6 + (n2 - 0.5) * 0.6, 0.0, 1.0);
-      dens *= smokeCarve(p);
-      if (dens > 0.0005) {
-        let core = clamp(1.0 - r * 1.15 + (n - 0.5) * 0.8, 0.0, 1.0);
-        let heat = core * pow(max(1.0 - age, 0.0), 1.6) * heatScale;
-        let tempK = 950.0 + 2300.0 * heat;
-        let emission = blackbody(tempK) * heat * 3.2;
-        // soot / dust albedo darkens as the fireball cools, lit by the sun (through the shadow map) + sky
-        let sootAlb = mix(vec3<f32>(0.035, 0.032, 0.03), vec3<f32>(0.42, 0.36, 0.29), clamp(age * 1.4 - 0.2, 0.0, 1.0) * smoke);
+      // Buoyancy pulls the head upward. A slowly rolling field warps
+      // cellular lobes, with finer eddies eroding the hot/cold interface.
+      let rise = vec3<f32>(0.0, age * 0.91, 0.0);
+      let phase = vec3<f32>(seed * 0.121, seed * 0.547, seed * 0.337);
+      let flow = volumeNoise(lp * 0.113 + phase - rise * 0.16);
+      let folded = lp + (flow.rgb - 0.5) * 0.31;
+      let cells = volumeNoise(folded * 0.40 - rise * 0.23 + phase.yzx);
+      let eddy = volumeNoise(folded.zxy * 0.89 - rise.yzx + phase.zxy);
+      let r = length(folded);
+      let billow = (0.49 - cells.b) * 0.83 + (0.46 - eddy.b) * 0.31;
+      let erosion = (cells.r - 0.5) * 0.19 + (eddy.g - 0.5) * 0.125;
+      let shell = 0.84 - r + billow + erosion;
+      let density = smoothstep(-0.09, 0.12, shell) * smokeCarve(p) * (1.0 - smoothstep(0.28, 0.97, age));
+      if (density > 0.0005) {
+        let core = 0.92 - r * 0.78 + billow * 0.92 + (flow.g - 0.5) * 0.38;
+        let tongues = (cells.g - 0.5) * 0.58 + (eddy.r - 0.5) * 0.55 + (0.16 - cells.a) * 0.75;
+        let heat = clamp((core + tongues) * pow(1.0 - age, 2.7) * heatScale, 0.0, 1.65);
+        let emission = blackbody(900.0 + 2060.0 * heat) * (heat * heat * 9.0) * vec3<f32>(1.0, 0.76, 0.65);
         let shadow = shadowLit(p);
-        let selfShade = 0.35 + 0.65 * clamp(dot(normalize(lp + vec3<f32>(0.0001)), frame.sunDir.xyz) * 0.5 + 0.5, 0.0, 1.0);
-        let sunLit = selfShade * mix(0.3, 1.0, shadow);
-        let ambientK = 0.7;
-        let scatter = sootAlb * (sunE * sunLit * lobe * 0.35 + frame.ambient.rgb * ambientK);
-        let sigma = dens * (2.4 + smoke * 2.0) / R;
+        let shade = clamp(dot(normalize(folded + vec3<f32>(0.0001)), frame.sunDir.xyz) * 0.5 + 0.5, 0.0, 1.0);
+        let soot = mix(vec3<f32>(0.047, 0.040, 0.039), vec3<f32>(0.30, 0.255, 0.215), smoothstep(0.15, 0.7, age));
+        let light = frame.ambient.rgb * 0.60 + sunE * (0.2 + 0.8 * shadow) * lobe * shade * 0.38;
+        let scatter = soot * light * (0.44 + 0.96 * cells.r);
+        let sigma = density * (3.2 + 5.4 * smoke) * (1.0 - 0.46 * heat) / R;
         let stepT = exp(-sigma * dt);
         acc += trans * (1.0 - stepT) * (scatter + emission);
         trans *= stepT;
-        if (trans < 0.01) { break; }
+        if (trans < 0.008) { break; }
       }
       t += dt;
     }
@@ -1466,8 +1475,14 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
       let Ld = toL * inverseSqrt(max(d2, 1e-4));
       let R = ea.w;
       let wrap = max(dot(n, Ld) * 0.8 + 0.2, 0.0);
-      let fireCol = blackbody(950.0 + 1700.0 * min(heat, 1.0));
-      c += albedo * kd * fireCol * heat * wrap * (R * R * 2.5) / (d2 + R * R);
+      let fireCol = blackbody(950.0 + 1880.0 * min(heat, 1.0));
+      let angle = R * R / (d2 + R * R);
+      let source = fireCol * heat * angle;
+      c += albedo * kd * source * wrap * 5.0;
+      if (wet > 0.1) {
+        let alignment = 1.0 - dot(reflect(-V, n), Ld);
+        c += source * F * wet * exp2(-2.8 * alignment / (angle + rough * rough)) * 9.0;
+      }
     }
     if (mat >= 1u && mat <= 5u && n.y > 0.65 && dist < 45.0) {
       c *= vehicleContact(wp);
@@ -1489,7 +1504,7 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
   // ---- blackbody fireballs, soot and dust ----
   let ex = explosions(cam, rd, select(dist, 4000.0, depth <= 0.0), ign);
   color = color * ex.a + ex.rgb;
-  return vec4<f32>(color, max(1.0 - ex.a, smoothstep(1.7, 6.0, luminance(color)) * 0.75));
+  return vec4<f32>(color, mix(smoothstep(1.7, 6.0, luminance(color)) * 0.75, 0.15, 1.0 - ex.a));
 }
 `;
 }

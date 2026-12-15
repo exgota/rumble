@@ -318,8 +318,8 @@ export class WebGl2Backend implements RenderBackend {
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     this.turbulence = gl.createTexture()!;
     this.bindScratch(gl.TEXTURE_3D, this.turbulence);
-    gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RG8, NOISE_SIDE, NOISE_SIDE, NOISE_SIDE);
-    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, NOISE_SIDE, NOISE_SIDE, NOISE_SIDE, gl.RG, gl.UNSIGNED_BYTE, volumeNoise());
+    gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, NOISE_SIDE, NOISE_SIDE, NOISE_SIDE);
+    gl.texSubImage3D(gl.TEXTURE_3D, 0, 0, 0, 0, NOISE_SIDE, NOISE_SIDE, NOISE_SIDE, gl.RGBA, gl.UNSIGNED_BYTE, volumeNoise());
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 

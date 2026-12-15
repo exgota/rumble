@@ -6,7 +6,7 @@
  * brickmap), oriented voxel entities (hero vehicles, ragdoll parts, viewmodels, detached islands),
  * cosmetic debris, blackbody explosion volumes, overhead wires and the seamless weather cycle.
  */
-import { VOXEL_SIZE_M, type DynamicVoxelIslandDesc, type Quat, type Vec3, type VoxelCarveBeamOp, type VoxelCarveSphereOp } from '../../shared/v4_protocol';
+import { VoxelMat, VOXEL_SIZE_M, type DynamicVoxelIslandDesc, type Quat, type Vec3, type VoxelCarveBeamOp, type VoxelCarveSphereOp } from '../../shared/v4_protocol';
 import { VOXEL_MATERIAL_MASK, assertWarmEmissivePalette, buildGpuPalette, materialSpec } from '../../voxel/materials';
 import type { HeroVoxelAsset } from '../../voxel/assets';
 import type { CityStream } from '../../voxel/city_stream';
@@ -125,6 +125,7 @@ interface DebrisParticle {
   resting: boolean;
   previousPose?: Float32Array;
   detailThreshold?: number;
+  ember?: number;
 }
 
 interface ExplosionInstance {
@@ -459,7 +460,9 @@ export class RumbleV4Renderer {
     const energy = effects.debrisEnergy ?? 9;
     const distance = Math.hypot(...sub(center, this.camPos));
     const fraction = Math.min(1, 20 / Math.max(1, distance));
-    const spawnLimit = Math.min(this.settings.debris, this.debris.length + Math.max(24, Math.round(this.settings.debris * 0.25 * fraction * fraction)));
+    // Keep a small part of the pool available for short-lived hot fragments
+    // even when a sequence of structural edits has filled the rubble budget.
+    const spawnLimit = Math.min(Math.floor(0.82 * this.settings.debris), this.debris.length + Math.max(24, Math.round(this.settings.debris * 0.25 * fraction * fraction)));
     const random = mulberry32(((op as VoxelCarveSphereOp).seed ?? 7) * 7919 + this.frameIndex);
     for (const sample of result.removedSamples) {
       if (this.debris.length >= spawnLimit) break;
@@ -470,7 +473,7 @@ export class RumbleV4Renderer {
         v: add(scale(dir, speed), [(random() - 0.5) * 2, random() * 3, (random() - 0.5) * 2]),
         q: quatFromAxisAngle([random(), random(), random()], random() * 6),
         w: [(random() - 0.5) * 14, (random() - 0.5) * 14, (random() - 0.5) * 14],
-        size: VOXEL_SIZE_M * (0.55 + random() * 0.45),
+        size: VOXEL_SIZE_M * (0.25 + random() ** 1.45 * 0.77),
         mat: sample.material,
         life: 8 + random() * 4,
         resting: false,
@@ -666,6 +669,26 @@ export class RumbleV4Renderer {
       smoke: options.smoke ?? 1,
       frozenAge01: options.frozenAge01,
     });
+    const intensity = options.intensity ?? 1;
+    const age = options.frozenAge01 ?? 0;
+    if (intensity <= 0.12 || age > 0.55) return;
+    const random = mulberry32(Math.imul(options.seed ?? this.explosions.length, 16567));
+    const distance = Math.max(1, Math.hypot(...sub(center, this.camPos)));
+    const capacity = this.settings.debris - this.debris.length;
+    const count = Math.min(capacity, Math.floor(Math.min(145, 13 * radiusM * radiusM) * Math.min(1, 26 / distance)));
+    for (let i = 0; i < count; i++) {
+      const azimuth = random() * 2 * Math.PI;
+      const vertical = random() * 1.82 - 0.84;
+      const radial = Math.sqrt(Math.max(0, 1 - vertical * vertical));
+      const axis: Vec3 = [radial * Math.cos(azimuth), vertical, radial * Math.sin(azimuth)];
+      const velocity = scale(axis, (1.5 + random() * 3.3) * radiusM);
+      this.debris.push({
+        p: add(center, scale(axis, radiusM * (0.12 + random() * 0.72))),
+        v: velocity, w: [0, 0, 0], q: normalizeQuat([axis[2], 0, -axis[0], 1 + axis[1]]),
+        size: 0.018 + random() * 0.041, mat: VoxelMat.EmberAmber, ember: 0.42 + random() * 0.58,
+        life: 0.58 + random() * 0.91, resting: false, detailThreshold: 0,
+      });
+    }
   }
 
   /**
@@ -790,6 +813,10 @@ export class RumbleV4Renderer {
       if (d.resting) continue;
       d.v[1] += GRAVITY * dt;
       d.v = scale(d.v, 1 - 0.35 * dt);
+      if (d.ember) {
+        const direction = normalize(d.v);
+        d.q = direction[1] < -0.99999 ? [1, 0, 0, 0] : normalizeQuat([direction[2], 0, -direction[0], 1 + direction[1]]);
+      }
       const previous = d.p;
       d.p = add(d.p, scale(d.v, dt));
       const wl = Math.hypot(d.w[0], d.w[1], d.w[2]);
@@ -886,7 +913,9 @@ export class RumbleV4Renderer {
       const age01 = e.frozenAge01 ?? Math.min(1, e.age / e.lifetime);
       const o = FRAME.explosions + n * 8;
       if (e.dust) {
-        F.set([e.center[0], e.center[1], e.center[2], e.radiusM, age01, e.seed, -Math.max(e.intensity, 1e-3), 0], o);
+        const fade = Math.min(1, Math.max(0, (1 - age01) * 2));
+        const density = e.intensity * fade * fade * (3 - 2 * fade);
+        F.set([e.center[0], e.center[1], e.center[2], e.radiusM, age01, e.seed, -Math.max(density, 1e-6), 0], o);
         n++;
         continue;
       }
@@ -1032,7 +1061,9 @@ export class RumbleV4Renderer {
       D[o] = d.p[0]; D[o + 1] = d.p[1]; D[o + 2] = d.p[2]; D[o + 3] = d.size;
       D[o + 4] = d.q[0]; D[o + 5] = d.q[1]; D[o + 6] = d.q[2]; D[o + 7] = d.q[3];
       d.detailThreshold ??= (d.life * 13.7) % 1;
-      D[o + 8] = d.mat; D[o + 9] = d.detailThreshold; D[o + 10] = 0; D[o + 11] = 0;
+      D[o + 8] = d.mat; D[o + 9] = d.detailThreshold;
+      D[o + 10] = d.ember ? d.ember * Math.min(1, d.life * 2.5) : 0;
+      D[o + 11] = d.ember ? Math.min(5, Math.max(1, Math.hypot(...d.v) * 0.2)) : 0;
       if (d.previousPose) D.set(d.previousPose, o + 12);
       else { D.copyWithin(o + 12, o, o + 8); d.previousPose = new Float32Array(8); }
       d.previousPose.set(D.subarray(o, o + 8));

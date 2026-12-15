@@ -22,7 +22,7 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
   if (id.x >= draw.count) { return; }
   let p = particles[id.x];
   let clip = frame.viewProj * vec4<f32>(p.centerSize.xyz, 1.0);
-  let radius = p.centerSize.w * 0.87;
+  let radius = p.centerSize.w * max(1.65, p.material.w * 0.56);
   if (clip.w < 0.05 - radius || any(abs(clip.xy) > vec2<f32>(clip.w + radius * (1.0 + 1.0 / frame.camBasis.w)))) { return; }
   let pixels = radius * frame.resolution.y / (frame.camBasis.w * max(clip.w, 0.05));
   // Thin distant debris by projected area. The per-particle threshold stays

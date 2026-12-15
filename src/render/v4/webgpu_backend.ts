@@ -204,8 +204,8 @@ export class WebGpuBackend implements RenderBackend {
       size: [SURFACE_WIDTH, SURFACE_WIDTH, SURFACE_LAYERS], mipLevelCount: SURFACE_LEVELS,
       format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
-    this.turbulence = d.createTexture({ size: [NOISE_SIDE, NOISE_SIDE, NOISE_SIDE], dimension: '3d', format: 'rg8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-    d.queue.writeTexture({ texture: this.turbulence }, volumeNoise(), { bytesPerRow: NOISE_SIDE * 2, rowsPerImage: NOISE_SIDE }, [NOISE_SIDE, NOISE_SIDE, NOISE_SIDE]);
+    this.turbulence = d.createTexture({ size: [NOISE_SIDE, NOISE_SIDE, NOISE_SIDE], dimension: '3d', format: 'rgba8unorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+    d.queue.writeTexture({ texture: this.turbulence }, volumeNoise(), { bytesPerRow: NOISE_SIDE * 4, rowsPerImage: NOISE_SIDE }, [NOISE_SIDE, NOISE_SIDE, NOISE_SIDE]);
     this.noiseSampler = d.createSampler({ minFilter: 'linear', magFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat', addressModeW: 'repeat' });
     this.atmosphere = new Atmosphere(d, this.frameBuffer, this.linearSampler, this.shadowMap, this.shadowSampler);
     this.createLayoutsAndPipelines();

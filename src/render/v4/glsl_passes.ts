@@ -151,14 +151,21 @@ void main() {
     c[u] = corner.y;
     c[v] = corner.x;
   }
-  vec3 local = (c - 0.5) * aPosSize.w;
+  uint material = uint(aInfo.x) & 63u;
+  vec3 shape = vec3(1.0, 0.8, 0.92);
+  if (material <= 5u) shape = vec3(1.18, 0.25 + 0.35 * aInfo.y, 0.8);
+  if (material == 6u || material == 7u) shape = vec3(1.15, 0.47, 0.72);
+  if (material >= 14u && material <= 16u) shape = vec3(0.52, 1.6 + 1.50 * aInfo.y, 0.34);
+  if (material == 17u || material == 18u) shape = vec3(0.68, 1.24, 0.08);
+  if (material == 33u) shape = vec3(0.78, max(1.0, aInfo.w), 0.78);
+  vec3 local = (c - 0.5) * aPosSize.w * shape;
   vec3 wp = aPosSize.xyz + quatRotate(aRot, local);
   gl_Position = frame.viewProj * vec4(wp, 1.0);
   vWorldPos = wp;
   vVoxelPos = c;
   vNormalId = face;
   vMat = uint(aInfo.x);
-  vAo = 1.0;
+  vAo = material == 33u ? aInfo.z : 1.0;
   vWorldNormal = quatRotate(aRot, n);
   vPreviousClip = frame.prevViewProj * vec4(aPreviousPosSize.xyz + quatRotate(aPreviousRot, local), 1.0);
   vKind = 3u;
@@ -448,6 +455,7 @@ void main() {
   if (asphaltTop && !scorched) rough = mix(0.34, 0.09, wet);
   else if (m != 4u) rough = mix(rough, metal > 0.5 ? 0.16 : 0.08, wet * wet);
   float emisOut = cinder ? 1.6 : emissive * (vKind == 2u ? 0.28 : 1.0);
+  if (vKind == 3u && m == 33u) emisOut = 0.2 + 8.0 * vAo;
   if (worldVoxel && m == 26u) emisOut *= 0.38;
   float kindFlag = (vKind != 0u ? 16.0 : 0.0) + (vKind == 2u ? 32.0 : 0.0);
   oAlbedo = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), vAo);
@@ -848,41 +856,39 @@ vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
     if (t1 <= t0) continue;
     int steps = int(frame.quality.z);
     float dt = (t1 - t0) / float(steps);
-    float t = t0 + dt * jitter;
+    float t = t0 + dt * (0.25 + 0.5 * jitter);
     // forward-scattering lobe for fine dust, near-isotropic for thick soot
     float lobe = dustMode ? 0.35 + hgPhase(cosSun, 0.6) * 4.0 * PI * 0.65 : 0.55 + 0.45 * hgPhase(cosSun, 0.35) * 4.0 * PI;
     for (int s = 0; s < steps; s++) {
       vec3 p = ro + rd * t;
       vec3 lp = (p - center) / R;
-      float r = length(lp);
-      vec3 rise = vec3(0.0, frame.camPos.w * 0.35 + age * 1.2, 0.0);
-      vec3 noiseUv = (lp * 3.0 + vec3(seed) - rise) / vec3(textureSize(uTurbulence, 0));
-      vec2 noisePair = textureLod(uTurbulence, noiseUv, 0.0).rg * 0.57
-        + textureLod(uTurbulence, noiseUv.yzx * 2.03 + 0.13, 0.0).rg * 0.29
-        + textureLod(uTurbulence, noiseUv.zxy * 4.11 - 0.09, 0.0).rg * 0.14;
-      float n = noisePair.x;
-      float n2 = noisePair.y;
-      float dens = clamp((1.0 - r) * 1.9 + (n - 0.5) * 1.6 + (n2 - 0.5) * 0.6, 0.0, 1.0);
-      dens *= smokeCarve(p) * densScale;
-      if (dens > 0.0005) {
-        float core = clamp(1.0 - r * 1.15 + (n - 0.5) * 0.8, 0.0, 1.0);
-        float heat = core * pow(max(1.0 - age, 0.0), 1.6) * heatScale;
-        float tempK = 950.0 + 2300.0 * heat;
-        vec3 emission = blackbody(tempK) * heat * 3.2;
-        // soot / dust albedo darkens as the fireball cools, lit by the sun (through the shadow map) + sky
-        vec3 sootAlb = dustMode
-          ? vec3(0.62, 0.55, 0.46)
-          : mix(vec3(0.035, 0.032, 0.03), vec3(0.42, 0.36, 0.29), clamp(age * 1.4 - 0.2, 0.0, 1.0) * smoke);
+      vec3 rise = vec3(0.0, age * 0.91, 0.0);
+      vec3 phase = vec3(seed * 0.121, seed * 0.547, seed * 0.337);
+      vec4 flow = textureLod(uTurbulence, lp * 0.113 + phase - rise * 0.16, 0.0);
+      vec3 folded = lp + (flow.rgb - 0.5) * 0.31;
+      vec4 cells = textureLod(uTurbulence, folded * 0.40 - rise * 0.23 + phase.yzx, 0.0);
+      vec4 eddy = textureLod(uTurbulence, folded.zxy * 0.89 - rise.yzx + phase.zxy, 0.0);
+      float r = length(folded);
+      float billow = (0.49 - cells.b) * 0.83 + (0.46 - eddy.b) * 0.31;
+      float erosion = (cells.r - 0.5) * 0.19 + (eddy.g - 0.5) * 0.125;
+      float shell = 0.84 - r + billow + erosion;
+      float density = (dustMode ? max(0.0, 1.0 - r * r) : smoothstep(-0.09, 0.12, shell) * (1.0 - smoothstep(0.28, 0.97, age))) * smokeCarve(p) * densScale;
+      if (density > 0.0005) {
+        float core = 0.92 - r * 0.78 + billow * 0.92 + (flow.g - 0.5) * 0.38;
+        float tongues = (cells.g - 0.5) * 0.58 + (eddy.r - 0.5) * 0.55 + (0.16 - cells.a) * 0.75;
+        float heat = clamp((core + tongues) * pow(1.0 - age, 2.7) * heatScale, 0.0, 1.65);
+        vec3 emission = blackbody(900.0 + 2060.0 * heat) * (heat * heat * 9.0) * vec3(1.0, 0.76, 0.65);
         float shadow = shadowLit(p);
-        float selfShade = 0.35 + 0.65 * clamp(dot(normalize(lp + vec3(0.0001)), frame.sunDir.xyz) * 0.5 + 0.5, 0.0, 1.0);
-        float sunLit = dustMode ? shadow : selfShade * mix(0.3, 1.0, shadow);
-        float ambientK = dustMode ? 0.35 : 0.7;
-        vec3 scatter = sootAlb * (sunE * sunLit * lobe * 0.35 + frame.ambient.rgb * ambientK);
-        float sigma = dens * (2.4 + smoke * 2.0) / R;
+        float shade = clamp(dot(normalize(folded + vec3(0.0001)), frame.sunDir.xyz) * 0.5 + 0.5, 0.0, 1.0);
+        vec3 soot = dustMode ? vec3(0.62, 0.55, 0.46)
+          : mix(vec3(0.047, 0.040, 0.039), vec3(0.30, 0.255, 0.215), smoothstep(0.15, 0.7, age));
+        vec3 light = frame.ambient.rgb * 0.60 + sunE * (0.2 + 0.8 * shadow) * lobe * shade * 0.38;
+        vec3 scatter = soot * light * (0.44 + 0.96 * cells.r);
+        float sigma = density * (3.2 + 5.4 * smoke) * (1.0 - 0.46 * heat) / R;
         float stepT = exp(-sigma * dt);
         acc += trans * (1.0 - stepT) * (scatter + emission);
         trans *= stepT;
-        if (trans < 0.01) break;
+        if (trans < 0.008) break;
       }
       t += dt;
     }
@@ -985,8 +991,14 @@ void main() {
       vec3 Ld = toL * inversesqrt(max(d2, 1e-4));
       float R = ea.w;
       float wrap = max(dot(n, Ld) * 0.8 + 0.2, 0.0);
-      vec3 fireCol = blackbody(950.0 + 1700.0 * min(heat, 1.0));
-      c += albedo * kd * fireCol * heat * wrap * (R * R * 2.5) / (d2 + R * R);
+      vec3 fireCol = blackbody(950.0 + 1880.0 * min(heat, 1.0));
+      float angle = R * R / (d2 + R * R);
+      vec3 source = fireCol * heat * angle;
+      c += albedo * kd * source * wrap * 5.0;
+      if (wet > 0.1) {
+        float alignment = 1.0 - dot(reflect(-V, n), Ld);
+        c += source * F * wet * exp2(-2.8 * alignment / (angle + rough * rough)) * 9.0;
+      }
     }
     if (mat == 40) {
       float distanceBeyondVolume = max(0.0, dist - 195.0);
@@ -1034,7 +1046,7 @@ void main() {
   // ---- blackbody fireballs, soot and dust ----
   vec4 ex = explosions(cam, rd, sky ? 4000.0 : dist, ign);
   color = color * ex.a + ex.rgb;
-  oColor = vec4(color, max(1.0 - ex.a, smoothstep(1.7, 6.0, dot(color, vec3(0.2126, 0.7152, 0.0722))) * 0.75));
+  oColor = vec4(color, mix(smoothstep(1.7, 6.0, dot(color, vec3(0.2126, 0.7152, 0.0722))) * 0.75, 0.15, 1.0 - ex.a));
 }
 `;
 }

@@ -24,10 +24,12 @@ export const enum SurfaceKind {
 
 /** Depth (cells) of each layer below the surface. */
 const ASPHALT_CELLS = 4;
-const ROAD_SUBGRADE_CELLS = 2;
-const SIDEWALK_CELLS = 6;
+// Keep a real bearing course under the asphalt. The old 40 cm layer
+// exposed the underside of the map when both rails were cut away.
+const ROAD_SUBGRADE_CELLS = 12;
+const SIDEWALK_CELLS = ASPHALT_CELLS + ROAD_SUBGRADE_CELLS;
 const LOT_SLAB_CELLS = 3;
-const PLAZA_SLAB_CELLS = 4;
+const PLAZA_SLAB_CELLS = 12;
 
 /** Z extents of the cross-street roadway inside each intersection (local metres from the low edge). */
 const CROSS_ROAD_LOCAL_MIN = 2.4;
@@ -125,7 +127,7 @@ export function buildGround(ctx: CityContext): GroundStatistics {
         case SurfaceKind.Road:
         case SurfaceKind.Alley: {
           const asphaltBase = kind === SurfaceKind.Road ? s - ASPHALT_CELLS : s - 3;
-          const subBase = kind === SurfaceKind.Road ? asphaltBase - ROAD_SUBGRADE_CELLS : asphaltBase - 1;
+          const subBase = asphaltBase - ROAD_SUBGRADE_CELLS;
           for (let j = subBase; j < asphaltBase; j++) world.set(i, j, k, VoxelMat.Sidewalk);
           for (let j = asphaltBase; j < s - 1; j++) world.set(i, j, k, VoxelMat.Asphalt);
           const top = roadTopMaterial(ctx, i, k, x, z, ax, zl, kind, onCaliforniaRails, puddleSeed);
