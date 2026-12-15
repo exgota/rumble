@@ -145,6 +145,7 @@ export interface RendererStats {
   outputSize: [number, number];
   shadowRedraws: number;
   casterRedraws: number;
+  irradiance: { pending: number; lastUpdate: number; updated: number } | null;
   entities: number;
   /** Visible entities that did not fit the MAX_ENTITIES table this frame (farthest first). */
   entitiesOverBudget: number;
@@ -939,6 +940,9 @@ export class RumbleV4Renderer {
       outputSize: [this.outputWidth, this.outputHeight],
       shadowRedraws: this.sunRevision,
       casterRedraws: this.casterRevision,
+      irradiance: this.backend.irradiance ? {
+        pending: this.backend.irradiance.pending, lastUpdate: this.backend.irradiance.lastUpdate, updated: this.backend.irradiance.updated,
+      } : null,
       entities: this.entities.size,
       entitiesOverBudget: this.statsState.entitiesOverBudget,
       debris: this.debris.length,

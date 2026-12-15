@@ -44,6 +44,7 @@ export interface RenderBackend {
   setWires(vertices: Float32Array): void;
   render(submission: FrameSubmission): void;
   readonly timings: GpuTimings;
+  readonly irradiance?: { readonly pending: number; readonly lastUpdate: number; readonly updated: number };
   /** Resolves when all submitted GPU work has completed. */
   finish(): Promise<void>;
   dispose(): void;

@@ -48,6 +48,8 @@ for (let m = 0; m < MATERIAL_TABLE_SIZE; m++) {
 }
 
 export interface OccupancyUploads {
+  /** Grid indices, including chunks emptied by the edit (no remaining slot). */
+  chunks: number[];
   /** Pool storage was reallocated: re-create and fully upload GPU pool. */
   poolReallocated: boolean;
   /** Dirty slots to upload (each SLOT_WORDS words at slot * SLOT_WORDS). */
@@ -79,6 +81,7 @@ export class VoxelOccupancyGrid {
   /** One past the highest slot ever used. */
   highWater = 0;
   private readonly freeSlots: number[] = [];
+  private readonly dirtyChunks = new Set<number>();
   private readonly dirtySlots = new Set<number>();
   private tableMin = Number.POSITIVE_INFINITY;
   private tableMax = -1;
@@ -184,6 +187,7 @@ export class VoxelOccupancyGrid {
     const emax = new Uint8Array(64);
     for (const ci of chunkIndices) {
       count++;
+      this.dirtyChunks.add(ci);
       const chunk = world.chunkAt(ci);
       const existing = this.table[ci];
       if (!chunk || chunk.solidCount === 0) {
@@ -266,11 +270,13 @@ export class VoxelOccupancyGrid {
   takeUploads(): OccupancyUploads {
     const uploads: OccupancyUploads = {
       poolReallocated: this.reallocated,
+      chunks: [...this.dirtyChunks],
       slots: [...this.dirtySlots],
       tableRange: this.tableMax >= 0 ? [this.tableMin, this.tableMax] : null,
     };
     this.reallocated = false;
     this.dirtySlots.clear();
+    this.dirtyChunks.clear();
     this.tableMin = Number.POSITIVE_INFINITY;
     this.tableMax = -1;
     return uploads;

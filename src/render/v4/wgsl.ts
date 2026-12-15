@@ -66,6 +66,7 @@ const PI: f32 = 3.14159265;
 @group(1) @binding(3) var<storage, read> entityVoxels: array<u32>;
 @group(1) @binding(4) var<storage, read> skyline: array<vec4<u32>>;
 @group(1) @binding(5) var<storage, read> entityBins: array<vec4<u32>>;
+@group(1) @binding(6) var<storage, read> irradiance: array<vec4<u32>>;
 `;
 
 export const COMMON_FN = /* wgsl */ `
@@ -738,36 +739,42 @@ fn cosineSample(n: vec3<f32>, u1: f32, u2: f32) -> vec3<f32> {
   return normalize(b1 * (r * cos(phi)) + b2 * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
 }
 
-// Multi-bounce feedback: last frame's resolved irradiance at a world point that the previous camera
-// saw (validated against its stored view distance). Returns w = 0 when the point was not visible.
-fn feedbackIrradiance(p: vec3<f32>) -> vec4<f32> {
-  let halfRes = vec2<i32>(vec2<u32>(frame.resolution.xy) / 2u);
-  let pc = frame.prevViewProj * vec4<f32>(p, 1.0);
-  if (pc.w <= 0.0 || frame.ambient.w <= 1.0) { return vec4<f32>(0.0); }
-  let puv = vec2<f32>(pc.x / pc.w * 0.5 + 0.5, 0.5 - pc.y / pc.w * 0.5);
-  let pq = vec2<i32>(floor(puv * vec2<f32>(halfRes) + 0.25));
-  if (any(pq < vec2<i32>(0)) || any(pq >= halfRes)) { return vec4<f32>(0.0); }
-  let pd = textureLoad(distPrev, pq, 0).r;
-  let expected = length(p - frame.prevCamPos.xyz);
-  if (pd <= 0.0 || abs(pd - expected) > expected * 0.03 + 0.12) { return vec4<f32>(0.0); }
-  let g = textureLoad(giPrev, pq, 0);
-  if (g.a < 2.0) { return vec4<f32>(0.0); }
-  return vec4<f32>(g.rgb, 1.0);
+fn incident(cell: vec3<i32>, n: vec3<f32>) -> vec4<f32> {
+  if (any(cell < vec3<i32>(0)) || any(cell >= CHUNKS * 4)) { return vec4<f32>(0.0); }
+  let slot = worldSlot(cell / 4);
+  if (slot == 0u) { return vec4<f32>(0.0); }
+  let p = cell & vec3<i32>(3);
+  let index = u32(p.x + 4 * (p.y + 4 * p.z));
+  let cube = irradiance[(slot - 1u) * 64u + index];
+  if (all(cube == vec4<u32>(0u))) { return vec4<f32>(0.0); }
+  let axis = select(select(2, 1, abs(n.y) > 0.5), 0, abs(n.x) > 0.5);
+  let bits = cube[axis] >> select(0u, 16u, n[axis] < 0.0);
+  let tint = vec3<f32>((vec3<u32>(bits) >> vec3<u32>(0u, 5u, 10u)) & vec3<u32>(31u)) / 31.0;
+  let sky = f32((bits >> 15u) & 1u);
+  let mean = unpack4x8unorm(cube.w);
+  let transport = mix(mean, vec4<f32>(tint * tint, sky), 0.54);
+  let dome = mix(frame.ambient.rgb, frame.skyZenith.rgb, 0.62 + n.y * 0.38);
+  let indirect = dome * (0.25 + transport.w * 0.88) + transport.rgb * frame.skyHorizon.rgb * 0.68;
+  return vec4<f32>(indirect, 1.0);
 }
 
-// Hit shading with multi-bounce ambient: direct sun (shadow map) + emission + the previous frame's
-// irradiance at the hit when available (bounce 2+), else the sky-dome approximation.
-fn hitRadianceMultiBounce(h: TraceHit, ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
-  let fb = feedbackIrradiance(ro + rd * h.t + h.normal * 0.05);
-  if (fb.w <= 0.0) { return hitRadiance(h, ro, rd); }
-  let p = ro + rd * h.t;
-  let L = frame.sunDir.xyz;
-  let ndl = max(dot(h.normal, L), 0.0);
-  var direct = vec3<f32>(0.0);
-  if (ndl > 0.0) {
-    direct = frame.sunColor.rgb * frame.sunDir.w * ndl * secondaryVisibility(p, h.normal);
+fn cachedIrradiance(wp: vec3<f32>, n: vec3<f32>, entity: bool) -> vec3<f32> {
+  let ambient = mix(frame.ambient.rgb, frame.skyZenith.rgb, 0.60 + 0.4 * n.y);
+  if (entity) { return ambient * 0.85; }
+  let coord = (wp - n * 0.125 - ORIGIN) / (4.0 * VOXEL) - 0.5;
+  let base = vec3<i32>(floor(coord));
+  let f = fract(coord);
+  var total = vec4<f32>(0.0);
+  for (var z = 0; z < 2; z++) {
+    for (var y = 0; y < 2; y++) {
+      for (var x = 0; x < 2; x++) {
+        let delta = vec3<i32>(x, y, z);
+        let w = select(1.0 - f, f, delta > vec3<i32>(0));
+        total += incident(base + delta, n) * w.x * w.y * w.z;
+      }
+    }
   }
-  return h.albedo * (direct + fb.rgb) + h.albedo * h.emissive * 1.6;
+  return select(ambient, total.rgb / max(1e-5, total.a), total.a > 0.01);
 }
 
 @compute @workgroup_size(8, 8)
@@ -790,20 +797,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let frameIndex = u32(frame.frameInfo.x);
   var rng = pcg(u32(q.x) * 1973u + u32(q.y) * 9277u + frameIndex * 26699u);
 
-  // ---- diffuse GI: cosine rays; bounce 1 traced with secondary sun visibility, bounces 2+ from
-  // the previous frame's irradiance at the hit (screen-space radiance feedback) ----
-  var gi = vec3<f32>(0.0);
-  let giRays = 2;
-  for (var r = 0; r < giRays; r++) {
-    let dir = cosineSample(n, rand(&rng), rand(&rng));
-    let h = traceScene(ro, dir, 30.0, 160, RAY_SECONDARY);
-    if (h.hit) {
-      gi += hitRadianceMultiBounce(h, ro, dir);
-    } else {
-      gi += skyRadiance(dir, false) * select(1.0, 0.55, dir.y < 0.0);
-    }
+  // World-space transfer supplies the distant bounces. A short stochastic
+  // ray recovers contact shadows, moving vehicles and newly exposed cavities.
+  var gi = cachedIrradiance(wp, n, entity);
+  let dir = cosineSample(n, rand(&rng), rand(&rng));
+  let hit = traceScene(ro, dir, 2.0, 32, RAY_SECONDARY);
+  if (hit.hit) {
+    let bounce = hitRadiance(hit, ro, dir);
+    gi = mix(gi, bounce, 0.64 * (1.0 - 0.40 * hit.t));
   }
-  gi /= f32(giRays);
 
   // ---- temporal accumulation with reprojection ----
   let dist = length(wp - frame.camPos.xyz);
@@ -821,7 +823,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
   }
-  let cap = frame.ambient.w;
+  let cap = min(frame.ambient.w, 12.0);
   let nGi = min(histGi.a + 1.0, cap);
   let giAcc = mix(histGi.rgb, gi, 1.0 / nGi);
   textureStore(giOut, q, vec4<f32>(giAcc, nGi));

@@ -116,18 +116,20 @@ async function boot() {
       timings.length = 0;
       const first = renderer.stats().framesSubmitted;
       const intervals: number[] = [];
+      const cacheUpdates: Array<RendererStats['irradiance']> = [];
       const warmup = Math.min(8, Math.floor(count / 3));
       for (let i = 0; i < count; i++) {
         const start = performance.now();
         renderer.update(dtSec);
         renderer.render();
         await renderer.finish();
+        if (i < 10) cacheUpdates.push(renderer.stats().irradiance);
         if (i >= warmup) intervals.push(performance.now() - start);
       }
       for (let i = 0; i < Math.min(12, profileFrames); i++) await renderer.profileFrame();
       if (profileFrames) { renderer.render(); await renderer.finish(); }
       await new Promise((r) => requestAnimationFrame(() => r(null)));
-      return { ...summarize(intervals), ...measurements(first + warmup), firstFrame: timings.find((sample) => sample.frame === first) };
+      return { ...summarize(intervals), ...measurements(first + warmup), cacheUpdates, firstFrame: timings.find((sample) => sample.frame === first) };
     },
     /** Visual-only sequence. Readback is deliberately separate from the timed benchmark. */
     async sequence(mode: 'weather' | 'downhill', start: number, stop: number) {

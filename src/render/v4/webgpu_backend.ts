@@ -12,6 +12,7 @@ import { CHUNK_COUNT } from '../../voxel/world';
 import { COLUMN_COUNT, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
 import { NOISE_SIDE, volumeNoise } from './volume_noise';
 import { Atmosphere } from './atmosphere';
+import { IrradianceCache } from './irradiance_cache';
 import { WorldGeometry } from './visibility';
 import { WORDS_PER_QUAD, type WorldMeshCache } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
@@ -74,6 +75,7 @@ export class WebGpuBackend implements RenderBackend {
   private wireBuffer: GPUBuffer | null = null;
   private wireVertexCount = 0;
   private readonly geometry: WorldGeometry;
+  readonly irradiance: IrradianceCache;
   private readonly atmosphere: Atmosphere;
   private readonly turbulence: GPUTexture;
   private readonly noiseSampler: GPUSampler;
@@ -179,6 +181,7 @@ export class WebGpuBackend implements RenderBackend {
     this.atmosphere = new Atmosphere(d, this.frameBuffer, this.linearSampler, this.shadowMap, this.shadowSampler);
     this.createLayoutsAndPipelines();
     this.geometry = new WorldGeometry(d, this.bgl.g0);
+    this.irradiance = new IrradianceCache(d);
   }
 
   private createLayoutsAndPipelines(): void {
@@ -194,7 +197,7 @@ export class WebGpuBackend implements RenderBackend {
       ],
     });
     this.bgl.g1 = d.createBindGroupLayout({
-      entries: [0, 1, 2, 3, 4, 5].map((binding) => ({ binding, visibility: VFC, buffer: { type: 'read-only-storage' as const } })),
+      entries: [0, 1, 2, 3, 4, 5, 6].map((binding) => ({ binding, visibility: VFC, buffer: { type: 'read-only-storage' as const } })),
     });
     this.bgl.debris = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }] });
     const tex = (binding: number, sampleType: GPUTextureSampleType = 'unfilterable-float'): GPUBindGroupLayoutEntry => ({
@@ -361,6 +364,7 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 3, resource: { buffer: this.heapBuffer } },
         { binding: 4, resource: { buffer: this.skylineBuffer } },
         { binding: 5, resource: { buffer: this.entityBinBuffer } },
+        { binding: 6, resource: { buffer: this.irradiance.buffer } },
       ],
     });
     this.group1Dirty = false;
@@ -536,9 +540,11 @@ export class WebGpuBackend implements RenderBackend {
       this.poolBuffer = this.device.createBuffer({ size: neededWords * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       q.writeBuffer(this.poolBuffer, 0, src(grid.pool), 0, grid.highWater * SLOT_WORDS);
       q.writeBuffer(this.chunkTableBuffer, 0, src(grid.table));
+      this.irradiance.invalidate(grid, uploads, this.chunkTableBuffer, this.poolBuffer);
       this.group1Dirty = true;
       return;
     }
+    this.irradiance.invalidate(grid, uploads, this.chunkTableBuffer, this.poolBuffer);
     // Coalesce contiguous dirty slots into ranged writes.
     const slots = uploads.slots.sort((a, b) => a - b);
     let i = 0;
@@ -613,6 +619,8 @@ export class WebGpuBackend implements RenderBackend {
       names.push(name);
       return { querySet, beginningOfPassWriteIndex: index, endOfPassWriteIndex: index + 1 };
     };
+    const refresh = this.irradiance.update(enc, timestamps, 512);
+    if (refresh) endPass(refresh);
     const depthReady = this.geometry.validOccluders;
     if (depthReady) {
       const depthPass = enc.beginRenderPass({
