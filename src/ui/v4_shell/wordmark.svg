@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="logo" viewBox="0 0 407 102" aria-hidden="true">
+  <g transform="translate(28 4) skewX(-13)" fill-rule="evenodd">
+  <g transform="translate(0 0)"><path d="M0 0H49L58 9V46L48 56L61 90H36L25 60H23V90H0ZM23 19V41H34V19Z" fill="var(--paper)" stroke="var(--ink)" stroke-width="4" stroke-linejoin="round" paint-order="stroke fill"/></g>
+  <g transform="translate(63 0)"><path d="M0 0H23V69H34V0H57V80L47 90H10L0 80Z" fill="var(--paper)" stroke="var(--ink)" stroke-width="4" stroke-linejoin="round" paint-order="stroke fill"/></g>
+  <g transform="translate(125 0)"><path d="M0 0H24L35 36L46 0H70V90H49V46L39 76H31L21 46V90H0Z" fill="var(--paper)" stroke="var(--ink)" stroke-width="4" stroke-linejoin="round" paint-order="stroke fill"/></g>
+  <g transform="translate(200 0)"><path d="M0 0H48L57 9V37L49 44L58 52V80L48 90H0ZM23 18V35H34V18ZM23 53V72H34V53Z" fill="var(--paper)" stroke="var(--ink)" stroke-width="4" stroke-linejoin="round" paint-order="stroke fill"/></g>
+  <g transform="translate(263 0)"><path d="M0 0H23V69H49V90H0Z" fill="var(--paper)" stroke="var(--ink)" stroke-width="4" stroke-linejoin="round" paint-order="stroke fill"/></g>
+  <g transform="translate(317 0)"><path d="M0 0H51V20H23V34H47V54H23V70H52V90H0Z" fill="var(--paper)" stroke="var(--ink)" stroke-width="4" stroke-linejoin="round" paint-order="stroke fill"/></g><path d="M-14 9H3V23H-14ZM-27 28H-18V37H-27ZM-10 34H5V43H-10ZM-19 51H-7V63H-19ZM-6 71H2V79H-6Z" fill="var(--paper)" stroke="none" stroke-width="0" stroke-linejoin="round" paint-order="stroke fill"/><path d="M-1 23H14V29H-1ZM-2 43H6V52H-2ZM-1 62H14V70H-1Z" fill="var(--ink)" stroke="none" stroke-width="0" stroke-linejoin="round" paint-order="stroke fill"/></g></svg>
