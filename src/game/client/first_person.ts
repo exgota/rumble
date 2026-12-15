@@ -2,7 +2,7 @@
  * The first-person view: the weapon with no hands, the grapple cable from off screen and the
  * dashed throw arc for breach charges.
  *
- * The weapon is a 1.5 cm micro-voxel rig drawn by the voxel renderer as camera-space viewmodel
+ * The weapon is a 1 cm micro-voxel rig drawn by the voxel renderer as camera-space viewmodel
  * entities, one per rigid part. ViewmodelAnimator poses the whole weapon about its grip and each
  * part about its own hinge; this module composes the two and hands the renderer the result.
  */

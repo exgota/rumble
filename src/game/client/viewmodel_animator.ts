@@ -5,9 +5,10 @@
  *
  *   - the weapon's base pose: recoil kick and muzzle rise, look sway, walk bob, slide cant,
  *     airborne dip and landing thump, grapple sway, equip dip and settle;
- *   - every moving sub-part of the rig: breech, blast shutter, bolt, magazine, mortar drum and
- *     barrel, cutter vent, sling claws, portal rings, each chasing a pose target that the reload
- *     walks through in three or four steps (unlatch, eject or vent, fresh ammo, lock).
+ *   - every moving sub-part of the rig: breech, blast shutter, bolt, magazine, mortar drum,
+ *     barrel, latch and ladder sight, cutter heat-sink fins, sling claws, portal rings and charge
+ *     cell, each chasing a pose target that the reload walks through in three or four steps
+ *     (unlatch, eject or vent, fresh ammo, lock).
  *
  * Critically damped springs (zeta 1) settle recoil and equip with no wobble. Underdamped springs
  * (zeta 0.55 to 0.75) give sway, landings, cants and latches a little overshoot, which reads as
@@ -18,7 +19,7 @@
  * grip. Part poses are in weapon space (+X right, +Y up, +Z muzzle) about each part's anchor.
  */
 import type { PvpWeaponId, Quat, Vec3 } from '../../shared/v4_protocol';
-import { CARBINE_CASING_POOL, CARBINE_COUNTER_PIPS, SLING_CHARGE_LAMPS, type WeaponRig } from '../../voxel/assets_weapon_viewmodels';
+import { CARBINE_CASING_POOL, CARBINE_COUNTER_PIPS, MORTAR_CHAMBER_COUNT, SLING_CHARGE_LAMPS, type WeaponRig } from '../../voxel/assets_weapon_viewmodels';
 
 // ------------------------------------------------------------------------------------------ spring
 
@@ -181,6 +182,10 @@ const kickFor = (peak: number, omega: number) => peak * omega * Math.E;
 
 const RECOIL_OMEGA = 24;
 const EQUIP_DIP_SECONDS = 0.11;
+/** How far each cutter fin row swings out from its rest lean on overheat, radians. */
+const CUTTER_FIN_FLARE = 1.05;
+/** How long a Grav Sling shot holds its claws flared and its core flaring, seconds. */
+const SLING_SHOT_FLARE_SECONDS = 0.3;
 
 export interface ViewmodelMotion {
   /** Horizontal speed, m/s. */
@@ -334,13 +339,16 @@ export class ViewmodelAnimator {
         break;
       }
       case 'frag_mortar':
-        this.part('drum', 22, 0.62).target += Math.PI / 2;
+        this.part('drum', 22, 0.62).target += (Math.PI * 2) / MORTAR_CHAMBER_COUNT;
         break;
       case 'gravity_sling':
-        this.part('claws', 16, 0.55).velocity += 9;
+        // The claws snap wide open and the core flares as the field throws.
+        this.part('claws', 16, 0.55).velocity += 16;
+        this.part('core_push', 30, 0.5).velocity += 1.4;
         break;
       case 'portal_projector':
         this.ringSpin.velocity += 60;
+        this.part('breech', 20, 0.55).velocity -= 6;
         break;
       case 'thermal_cutter':
         break;
@@ -520,11 +528,16 @@ export class ViewmodelAnimator {
         break;
       }
       case 'thermal_cutter':
-        this.part('vent', 15, 0.6).target = w.cutterOverheated ? 1.05 : 0;
+        // The fin rows lift a little as heat builds and flare wide open on overheat.
+        this.part('fins', 11, 0.55).target = w.cutterOverheated ? 1 : 0.12 * smoothstep(w.cutterHeat, 0.4, 0.9);
         break;
       case 'frag_mortar': {
         const drum = this.part('drum', 22, 0.62);
         const barrel = this.part('barrel', 13, 0.6);
+        const latch = this.part('latch', 24, 0.6);
+        const ladder = this.part('ladder', 14, 0.6);
+        latch.target = p >= 0 && p > 0.02 && p < 0.86 ? -0.95 : 0;
+        ladder.target = p >= 0 && p > 0.04 && p < 0.8 ? -1.35 : 0;
         if (p >= 0) {
           barrel.target = p > 0.06 && p < 0.84 ? 0.62 : 0;
           barrel.dampingRatio = p >= 0.84 ? 0.5 : 0.7;
@@ -542,7 +555,9 @@ export class ViewmodelAnimator {
       }
       case 'gravity_sling': {
         const claws = this.part('claws', 16, 0.55);
-        claws.target = w.slingHolding ? 0.32 + 0.05 * Math.sin(this.clock * 7) : w.slingLift > 0 ? 0.45 * w.slingLift : 0;
+        const shot = this.clock - this.lastFire < SLING_SHOT_FLARE_SECONDS;
+        claws.target = shot ? 0.75 : w.slingHolding ? 0.42 + 0.07 * Math.sin(this.clock * 7) : w.slingLift > 0 ? 0.5 * w.slingLift : 0;
+        this.part('core_push', 30, 0.5).target = 0;
         break;
       }
       case 'portal_projector': {
@@ -550,6 +565,10 @@ export class ViewmodelAnimator {
         const spin = this.ringSpin.step(dt);
         this.ringFront += spin * dt;
         this.ringRear -= spin * 0.7 * dt;
+        // The charge cell pops up and back while the rings recharge, then slams home.
+        const recharge = w.cooldown > 0 ? 1 - w.cooldown : 1;
+        const breech = this.part('breech', 20, 0.55);
+        breech.target = recharge > 0.02 && recharge < 0.72 ? 1 : 0;
         break;
       }
     }
@@ -610,9 +629,12 @@ export class ViewmodelAnimator {
         }
         case 'thermal_cutter': {
           const hot = w.cutterOverheated || w.cutterHeat > 0.55;
-          if (name === 'fins') return still(!hot);
-          if (name === 'fins_hot') return still(hot);
-          if (name === 'vent') return hinge('vent', value('vent'));
+          const fins = /^fins_(left|right)(_hot)?$/.exec(name);
+          if (fins) {
+            const side = fins[1] === 'right' ? -1 : 1;
+            return { ...hinge(`fins_${fins[1]}`, side * CUTTER_FIN_FLARE * value('fins')), visible: Boolean(fins[2]) === hot };
+          }
+          if (name === 'plasma_coil') return still(!w.cutterOverheated || Math.sin(this.clock * 23) > -0.2);
           const shake = firing ? 0.0022 * this.jitter : 0;
           if (name === 'prong_upper') return { ...still(), translation: [shake * 0.5, shake, 0] };
           if (name === 'prong_lower') return { ...still(), translation: [-shake * 0.5, -shake, 0] };
@@ -626,14 +648,18 @@ export class ViewmodelAnimator {
         case 'frag_mortar': {
           if (name === 'drum') return hinge('drum', value('drum'));
           if (name === 'barrel') return hinge('barrel', value('barrel'));
+          if (name === 'latch') return hinge('latch', value('latch'));
+          if (name === 'ladder') return hinge('ladder', value('ladder'));
           if (name === 'lamp') return still(w.rounds > 0 && (this.clock * 2.2) % 1 < 0.55);
           return still();
         }
         case 'gravity_sling': {
           const claw = /^claw(\d)$/.exec(name);
           if (claw) return hinge(name, -value('claws'));
-          if (name === 'core') return { ...still(), translation: [0, 0, w.slingHolding ? 0.004 * Math.sin(this.clock * 12) : 0] };
-          if (name === 'core_flare') return still(w.slingHolding ? Math.sin(this.clock * 12) > -0.3 : w.slingLift > 0);
+          const shot = this.clock - this.lastFire < SLING_SHOT_FLARE_SECONDS;
+          const push = 0.6 * value('core_push');
+          if (name === 'core') return { ...still(), translation: [0, 0, push + (w.slingHolding ? 0.005 * Math.sin(this.clock * 12) : 0)] };
+          if (name === 'core_flare') return { ...still(shot || (w.slingHolding ? Math.sin(this.clock * 12) > -0.3 : w.slingLift > 0)), translation: [0, 0, push] };
           const lamp = /^charge(\d)$/.exec(name);
           if (lamp) return still(Number(lamp[1]) < Math.round((1 - w.cooldown) * SLING_CHARGE_LAMPS));
           return still();
@@ -642,6 +668,10 @@ export class ViewmodelAnimator {
           if (name === 'ring_front') return hinge('ring', this.ringFront);
           if (name === 'ring_rear') return hinge('ring', this.ringRear);
           if (name === 'arcs') return still(w.cooldown <= 0 || (this.clock * 18) % 1 < 0.5);
+          if (name === 'breech') {
+            const open = value('breech');
+            return { ...hinge('breech', 0.5 * open), translation: [0, 0.012 * open, -0.05 * open] };
+          }
           if (name === 'end0') return still(w.portalNextEnd === 0);
           if (name === 'end1') return still(w.portalNextEnd === 1);
           return still();

@@ -1,11 +1,16 @@
 #!/usr/bin/env node
-// Proof of the six hand-free 1.5 cm weapons and their ordnance, in headless, muted Chromium.
-//   node qa/verify_v5_weapons_ammo.mjs [--backend webgpu|webgl2]
-// Serves src/game/client/weapons_proof.html through Vite, takes every shot the page lists
-// (idle, firing and reload for each weapon, then six ordnance close-ups), writes each frame to
-// artifacts/v5_weapons_ammo_frames/, and composes the 12-panel board artifacts/v5_weapons_ammo_proof.png.
-// Fails on: any blue or violet glow pixel, any console or page error, any native pointer-lock request,
-// any hand or arm part, or an ordnance sculpt whose size disagrees with its collision radius.
+// Proof of the six hand-free 1 cm hero weapons and their ordnance, in headless, muted Chromium.
+//   node qa/verify_v5_weapons_ammo.mjs [--backend webgpu|webgl2] [--only <text>] [--timing-only]
+// Serves src/game/client/weapons_proof.html through Vite, takes every shot the page lists (idle,
+// firing and reload for each weapon, six ordnance close-ups, six hero studio views), writes each
+// frame to artifacts/v6_weapons_frames/<backend>/, and composes two boards: the 24-frame street
+// board artifacts/v6_weapons_proof.png and the 6-panel studio sheet
+// artifacts/v6_weapons_hero_turntable.png (WebGPU names; other backends add a suffix). It then
+// times the GPU on the Bell Exchange street with no weapon and with each weapon held.
+// Fails on: any blue or violet glow pixel, any console or page error, any native pointer-lock
+// request, any hand or arm part, a weapon lattice coarser than 1 cm, a held weapon that costs
+// measurably more GPU time than none, or an ordnance sculpt whose size disagrees with its
+// collision radius.
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,11 +21,12 @@ import { createServer } from 'vite';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const backendIndex = process.argv.indexOf('--backend');
 const backend = backendIndex > 0 ? process.argv[backendIndex + 1] : 'webgpu';
-// --only <text>: take just the shots whose names contain the text, for iteration. Skips the board.
+// --only <text>[,<text>...]: take just the shots whose names contain one of the texts, for iteration. Skips the board.
 const onlyIndex = process.argv.indexOf('--only');
 const only = onlyIndex > 0 ? process.argv[onlyIndex + 1] : null;
 const out = join(root, 'artifacts');
-const framesDirectory = join(out, 'v5_weapons_ammo_frames');
+const suffix = backend === 'webgpu' ? '' : `_${backend}`;
+const framesDirectory = join(out, 'v6_weapons_frames', backend);
 mkdirSync(framesDirectory, { recursive: true });
 
 const failures = [];
@@ -82,7 +88,30 @@ try {
   const ready = await page.waitForFunction(() => window.__weaponsProofReady, null, { timeout: 180000 }).then(() => page.evaluate(() => window.__weaponsProofReady));
   if (ready !== true) throw new Error(`proof page failed to start: ${ready}`);
   const { shots: allShots, backend: activeBackend, facade } = await page.evaluate(() => ({ shots: window.__weaponsProof.shots, backend: window.__weaponsProof.backend, facade: window.__weaponsProof.probeFacade() }));
-  const shots = only ? allShots.filter((shot) => shot.includes(only)) : allShots;
+  // GPU frame time on the street, no weapon against each weapon held. Rounds interleave all of them and each
+  // keeps its best round median, so a burst of load from other processes on the machine cannot fake a regression.
+  const weaponIds = ['rocket_launcher', 'kinetic_carbine', 'thermal_cutter', 'frag_mortar', 'gravity_sling', 'portal_projector'];
+  const measureGpu = async (rounds) => {
+    const rows = [];
+    for (let round = 0; round < rounds; round++)
+      for (const weapon of [null, ...weaponIds]) {
+        const row = await page.evaluate((id) => window.__weaponsProof.timing(id), weapon);
+        rows.push({ ...row, round });
+        console.log(`      GPU street round ${round} ${String(row.weapon ?? 'no weapon').padEnd(18)} median ${row.medianMs?.toFixed(3)} ms  p90 ${row.p90Ms?.toFixed(3)} ms`);
+      }
+    const best = new Map();
+    for (const row of rows) {
+      const key = row.weapon ?? 'none';
+      if (row.medianMs !== null && (!best.has(key) || row.medianMs < best.get(key))) best.set(key, row.medianMs);
+    }
+    return { rows, best: Object.fromEntries(best) };
+  };
+  if (process.argv.includes('--timing-only')) {
+    const { best } = await measureGpu(3);
+    console.log(`best medians ${JSON.stringify(best)}`);
+    throw new Error('--timing-only: timing run, no shots or board');
+  }
+  const shots = only ? allShots.filter((shot) => only.split(',').some((text) => shot.includes(text))) : allShots;
   console.log(`facade probe ${JSON.stringify(facade)}`);
   console.log(`backend ${activeBackend}, ${shots.length} shots`);
 
@@ -103,6 +132,10 @@ try {
   const audit = await page.evaluate(() => window.__weaponsProof.audit());
   check(audit.warmPaletteOffenders.length === 0, `warm emissive palette: ${audit.warmPaletteOffenders.length} offenders`);
   check(audit.handParts.length === 0, `no hand, arm or finger parts in any viewmodel rig (${audit.partCount} parts across ${audit.rigs} rigs)`);
+  for (const rig of audit.rigStats)
+    check(rig.voxelSizeM <= 0.0100001 && rig.partVoxelSizes.every((size) => size <= 0.0100001),
+      `${rig.id} sculpted at ${(rig.voxelSizeM * 100).toFixed(1)} cm: ${rig.parts} parts, ${rig.solidVoxels} solid voxels, ${rig.compositeMetres.map((m) => m.toFixed(2)).join(' x ')} m`);
+  // Ordnance stays on the 1.5 cm collision lattice of src/sim/v4/ordnance_dimensions.ts.
   const voxel = 0.015;
   const near = (a, b) => Math.abs(a - b) <= voxel * 0.51;
   const { sizes, table, collisionRadius } = audit;
@@ -118,11 +151,27 @@ try {
   check(sizes.portal_frame_3.metres[0] / 2 >= 1.5 && sizes.portal_frame_3.metres[0] / 2 <= 1.65,
     `full portal frame half extent ${(sizes.portal_frame_3.metres[0] / 2).toFixed(3)} m covers the 1.5 m portal`);
   check(near(sizes.carbine_tracer.metres[2], table.carbineTracer.lengthM), `carbine tracer ${sizes.carbine_tracer.metres[2].toFixed(3)} m = ${table.carbineTracer.lengthM} m`);
-  writeFileSync(join(out, 'v5_weapons_ammo_audit.json'), JSON.stringify({ backend: activeBackend, frames, audit }, null, 2));
+  // A real cost shows in every round; a load burst does not. Up to three passes of three rounds, each id
+  // keeping its best median across all of them, before the budget is judged.
+  const timings = { rows: [], best: {} };
+  const worstOverNone = () => weaponIds.map((id) => ({ id, ms: timings.best[id] })).reduce((a, b) => (b.ms > a.ms ? b : a));
+  for (let pass = 0; pass < 3; pass++) {
+    const { rows, best } = await measureGpu(3);
+    timings.rows.push(...rows.map((row) => ({ ...row, pass })));
+    for (const [key, ms] of Object.entries(best)) timings.best[key] = Math.min(timings.best[key] ?? Infinity, ms);
+    if (timings.best.none === undefined || worstOverNone().ms <= timings.best.none + 0.35) break;
+  }
+  if (timings.best.none !== undefined) {
+    const reference = timings.best.none;
+    const worst = worstOverNone();
+    check(worst.ms <= reference + 0.35, `held weapon GPU cost, best interleaved round: worst ${worst.id} ${worst.ms.toFixed(3)} ms vs ${reference.toFixed(3)} ms with none (budget +0.35 ms)`);
+  } else console.log('      GPU timer unavailable on this backend: timing skipped');
+  writeFileSync(join(out, `v6_weapons_audit${suffix}.json`), JSON.stringify({ backend: activeBackend, frames, audit, timings }, null, 2));
 
   // Board: six weapon triptychs (idle | firing | reload) and six ordnance close-ups.
-  const weapons = [...new Set(shots.filter((s) => !s.startsWith('ammo:')).map((s) => s.split(':')[0]))];
+  const weapons = [...new Set(shots.filter((s) => !s.startsWith('ammo:') && !s.startsWith('hero:')).map((s) => s.split(':')[0]))];
   const ammo = shots.filter((s) => s.startsWith('ammo:'));
+  const heroes = shots.filter((s) => s.startsWith('hero:'));
   const inline = (shot) => `data:image/png;base64,${readFileSync(frames[shot].file).toString('base64')}`;
   const board = await context.newPage();
   await board.setViewportSize({ width: 2640, height: 1840 });
@@ -153,11 +202,30 @@ try {
     grid.append(ammoGrid);
   }, panels);
   await board.waitForFunction(() => [...document.images].every((img) => img.complete && img.naturalWidth > 0));
-  const boardFile = join(out, 'v5_weapons_ammo_proof.png');
+  const boardFile = join(out, `v6_weapons_proof${suffix}.png`);
   await board.locator('#board').screenshot({ path: boardFile });
   const boardNeon = neonPercent(boardFile);
   check(boardNeon.pixels === 0, `board blue or violet glow ${boardNeon.percent.toFixed(3)}%`);
   console.log(`board ${boardFile}`);
+
+  // Studio sheet: the six weapons at rest, three-quarter on, two columns of full 1280 x 720 frames.
+  await board.setContent(`<!doctype html><html><body style="margin:0;background:#16130f;font:600 24px/1.2 ui-monospace,Menlo,monospace;color:#e6d3a8">
+    <div id="sheet" style="display:grid;grid-template-columns:repeat(2,1280px);gap:16px;padding:20px;width:2616px;box-sizing:border-box"></div></body></html>`);
+  await board.evaluate((panels) => {
+    const sheet = document.getElementById('sheet');
+    for (const panel of panels) {
+      const cell = document.createElement('div');
+      cell.append(Object.assign(document.createElement('div'), { textContent: panel.title, style: 'padding:6px 2px;text-transform:uppercase;letter-spacing:.08em' }));
+      cell.append(Object.assign(document.createElement('img'), { src: panel.frame, style: 'width:1280px;display:block' }));
+      sheet.append(cell);
+    }
+  }, heroes.map((shot) => ({ title: `${shot.slice(5).replace('_', ' ')}  1 cm hero lattice, rest pose`, frame: inline(shot) })));
+  await board.waitForFunction(() => [...document.images].every((img) => img.complete && img.naturalWidth > 0));
+  const sheetFile = join(out, `v6_weapons_hero_turntable${suffix}.png`);
+  await board.locator('#sheet').screenshot({ path: sheetFile });
+  const sheetNeon = neonPercent(sheetFile);
+  check(sheetNeon.pixels === 0, `hero sheet blue or violet glow ${sheetNeon.percent.toFixed(3)}%`);
+  console.log(`hero sheet ${sheetFile}`);
 
   const blocked = await page.evaluate(() => window.blockedPointerLockRequests);
   check(blocked === 0, `native pointer lock never requested (${blocked} stubbed requests)`);
