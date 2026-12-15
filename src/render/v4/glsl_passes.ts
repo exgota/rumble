@@ -292,21 +292,19 @@ void main() {
   if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Damp street: the whole asphalt plane carries a glossy film, standing-water puddles sit in the
     // low fbm basins with smooth sub-voxel edges; lane paint only wets inside puddles.
-    float n = fbm3(vec3(vWorldPos.x * 0.32, 0.0, vWorldPos.z * 0.32));
-    float puddle = smoothstep(0.55, 0.66, n);
-    wet = asphaltTop ? mix(0.4, 1.0, puddle) : puddle * 0.85;
+    float n = fbm3(vec3(vWorldPos.x * 0.42, 0.0, vWorldPos.z * 0.22));
+    float puddle = smoothstep(0.43, 0.65, n);
+    wet = asphaltTop ? mix(0.1, 1.0, puddle) : puddle * 0.85;
   } else if (wetFlag) {
     wet = 1.0;
   }
   if (m == 4u && axis == 1u && worldVoxel) {
     // Rail top face: a polished ~8 cm head down the middle of the cell, dull flangeway grooves.
-    if (abs(fp.x - 0.5) > 0.2) {
-      albedo *= 0.3;
-      rough = 0.55;
-      wet = 0.5;
-    } else {
-      rough = 0.16;
-    }
+    float railFootprint = clamp(frame.camBasis.w * frame.resolution.w / (gl_FragCoord.w * VOXEL), 0.01, 0.45);
+    float steel = 1.0 - smoothstep(0.2 - railFootprint, 0.2 + railFootprint, abs(fp.x - 0.5));
+    albedo *= mix(0.2, 1.0, steel);
+    rough = mix(0.52, 0.16, steel);
+    wet = mix(0.25, 1.0, steel);
   }
   float emissive = 0.0;
   if (length(p1.rgb) > 0.0) {
@@ -326,9 +324,10 @@ void main() {
   }
   albedo *= bevel;
   // wet darkening (porous) + glossier response
-  albedo *= mix(1.0, 0.5, wet * (1.0 - metal));
+  albedo *= mix(1.0, 0.72, wet * (1.0 - metal));
   // damp film stays slightly blurry; only standing water (and wet steel) approach mirror roughness
-  rough = mix(rough, metal > 0.5 ? 0.12 : 0.05, wet * wet);
+  if (asphaltTop && !scorched) rough = mix(0.32, 0.16, wet);
+  else if (m != 4u) rough = mix(rough, metal > 0.5 ? 0.16 : 0.08, wet * wet);
   float emisOut = cinder ? 1.6 : emissive;
   float kindFlag = (vKind != 0u ? 16.0 : 0.0) + (vKind == 2u ? 32.0 : 0.0);
   oAlbedo = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), vAo);
@@ -460,18 +459,20 @@ void main() {
   float metal = mt.b;
   float wet = mt.a;
   vec3 refl = vec3(0.0);
+  float reflectionDistance = 0.0;
   vec3 V = normalize(frame.camPos.xyz - wp);
-  bool wantsRefl = rough < 0.55 || metal > 0.5 || wet > 0.25;
+  bool wantsRefl = rough < 0.35 || wet > 0.25;
   if (wantsRefl) {
     float u1 = rand(rng);
     float u2 = rand(rng);
-    vec3 hn = ggxSample(n, max(rough, 0.03), u1, u2);
+    vec3 hn = ggxSample(n, max(rough, 0.08), u1, 0.74 * u2);
     vec3 R = reflect(-V, hn);
     if (dot(R, n) < 0.0) R = reflect(R, n);
-    TraceHit h = traceScene(ro, R, 180.0, ${budget.reflectionIterations}, RAY_SECONDARY);
+    TraceHit h = traceScene(ro, R, rough > 0.25 ? 64.0 : 150.0, ${budget.reflectionIterations}, RAY_SECONDARY);
     if (h.hit) refl = hitRadiance(h, ro, R, ${budget.secondaryShadowIterations});
     else refl = skyRadiance(R, true);
-    refl = min(refl, vec3(60.0));
+    refl = min(refl, vec3(6.0));
+    reflectionDistance = h.t;
   }
 
   // ---- temporal accumulation with reprojection (GL window space: v grows upward) ----
@@ -487,7 +488,21 @@ void main() {
       float expected = length(wp - frame.prevCamPos.xyz);
       if (pd > 0.0 && abs(pd - expected) < expected * 0.03 + 0.05) {
         histGi = texelFetch(uGiPrev, pq, 0);
-        histRefl = texelFetch(uReflPrev, pq, 0);
+
+      }
+    }
+  }
+  if (wantsRefl) {
+    vec3 virtualPoint = wp - V * reflectionDistance;
+    vec4 reflected = frame.prevViewProj * vec4(virtualPoint, 1.0);
+    vec2 uv = reflected.xy / max(1e-6, reflected.w) * 0.5 + 0.5;
+    ivec2 qPrev = ivec2(floor(uv * vec2(halfRes) + 0.25));
+    if (reflected.w > 0.0 && all(greaterThanEqual(qPrev, ivec2(0))) && all(lessThan(qPrev, halfRes))) {
+      float priorDepth = texelFetch(uDistPrev, qPrev, 0).g;
+      float expected = length(virtualPoint - frame.prevCamPos.xyz);
+      if (priorDepth > 0.0 && abs(priorDepth - expected) < 0.52 * expected + 0.32) {
+        histRefl = texelFetch(uReflPrev, qPrev, 0);
+        histRefl.rgb = clamp(histRefl.rgb, refl - 1.2, refl + 1.2);
       }
     }
   }
@@ -496,7 +511,7 @@ void main() {
   float nRefl = min(histRefl.a + 1.0, max(1.0, cap * 0.5));
   oGi = vec4(mix(histGi.rgb, gi, 1.0 / nGi), nGi);
   oRefl = vec4(mix(histRefl.rgb, refl, 1.0 / nRefl), nRefl);
-  oDist = vec4(dist);
+  oDist = vec4(dist, wantsRefl ? min(dist + reflectionDistance, 60000.0) : 0.0, 0.0, 0.0);
 }
 `;
 }
@@ -520,7 +535,7 @@ vec3 upsample(highp sampler2D tex, ivec2 p, float depthC, vec3 nC, bool wide) {
   vec3 sum = vec3(0.0);
   float wsum = 0.0;
   float zc = 1.0 / max(depthC, 1e-7);
-  int r = wide ? 2 : 1;
+  int r = 1;
   for (int j = -r; j <= r; j++) {
     for (int i = -r; i <= r; i++) {
       ivec2 q = clamp(base + ivec2(i, j), ivec2(0), halfRes - ivec2(1));
@@ -532,7 +547,7 @@ vec3 upsample(highp sampler2D tex, ivec2 p, float depthC, vec3 nC, bool wide) {
       float wd = exp(-abs(zq - zc) / (zc * 0.02 + 0.02));
       float wn = pow(max(dot(nq, nC), 0.0), 16.0);
       vec2 off = vec2(q * 2 - p);
-      float ws = exp(-dot(off, off) / (wide ? 14.0 : 6.0));
+      float ws = exp(-dot(off, off) / (wide ? 7.0 : 6.0));
       float w = wd * wn * ws * min(s.a, 8.0) + 1e-6 * wd;
       sum += s.rgb * w;
       wsum += w;
@@ -760,16 +775,19 @@ void main() {
     vec3 gi = mix(upsample(uGi, p, ndcZ, n, true), openShade, 0.18) * frame.fogParams.z;
     float ndl = max(dot(n, L), 0.0);
     vec3 sunE = frame.sunColor.rgb * frame.sunDir.w;
-    vec3 f0 = mix(vec3(0.04 + wet * 0.02), albedo, metal);
+    vec3 f0 = mix(vec3(mix(0.04, 0.021, wet)), albedo, metal);
     float ndv = max(dot(n, V), 0.0);
     vec3 F = fresnelSchlick(ndv, f0, rough);
     vec3 kd = (1.0 - metal) * (1.0 - F * 0.5);
     float aoTerm = mix(0.60, 1.0, ao);
     vec3 c = albedo * kd * (sunE * ndl * sunVis + gi * aoTerm);
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
-    if (rough < 0.55 || metal > 0.5 || wet > 0.25) {
+    if (rough < 0.35 || wet > 0.25) {
       vec3 refl = upsample(uRefl, p, ndcZ, n, false);
-      c += refl * F * frame.fogParams.w * mix(1.0, aoTerm, rough);
+      float coverage = mat == 1 || mat == 2 ? mix(0.16, 0.86, wet) : 1.0;
+      c += refl * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
+    } else if (metal > 0.5) {
+      c += F * (gi * 0.65 + openShade * 0.35) * aoTerm;
     } else {
       c += gi * F * 0.5 * aoTerm;
     }

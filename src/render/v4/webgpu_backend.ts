@@ -4,6 +4,7 @@
  * brickmap (sun shadows, 1-bounce GI with secondary sun rays, glossy reflections), temporal
  * accumulation, volumetric composite, bloom and tonemap.
  */
+import { classifyReflections, traceReflections, resolveReflections } from './reflections';
 import { temporalShader } from './temporal';
 import { ENTITY_BIN_COUNT } from './entity_bins';
 import { GpuTimings } from './gpu_timing';
@@ -42,6 +43,9 @@ interface Targets {
   sunVis: GPUTexture;
   gi: [GPUTexture, GPUTexture];
   refl: [GPUTexture, GPUTexture];
+  reflectionTiles: GPUTexture;
+  hitRadiance: GPUTexture;
+  hitDirection: GPUTexture;
   dist: [GPUTexture, GPUTexture];
   hdr: GPUTexture;
   bloom: GPUTexture[];
@@ -78,6 +82,9 @@ export class WebGpuBackend implements RenderBackend {
   private passGroups!: {
     direct: GPUBindGroup;
     indirect: [GPUBindGroup, GPUBindGroup];
+    reflectClassify: GPUBindGroup;
+    reflectTrace: GPUBindGroup;
+    reflectResolve: [GPUBindGroup, GPUBindGroup];
     composite: [GPUBindGroup, GPUBindGroup];
     bloom: GPUBindGroup[];
     temporal: [GPUBindGroup, GPUBindGroup];
@@ -191,8 +198,16 @@ export class WebGpuBackend implements RenderBackend {
     });
     this.bgl.direct = d.createBindGroupLayout({ entries: [tex(0, 'depth'), tex(1), store(2, 'r32float')] });
     this.bgl.indirect = d.createBindGroupLayout({
-      entries: [tex(0, 'depth'), tex(1), tex(2), tex(3), tex(4), tex(5), tex(6), store(7, 'rgba16float'), store(8, 'rgba16float'), store(9, 'r32float'),
+      entries: [tex(0, 'depth'), tex(1), tex(4), tex(6), store(7, 'rgba16float'), store(9, 'r32float'),
         tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }],
+    });
+    this.bgl.reflectClassify = d.createBindGroupLayout({ entries: [tex(0), store(1, 'r32uint')] });
+    this.bgl.reflectTrace = d.createBindGroupLayout({
+      entries: [tex(0, 'depth'), tex(1), tex(2), tex(3, 'uint'), store(4, 'rgba16float'), store(5, 'rgba16float'),
+        tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }],
+    });
+    this.bgl.reflectResolve = d.createBindGroupLayout({
+      entries: [tex(0, 'depth'), tex(1), tex(2), tex(3), tex(4), tex(5), store(6, 'rgba16float'), tex(7)],
     });
     this.bgl.composite = d.createBindGroupLayout({
       entries: [
@@ -275,6 +290,10 @@ export class WebGpuBackend implements RenderBackend {
     });
     this.computes.direct = d.createComputePipeline({ label: 'direct', layout: layout(this.bgl.g0, this.bgl.g1, this.bgl.direct), compute: { module: direct, entryPoint: 'main' } });
     this.computes.indirect = d.createComputePipeline({ label: 'indirect', layout: layout(this.bgl.g0, this.bgl.g1, this.bgl.indirect), compute: { module: indirect, entryPoint: 'main' } });
+    for (const [name, code] of Object.entries({ reflectClassify: classifyReflections(), reflectTrace: traceReflections(), reflectResolve: resolveReflections() })) {
+      const module = d.createShaderModule({ label: name, code });
+      this.computes[name] = d.createComputePipeline({ label: name, layout: layout(this.bgl.g0, this.bgl.g1, this.bgl[name]), compute: { module, entryPoint: 'main' } });
+    }
     this.pipelines.composite = d.createRenderPipeline({
       label: 'composite',
       layout: layout(this.bgl.g0, this.bgl.g1, this.bgl.composite),
@@ -338,7 +357,7 @@ export class WebGpuBackend implements RenderBackend {
     const d = this.device;
     if (this.targets) {
       const t = this.targets;
-      for (const tex of [t.albedo, t.normal, t.material, t.motion, ...t.history, t.depth, t.sunVis, ...t.gi, ...t.refl, ...t.dist, t.hdr, ...t.bloom]) tex.destroy();
+      for (const tex of [t.albedo, t.normal, t.material, t.motion, ...t.history, t.depth, t.sunVis, ...t.gi, ...t.refl, t.reflectionTiles, t.hitRadiance, t.hitDirection, ...t.dist, t.hdr, ...t.bloom]) tex.destroy();
     }
     const RA = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING;
     const ST = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
@@ -359,7 +378,10 @@ export class WebGpuBackend implements RenderBackend {
       depth: mk([w, h], 'depth32float', RA),
       sunVis: mk([w, h], 'r32float', ST),
       gi: [mk([hw, hh], 'rgba16float', ST), mk([hw, hh], 'rgba16float', ST)],
-      refl: [mk([hw, hh], 'rgba16float', ST), mk([hw, hh], 'rgba16float', ST)],
+      refl: [mk([w, h], 'rgba16float', ST), mk([w, h], 'rgba16float', ST)],
+      reflectionTiles: mk([Math.ceil(w / 8), Math.ceil(h / 8)], 'r32uint', ST),
+      hitRadiance: mk([hw, hh], 'rgba16float', ST),
+      hitDirection: mk([hw, hh], 'rgba16float', ST),
       dist: [mk([hw, hh], 'r32float', ST), mk([hw, hh], 'r32float', ST)],
       hdr: mk([w, h], 'rgba16float', RA),
       bloom,
@@ -381,19 +403,29 @@ export class WebGpuBackend implements RenderBackend {
         entries: [
           { binding: 0, resource: v(t.depth) },
           { binding: 1, resource: v(t.normal) },
-          { binding: 2, resource: v(t.material) },
-          { binding: 3, resource: v(t.albedo) },
           { binding: 4, resource: v(t.gi[p ^ 1]) },
-          { binding: 5, resource: v(t.refl[p ^ 1]) },
           { binding: 6, resource: v(t.dist[p ^ 1]) },
           { binding: 7, resource: v(t.gi[p]) },
-          { binding: 8, resource: v(t.refl[p]) },
           { binding: 9, resource: v(t.dist[p]) },
           { binding: 10, resource: v(this.shadowMap) },
           { binding: 11, resource: this.shadowSampler },
         ],
       }),
     ) as [GPUBindGroup, GPUBindGroup];
+    const reflectClassify = d.createBindGroup({ layout: this.bgl.reflectClassify, entries: [
+      { binding: 0, resource: v(t.material) }, { binding: 1, resource: v(t.reflectionTiles) },
+    ] });
+    const reflectTrace = d.createBindGroup({ layout: this.bgl.reflectTrace, entries: [
+      { binding: 0, resource: v(t.depth) }, { binding: 1, resource: v(t.normal) }, { binding: 2, resource: v(t.material) },
+      { binding: 3, resource: v(t.reflectionTiles) }, { binding: 4, resource: v(t.hitRadiance) },
+      { binding: 5, resource: v(t.hitDirection) }, { binding: 10, resource: v(this.shadowMap) },
+      { binding: 11, resource: this.shadowSampler },
+    ] });
+    const reflectResolve = [0, 1].map((p) => d.createBindGroup({ layout: this.bgl.reflectResolve, entries: [
+      { binding: 0, resource: v(t.depth) }, { binding: 1, resource: v(t.normal) }, { binding: 2, resource: v(t.material) },
+      { binding: 3, resource: v(t.hitRadiance) }, { binding: 4, resource: v(t.hitDirection) },
+      { binding: 5, resource: v(t.refl[p ^ 1]) }, { binding: 6, resource: v(t.refl[p]) }, { binding: 7, resource: v(t.motion) },
+    ] })) as [GPUBindGroup, GPUBindGroup];
     const composite = [0, 1].map((p) =>
       d.createBindGroup({
         layout: this.bgl.composite,
@@ -433,7 +465,7 @@ export class WebGpuBackend implements RenderBackend {
     const bloomGroups = [postGroup(t.hdr, this.placeholder)];
     for (let i = 1; i < BLOOM_LEVELS; i++) bloomGroups.push(postGroup(t.bloom[i - 1], this.placeholder));
     for (let i = BLOOM_LEVELS - 1; i >= 1; i--) bloomGroups.push(postGroup(t.bloom[i], this.placeholder));
-    this.passGroups = { direct, indirect, composite, temporal, bloom: bloomGroups,
+    this.passGroups = { direct, indirect, reflectClassify, reflectTrace, reflectResolve, composite, temporal, bloom: bloomGroups,
       post: [postGroup(t.history[0], t.bloom[0]), postGroup(t.history[1], t.bloom[0])] };
   }
 
@@ -659,6 +691,19 @@ export class WebGpuBackend implements RenderBackend {
     bounce.setBindGroup(2, this.passGroups.indirect[p]);
     bounce.dispatchWorkgroups(Math.ceil(t.width / 2 / 8), Math.ceil(t.height / 2 / 8));
     endPass(bounce);
+
+    const compute = (label: string, group: GPUBindGroup, coverage: number) => {
+      const pass = enc.beginComputePass({ label, timestampWrites: timestamps(label) });
+      pass.setPipeline(this.computes[label]);
+      pass.setBindGroup(0, this.group0);
+      pass.setBindGroup(1, this.group1);
+      pass.setBindGroup(2, group);
+      pass.dispatchWorkgroups(Math.ceil(t.width / coverage), Math.ceil(t.height / coverage));
+      endPass(pass);
+    };
+    compute('reflectClassify', this.passGroups.reflectClassify, 8);
+    compute('reflectTrace', this.passGroups.reflectTrace, 16);
+    compute('reflectResolve', this.passGroups.reflectResolve[p], 8);
 
     // ---- composite ----
     const comp = enc.beginRenderPass({

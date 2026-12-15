@@ -17,6 +17,7 @@
 //   --board <file>          contact sheet path (default artifacts/v4_voxel_proof_board.jpg)
 //   --settle <n>            override settle frame count
 //   --perf-frames <n>       frames for perf measurement (default 240; 0 skips)
+//   --motion                also capture a 2 s descent and Control to Golden to Control weather sweep
 //   --scale <fraction>      internal pixels per output pixel along each axis
 //   --profile-frames <n>    independent pass timing replays (default 24, 0 for live timestamps only)
 //   --width/--height <n>    output resolution, defaults to 1280 by 720
@@ -30,7 +31,7 @@ const { chromium } = await import(path.join(repoRoot, 'node_modules/playwright/i
 const { createServer } = await import(path.join(repoRoot, 'node_modules/vite/dist/node/index.js'));
 
 function parseArgs(argv) {
-  const o = { scene: 'sf', backend: '', shots: null, out: path.join(repoRoot, 'artifacts/v4_proof'), board: path.join(repoRoot, 'artifacts/v4_voxel_proof_board.jpg'), settle: 0, perfFrames: 240, width: 1280, height: 720, profile: 24, scale: 1 };
+  const o = { scene: 'sf', backend: '', shots: null, out: path.join(repoRoot, 'artifacts/v4_proof'), board: path.join(repoRoot, 'artifacts/v4_voxel_proof_board.jpg'), settle: 0, perfFrames: 240, width: 1280, height: 720, profile: 24, scale: 1, motion: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = () => argv[++i];
@@ -42,6 +43,7 @@ function parseArgs(argv) {
     else if (a === '--settle') o.settle = Number(next());
     else if (a === '--perf-frames') o.perfFrames = Number(next());
     else if (a === '--profile-frames') o.profile = Number(next());
+    else if (a === '--motion') o.motion = true;
     else if (a === '--scale') o.scale = Number(next());
     else if (a === '--width') o.width = Number(next());
     else if (a === '--height') o.height = Number(next());
@@ -155,6 +157,21 @@ if (opts.perfFrames > 0) {
   log('perf', JSON.stringify(perf), 'gpuBound', JSON.stringify({ ...gpuBound, passes: undefined, samples: undefined }));
 }
 const finalStats = await page.evaluate(() => window.__rumbleV4.stats());
+const sequences = {};
+if (opts.motion) for (const mode of ['downhill', 'weather']) {
+  const samples = [], frames = [];
+  for (let stop = 0; stop <= 120; stop += 15) {
+    const start = Math.max(0, stop - 14);
+    samples.push(...await page.evaluate(({ mode, start, stop }) => window.__rumbleV4.sequence(mode, start, stop), { mode, start, stop }));
+    const file = path.join(opts.out, `${mode}_${String(stop).padStart(3, '0')}.png`);
+    await page.locator('#view').screenshot({ path: file });
+    frames.push(file);
+  }
+  const peakStep = Math.max(...samples.slice(1).map((sample, i) => Math.abs(sample.luma - samples[i].luma)));
+  const coolHighlights = samples.reduce((total, sample) => total + sample.neon, 0);
+  sequences[mode] = { samples, peakStep, coolHighlights, frames };
+  log(mode, { peakStep, coolHighlights });
+}
 
 // ---- contact sheet (composited in-page) ----
 // Board order follows the shot number in the name (shotN_...), not the render order: shots that
@@ -177,10 +194,10 @@ const footer = [
 ].filter(Boolean).join('    ');
 const sheetPage = await context.newPage();
 await sheetPage.goto('about:blank');
-const jpgBase64 = await sheetPage.evaluate(async ({ tiles, header, footer }) => {
+const renderBoard = (tiles, header, footer, tileWidth) => sheetPage.evaluate(async ({ tiles, header, footer, tileWidth }) => {
   const cols = Math.min(3, tiles.length);
-  const tw = 1280;
-  const th = 720;
+  const tw = tileWidth;
+  const th = Math.round(tw * 9 / 16);
   const label = 46;
   const rows = Math.ceil(tiles.length / cols);
   const c = document.createElement('canvas');
@@ -207,7 +224,17 @@ const jpgBase64 = await sheetPage.evaluate(async ({ tiles, header, footer }) => 
   g.font = '500 22px ui-monospace, monospace';
   g.fillText(footer, 24, c.height - 20);
   return c.toDataURL('image/jpeg', 0.9).split(',')[1];
-}, { tiles, footer, header: `RUMBLE v4 - true 3D micro-voxel ray-traced proof board (${meta.backend}, Apple M4)` });
+}, { tiles, header, footer, tileWidth });
+const jpgBase64 = await renderBoard(tiles, `RUMBLE v4   /   ${meta.backend}   /   ${finalStats.internalSize.join(' × ')} to ${finalStats.outputSize.join(' × ')}`, footer, 1280);
+for (const [mode, sequence] of Object.entries(sequences)) {
+  const frames = sequence.frames.map((file, i) => ({
+    n: i * 15,
+    title: `${(i * 0.25).toFixed(2)} s    phase ${sequence.samples[i * 15].phase.toFixed(3)}`,
+    data: `data:image/png;base64,${readFileSync(file).toString('base64')}`,
+  }));
+  const board = await renderBoard(frames, `RUMBLE   /   ${meta.backend}   /   ${mode}`, 'Every 15th frame at 60 fixed simulation steps per second', 800);
+  writeFileSync(path.join(opts.out, mode + '.jpg'), Buffer.from(board, 'base64'));
+}
 mkdirSync(path.dirname(opts.board), { recursive: true });
 writeFileSync(opts.board, Buffer.from(jpgBase64, 'base64'));
 log('board', opts.board);
@@ -234,6 +261,7 @@ const metrics = {
   gpuBound,
   finalStats,
   shots: results.map(({ name, title, file, settleFrames, ms, info, timing, stats }) => ({ name, title, file, settleFrames, ms, info, timing, stats, chunkRebuildMs: stats.lastChunkRebuildMs, chunksRebuilt: stats.lastChunksRebuilt, occupancyUpdateMs: stats.lastOccupancyUpdateMs, occupancyChunks: stats.lastOccupancyChunks })),
+  sequences,
   consoleErrors,
 };
 writeFileSync(path.join(opts.out, 'metrics.json'), JSON.stringify(metrics, null, 2));

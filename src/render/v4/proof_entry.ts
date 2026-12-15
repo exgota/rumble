@@ -92,6 +92,10 @@ async function boot() {
   // Captured frames stay clean: the backend is recorded in metrics.json and on the board footer.
   status.style.display = 'none';
 
+  const meter = document.createElement('canvas');
+  meter.width = 160;
+  meter.height = 90;
+  const meterContext = meter.getContext('2d', { willReadFrequently: true })!;
   const api = {
     renderer,
     backend: renderer.backendKind,
@@ -124,6 +128,35 @@ async function boot() {
       if (profileFrames) { renderer.render(); await renderer.finish(); }
       await new Promise((r) => requestAnimationFrame(() => r(null)));
       return { ...summarize(intervals), ...measurements(first + warmup), firstFrame: timings.find((sample) => sample.frame === first) };
+    },
+    /** Visual-only sequence. Readback is deliberately separate from the timed benchmark. */
+    async sequence(mode: 'weather' | 'downhill', start: number, stop: number) {
+      if (start === 0) {
+        if (mode === 'weather') await scene.shots[1].prepare(renderer);
+        else { scene.preparePerf?.(renderer); scene.perfCamera(renderer, 0); }
+        renderer.resetTemporal();
+        for (let j = 0; j < 24; j++) { renderer.render(); await renderer.finish(); }
+      }
+      const samples = [];
+      for (let i = start; i <= stop; i++) {
+        if (mode === 'weather') renderer.setWeatherPhase(0.5 - 0.5 * Math.cos(Math.PI * i / 60));
+        else scene.perfCamera(renderer, i / 60);
+        renderer.update(1 / 60);
+        renderer.render();
+        meterContext.drawImage(canvas, 0, 0, meter.width, meter.height);
+        const data = meterContext.getImageData(0, 0, meter.width, meter.height).data;
+        let luma = 0, neon = 0;
+        for (let k = 0; k < data.length; k += 4) {
+          luma += data[k] * 0.2126 + data[k + 1] * 0.7152 + data[k + 2] * 0.0722;
+          const red = data[k], green = data[k + 1], blue = data[k + 2];
+          const delta = blue - Math.min(red, green);
+          if (blue >= 200 && blue >= Math.max(red, green) && delta > 0.65 * blue && Math.abs(red - green) < delta * 55 / 60) neon++;
+        }
+        await renderer.finish();
+        samples.push({ frame: i, phase: renderer.weatherPhase, luma: luma * 4 / data.length, neon });
+      }
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      return samples;
     },
     async measurePerf(frames: number) {
       timings.length = 0;

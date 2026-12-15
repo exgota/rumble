@@ -445,7 +445,7 @@ export class WebGl2Backend implements RenderBackend {
     const hw = w >> 1;
     const hh = h >> 1;
     const half = gl.RGBA16F;
-    const distFormat = this.floatTargets ? gl.R32F : gl.R16F;
+    const distFormat = gl.RG16F;
     const albedo = this.texture2d(gl.RGBA8, w, h, gl.NEAREST);
     const normal = this.texture2d(half, w, h, gl.NEAREST);
     const material = this.texture2d(gl.RGBA8, w, h, gl.NEAREST);

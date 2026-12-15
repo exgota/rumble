@@ -67,7 +67,7 @@ const PI: f32 = 3.14159265;
 @group(1) @binding(5) var<storage, read> entityBins: array<vec4<u32>>;
 `;
 
-const COMMON_FN = /* wgsl */ `
+export const COMMON_FN = /* wgsl */ `
 fn pcg(v: u32) -> u32 {
   let state = v * 747796405u + 2891336453u;
   let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
@@ -140,7 +140,7 @@ fn skyRadiance(dir: vec3<f32>, withSun: bool) -> vec3<f32> {
 }
 `;
 
-const TRACE_FN = /* wgsl */ `
+export const TRACE_FN = /* wgsl */ `
 struct TraceHit {
   hit: bool,
   t: f32,
@@ -509,6 +509,7 @@ fn fsVoxel(i: VsOut) -> GOut {
   let axis = i.normalId / 2u;
   if (axis == 0u) { uv = fp.zy; } else if (axis == 1u) { uv = fp.xz; } else { uv = fp.xy; }
   let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+  let railFootprint = clamp(fwidth(i.voxelPos.x) * 0.5, 0.01, 0.45);
   // World-scale surface patterns (siding rows, brick courses, timber grain, street wetness) are
   // authored for 0.2 m world voxels; entity volumes (5 cm vehicles, 2.5 cm viewmodels) skip them.
   let worldVoxel = i.kind == 0u;
@@ -550,14 +551,17 @@ fn fsVoxel(i: VsOut) -> GOut {
   if ((flags & 16u) != 0u && axis == 1u && worldVoxel) {
     // Damp street (visdev 1): the whole asphalt plane carries a glossy film, standing-water puddles
     // sit in the low fbm basins with smooth sub-voxel edges; lane paint only wets inside puddles.
-    let n = fbm3(vec3<f32>(i.worldPos.x * 0.32, 0.0, i.worldPos.z * 0.32));
-    let puddle = smoothstep(0.55, 0.66, n);
-    wet = select(puddle * 0.85, mix(0.4, 1.0, puddle), asphaltTop);
+    let n = fbm3(vec3<f32>(i.worldPos.x * 0.42, 0.0, i.worldPos.z * 0.22));
+    let puddle = smoothstep(0.43, 0.65, n);
+    wet = select(puddle * 0.85, mix(0.10, 1.0, puddle), asphaltTop);
   } else if (wetFlag) { wet = 1.0; }
   if (m == 4u && axis == 1u && worldVoxel) {
     // Rail top face: a polished ~8 cm head down the middle of the cell (rails run along z on
     // California St), dull flangeway grooves either side.
-    if (abs(fp.x - 0.5) > 0.2) { albedo *= 0.3; rough = 0.55; wet = 0.5; } else { rough = 0.16; }
+    let steel = 1.0 - smoothstep(0.2 - railFootprint, 0.2 + railFootprint, abs(fp.x - 0.5));
+    albedo *= mix(0.20, 1.0, steel);
+    rough = mix(0.52, 0.16, steel);
+    wet = mix(0.25, 1.0, steel);
   }
   var emissive = 0.0;
   if (length(p1.rgb) > 0.0) {
@@ -574,9 +578,13 @@ fn fsVoxel(i: VsOut) -> GOut {
   }
   albedo *= bevel;
   // wet darkening (porous) + glossier response
-  albedo *= mix(1.0, 0.5, wet * (1.0 - metal));
+  albedo *= mix(1.0, 0.72, wet * (1.0 - metal));
   // damp film stays slightly blurry; only standing water (and wet steel) approach mirror roughness
-  rough = mix(rough, select(0.05, 0.12, metal > 0.5), wet * wet);
+  if (asphaltTop && !scorched) {
+    rough = mix(0.32, 0.16, wet);
+  } else if (m != 4u) {
+    rough = mix(rough, select(0.08, 0.16, metal > 0.5), wet * wet);
+  }
   var emisOut = emissive;
   if (cinder) { emisOut = 1.6; }
   let kindFlag = select(0.0, 16.0, i.kind != 0u) + select(0.0, 32.0, i.kind == 2u);
@@ -721,13 +729,9 @@ ${COMMON_FN}
 ${TRACE_FN}
 @group(2) @binding(0) var depthTex: texture_depth_2d;
 @group(2) @binding(1) var normalTex: texture_2d<f32>;
-@group(2) @binding(2) var materialTex: texture_2d<f32>;
-@group(2) @binding(3) var albedoTex: texture_2d<f32>;
 @group(2) @binding(4) var giPrev: texture_2d<f32>;
-@group(2) @binding(5) var reflPrev: texture_2d<f32>;
 @group(2) @binding(6) var distPrev: texture_2d<f32>;
 @group(2) @binding(7) var giOut: texture_storage_2d<rgba16float, write>;
-@group(2) @binding(8) var reflOut: texture_storage_2d<rgba16float, write>;
 @group(2) @binding(9) var distOut: texture_storage_2d<r32float, write>;
 
 fn cosineSample(n: vec3<f32>, u1: f32, u2: f32) -> vec3<f32> {
@@ -737,17 +741,6 @@ fn cosineSample(n: vec3<f32>, u1: f32, u2: f32) -> vec3<f32> {
   let b1 = normalize(cross(n, t));
   let b2 = cross(n, b1);
   return normalize(b1 * (r * cos(phi)) + b2 * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
-}
-
-fn ggxSample(n: vec3<f32>, rough: f32, u1: f32, u2: f32) -> vec3<f32> {
-  let a = rough * rough;
-  let phi = 2.0 * PI * u1;
-  let cosT = sqrt((1.0 - u2) / (1.0 + (a * a - 1.0) * u2));
-  let sinT = sqrt(1.0 - cosT * cosT);
-  let t = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.x) > 0.5);
-  let b1 = normalize(cross(n, t));
-  let b2 = cross(n, b1);
-  return normalize(b1 * (sinT * cos(phi)) + b2 * (sinT * sin(phi)) + n * cosT);
 }
 
 // Multi-bounce feedback: last frame's resolved irradiance at a world point that the previous camera
@@ -791,12 +784,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let d = textureLoad(depthTex, p, 0);
   if (d <= 0.0) {
     textureStore(giOut, q, vec4<f32>(0.0));
-    textureStore(reflOut, q, vec4<f32>(0.0));
     textureStore(distOut, q, vec4<f32>(-1.0));
     return;
   }
   let nw = textureLoad(normalTex, p, 0);
-  let mt = textureLoad(materialTex, p, 0);
   let n = normalize(nw.xyz);
   let entity = nw.w >= 16.0;
   let wp = reconstructWorld(vec2<f32>(p) + 0.5, d);
@@ -819,27 +810,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   gi /= f32(giRays);
 
-  // ---- glossy reflections for wet / metal / glass surfaces ----
-  let rough = mt.g;
-  let metal = mt.b;
-  let wet = mt.a;
-  var refl = vec3<f32>(0.0);
-  let V = normalize(frame.camPos.xyz - wp);
-  let wantsRefl = rough < 0.55 || metal > 0.5 || wet > 0.25;
-  if (wantsRefl) {
-    let hn = ggxSample(n, max(rough, 0.03), rand(&rng), rand(&rng));
-    var R = reflect(-V, hn);
-    if (dot(R, n) < 0.0) { R = reflect(R, n); }
-    let h = traceScene(ro, R, 180.0, 288, RAY_SECONDARY);
-    if (h.hit) { refl = hitRadianceMultiBounce(h, ro, R); } else { refl = skyRadiance(R, true); }
-    refl = min(refl, vec3<f32>(60.0));
-  }
-
   // ---- temporal accumulation with reprojection ----
   let dist = length(wp - frame.camPos.xyz);
   let prevClip = frame.prevViewProj * vec4<f32>(wp, 1.0);
   var histGi = vec4<f32>(0.0);
-  var histRefl = vec4<f32>(0.0);
   if (prevClip.w > 0.0) {
     let puv = vec2<f32>(prevClip.x / prevClip.w * 0.5 + 0.5, 0.5 - prevClip.y / prevClip.w * 0.5);
     // The low-res sample sits at 2q + 0.5, half a full-res pixel left/up of the cell center.
@@ -849,17 +823,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       let expected = length(wp - frame.prevCamPos.xyz);
       if (pd > 0.0 && abs(pd - expected) < expected * 0.03 + 0.05) {
         histGi = textureLoad(giPrev, pq, 0);
-        histRefl = textureLoad(reflPrev, pq, 0);
       }
     }
   }
   let cap = frame.ambient.w;
   let nGi = min(histGi.a + 1.0, cap);
-  let nRefl = min(histRefl.a + 1.0, max(1.0, cap * 0.5));
   let giAcc = mix(histGi.rgb, gi, 1.0 / nGi);
-  let reflAcc = mix(histRefl.rgb, refl, 1.0 / nRefl);
   textureStore(giOut, q, vec4<f32>(giAcc, nGi));
-  textureStore(reflOut, q, vec4<f32>(reflAcc, nRefl));
   textureStore(distOut, q, vec4<f32>(dist));
 }
 `;
@@ -897,17 +867,17 @@ fn reconstruct(px: vec2<f32>, depth: f32) -> vec3<f32> {
 }
 
 // Depth/normal-aware upsample of a half-res signal (3x3 half-res footprint).
-fn upsample(tex: texture_2d<f32>, p: vec2<i32>, depthC: f32, nC: vec3<f32>, wide: bool) -> vec3<f32> {
+fn upsampleGi(p: vec2<i32>, depthC: f32, nC: vec3<f32>) -> vec3<f32> {
   let halfRes = vec2<i32>(frame.resolution.xy) / 2;
   let base = p / 2;
   var sum = vec3<f32>(0.0);
   var wsum = 0.0;
   let zc = 1.0 / max(depthC, 1e-7);
-  let r = select(1, 2, wide);
+  let r = 1;
   for (var j = -r; j <= r; j++) {
     for (var i = -r; i <= r; i++) {
       let q = clamp(base + vec2<i32>(i, j), vec2<i32>(0), halfRes - vec2<i32>(1));
-      let s = textureLoad(tex, q, 0);
+      let s = textureLoad(giTex, q, 0);
       if (s.a <= 0.0) { continue; }
       let dq = textureLoad(depthTex, q * 2, 0);
       let nq = textureLoad(normalTex, q * 2, 0).xyz;
@@ -915,7 +885,7 @@ fn upsample(tex: texture_2d<f32>, p: vec2<i32>, depthC: f32, nC: vec3<f32>, wide
       let wd = exp(-abs(zq - zc) / (zc * 0.02 + 0.02) );
       let wn = pow(max(dot(nq, nC), 0.0), 16.0);
       let off = vec2<f32>(q * 2 - p);
-      let ws = exp(-dot(off, off) / select(6.0, 14.0, wide));
+      let ws = exp(-dot(off, off) / 7.0);
       let w = wd * wn * ws * min(s.a, 8.0) + 1e-6 * wd;
       sum += s.rgb * w;
       wsum += w;
@@ -1136,19 +1106,25 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let L = frame.sunDir.xyz;
     let sunVis = textureLoad(sunVisTex, p, 0).r;
     let openShade = mix(frame.ambient.rgb, frame.skyZenith.rgb, n.y * 0.5 + 0.5);
-    let gi = mix(upsample(giTex, p, depth, n, true), openShade, 0.18) * frame.fogParams.z;
+    let gi = mix(upsampleGi(p, depth, n), openShade, 0.18) * frame.fogParams.z;
     let ndl = max(dot(n, L), 0.0);
     let sunE = frame.sunColor.rgb * frame.sunDir.w;
-    let f0 = mix(vec3<f32>(0.04 + wet * 0.02), albedo, metal);
+    let f0 = mix(vec3<f32>(mix(0.04, 0.021, wet)), albedo, metal);
     let ndv = max(dot(n, V), 0.0);
     let F = fresnelSchlick(ndv, f0, rough);
     let kd = (1.0 - metal) * (1.0 - F * 0.5);
     let aoTerm = mix(0.60, 1.0, ao);
     var c = albedo * kd * (sunE * ndl * sunVis + gi * aoTerm);
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
-    if (rough < 0.55 || metal > 0.5 || wet > 0.25) {
-      let refl = upsample(reflTex, p, depth, n, false);
-      c += refl * F * frame.fogParams.w * mix(1.0, aoTerm, rough);
+    if (rough < 0.35 || wet > 0.25) {
+      let refl = textureLoad(reflTex, p, 0).rgb;
+      let asphalt = mat == 1u || mat == 2u;
+      let coverage = select(1.0, mix(0.16, 0.86, wet), asphalt);
+      c += refl * F * frame.fogParams.w * mix(1.0, aoTerm, rough) * coverage;
+    } else if (metal > 0.5) {
+      // Broad metallic lobes integrate the diffuse hemisphere. Sparse mirror
+      // samples add noise without recovering detail at this roughness.
+      c += F * (gi * 0.65 + openShade * 0.35) * aoTerm;
     } else {
       c += gi * F * 0.5 * aoTerm;
     }
