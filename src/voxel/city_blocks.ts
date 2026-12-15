@@ -1,501 +1,204 @@
-/**
- * Masonry buildings for the San Francisco slice: Financial District commercial blocks (Block C),
- * Edwardian flats on the outer hill rows, the low plaza hall and background skyline towers.
- *
- * Same lot-local frame as the Victorian builder: u along +Z (uphill), a into the lot from the
- * frontage line, world cell = (frontI + dir * a, j, k0 + u). Facades are built to the frontage.
- */
-import { VoxelMat } from '../shared/v4_protocol';
-import type { VictorianHouseInfo } from './city_layout';
-import { CityContext, edgeI, edgeK, lowerY, mm } from './city_grid';
+import { CityBuilder,air,brass,brick,clay,cream,glass,iron,light,mint,oak,ochre,red,slate,smoked,steel,stone,terracotta,tile,trim,walnut,warm } from './city_construction';
+import { crate, lounge, rack, rug, table } from './city_furniture';
+import { snap, street, type Parcel } from './city_survey';
 
-export type MasonryStyle = 'commercial' | 'flats' | 'tower' | 'hall';
-
-export interface MasonryBuildingSpec {
-  style: MasonryStyle;
-  street: VictorianHouseInfo['street'];
-  frontX: number;
-  dir: 1 | -1;
-  zMin: number;
-  zMax: number;
-  depthM: number;
-  storeys: number;
-  groundStoreyCells: number;
-  upperStoreyCells: number;
-  facade: VoxelMat;
-  /** Secondary facade material mixed in by hash (brick variation); same as facade for none. */
-  facadeAlt: VoxelMat;
-  trim: VoxelMat;
-  glass: VoxelMat;
-  litFraction: number;
-  storefront: boolean;
-  awning?: VoxelMat;
-  cornice: 'heavy' | 'light';
-  /** Treat all four walls as street facades (towers, hall); otherwise front plus exposed sides. */
-  allSides: boolean;
-  exposedLow: boolean;
-  exposedHigh: boolean;
-  windowW: number;
-  pitch: number;
-  /** Continuous glass ribbons instead of punched windows (modern towers). */
-  ribbon: boolean;
-  /** Floor slabs every N storeys (1 = every storey). */
-  slabEvery: number;
-  stackedBays: boolean;
-  /** Inset crown over the top two storeys (towers). */
-  crown: boolean;
-}
-
-const AIR = VoxelMat.Air;
-
-const enum Plane {
-  Front = 0,
-  Back = 1,
-  Low = 2,
-  High = 3,
-}
-
-export function buildMasonryBuilding(ctx: CityContext, spec: MasonryBuildingSpec): VictorianHouseInfo {
-  return new MasonryBuilder(ctx, spec).build();
-}
-
-class MasonryBuilder {
-  readonly W: number;
-  readonly D: number;
-  readonly k0: number;
-  readonly frontI: number;
-  readonly dir: number;
-  readonly g: Int32Array;
-  readonly gMin: number;
-  readonly gMax: number;
-  readonly slabTops: number[] = [];
-  readonly jR: number;
-  readonly salt: number;
-  readonly twoLayer: boolean;
-  topJ = 0;
-  builtSlabs: number[] = [];
-
-  constructor(
-    readonly ctx: CityContext,
-    readonly spec: MasonryBuildingSpec,
-  ) {
-    this.k0 = edgeK(spec.zMin);
-    this.W = edgeK(spec.zMax) - this.k0;
-    this.D = Math.round(spec.depthM * 5);
-    this.dir = spec.dir;
-    this.frontI = spec.dir > 0 ? edgeI(spec.frontX) : edgeI(spec.frontX) - 1;
-    this.g = new Int32Array(this.W);
-    let gMin = 1 << 30;
-    let gMax = -1;
-    for (let u = 0; u < this.W; u++) {
-      this.g[u] = ctx.terrain.ground(this.k0 + u);
-      gMin = Math.min(gMin, this.g[u]);
-      gMax = Math.max(gMax, this.g[u]);
-    }
-    this.gMin = gMin;
-    this.gMax = gMax;
-    const jF1 = gMax + 1;
-    this.slabTops.push(jF1);
-    let j = jF1 + spec.groundStoreyCells;
-    for (let n = 1; n <= spec.storeys; n++) {
-      this.slabTops.push(j);
-      j += spec.upperStoreyCells;
-    }
-    this.jR = this.slabTops[spec.storeys];
-    this.salt = ctx.nextBuildingId();
-    this.twoLayer = spec.style !== 'tower';
-  }
-
-  put(u: number, a: number, j: number, v: number): void {
-    this.ctx.world.set(this.frontI + this.dir * a, j, this.k0 + u, v);
-    if (v !== AIR && j >= this.topJ) this.topJ = j + 1;
-  }
-
-  get(u: number, a: number, j: number): number {
-    return this.ctx.world.get(this.frontI + this.dir * a, j, this.k0 + u);
-  }
-
-  /** Plane frame for a wall: s along the wall, d = 0 skin, negative outward. */
-  putP(plane: Plane, s: number, d: number, j: number, v: number, inset = 0): void {
-    switch (plane) {
-      case Plane.Front:
-        this.put(s, inset + d, j, v);
-        break;
-      case Plane.Back:
-        this.put(s, this.D - 1 - inset - d, j, v);
-        break;
-      case Plane.Low:
-        this.put(inset + d, s, j, v);
-        break;
-      default:
-        this.put(this.W - 1 - inset - d, s, j, v);
-    }
-  }
-
-  planeLength(plane: Plane): number {
-    return plane === Plane.Front || plane === Plane.Back ? this.W : this.D;
-  }
-
-  hash(u: number, a: number, j: number, salt: number): number {
-    return this.ctx.hash(this.frontI + this.dir * a, j, this.k0 + u, salt + this.salt * 1013);
-  }
-
-  /** Brick facades mix two brick tones per cell; stone facades use the alternate as course lines. */
-  facadeAt(u: number, a: number, j: number): VoxelMat {
-    const { facade, facadeAlt } = this.spec;
-    if (facadeAlt === facade) return facade;
-    const brick = facade === VoxelMat.BrickRed || facade === VoxelMat.BrickWarm;
-    if (brick) return this.hash(u, a, j, 5) < 0.32 ? facadeAlt : facade;
-    return j % 5 === 0 ? facadeAlt : facade;
-  }
-
-  storeyHeight(n: number): number {
-    return this.slabTops[n + 1] - this.slabTops[n];
-  }
-
-  build(): VictorianHouseInfo {
-    const { spec } = this;
-    const crownStart = spec.crown && spec.storeys > 4 ? this.slabTops[spec.storeys - 2] : this.jR;
-    this.buildShell(0, this.W, 0, this.D, this.slabTops[0] - 1, crownStart, true);
-    this.buildPlinth();
-    if (crownStart < this.jR) {
-      const inset = 6;
-      this.buildShell(inset, this.W - inset, inset, this.D - inset, crownStart - 1, this.jR, false);
-      for (let a = 0; a < this.D; a++) for (let u = 0; u < this.W; u++) this.put(u, a, crownStart - 1, VoxelMat.RoofSlate);
-    }
-    const planes: Plane[] = [Plane.Front];
-    if (spec.allSides) planes.push(Plane.Back, Plane.Low, Plane.High);
-    else {
-      if (spec.exposedLow) planes.push(Plane.Low);
-      if (spec.exposedHigh) planes.push(Plane.High);
-    }
-    const crownInset = crownStart < this.jR ? 6 : 0;
-    for (const plane of planes) {
-      this.buildFacade(plane, crownStart, crownInset);
-      this.buildRoofline(plane, crownInset);
-    }
-    if (!spec.allSides) {
-      // Alley-side rear wall: every other window bay, no pilasters or cornice.
-      this.buildFacade(Plane.Back, crownStart, crownInset, true);
-      this.buildRoofline(Plane.Back, 0, true);
-    }
-    if (spec.stackedBays) this.buildStackedBays();
-    this.buildRoofDeck(crownInset);
-    return this.info();
-  }
-
-  /** Box shell with floor slabs between rows [jLo, jHi). */
-  buildShell(u0: number, u1: number, a0: number, a1: number, jLo: number, jHi: number, withSlabs: boolean): void {
-    const { spec } = this;
-    const slabMat = spec.style === 'tower' ? VoxelMat.Sidewalk : VoxelMat.WoodPlank;
-    const slabRows = new Set<number>();
-    const joistRows = new Set<number>();
-    for (let n = 0; n <= spec.storeys; n++) {
-      if (n !== 0 && n !== spec.storeys && n % spec.slabEvery !== 0) continue;
-      const t = this.slabTops[n];
-      slabRows.add(t - 1);
-      if (spec.style === 'commercial' || spec.style === 'flats') joistRows.add(t - 2);
-    }
-    for (let j = jLo; j < jHi; j++) {
-      const slab = slabRows.has(j);
-      const joist = joistRows.has(j);
-      if (slab && withSlabs) this.builtSlabs.push(j + 1);
-      for (let a = a0; a < a1; a++)
-        for (let u = u0; u < u1; u++) {
-          const r = Math.min(u - u0, u1 - 1 - u, a - a0, a1 - 1 - a);
-          let m: number = AIR;
-          if (r === 0) m = this.facadeAt(u, a, j);
-          else if (r === 1 && this.twoLayer) m = slab ? slabMat : VoxelMat.PlasterCream;
-          else if (slab) m = slabMat;
-          else if (joist && (a & 1) === 0) m = VoxelMat.WoodStud;
-          else if (spec.style !== 'tower' && (u - u0) % 20 === 10 && (a - a0) % 20 === 10) m = VoxelMat.WoodStud; // columns
-          if (m !== AIR) this.put(u, a, j, m);
-        }
-    }
-  }
-
-  /** Masonry plinth from the sloped ground up to the ground floor. */
-  buildPlinth(): void {
-    const jF1 = this.slabTops[0];
-    for (let a = 0; a < this.D; a++)
-      for (let u = 0; u < this.W; u++) {
-        const r = Math.min(u, this.W - 1 - u, a, this.D - 1 - a);
-        for (let j = this.g[u]; j < jF1 - 1; j++) {
-          if (r <= 1) this.put(u, a, j, r === 0 ? this.spec.trim : this.facadeAt(u, a, j));
-          else if (j === jF1 - 2) this.put(u, a, j, VoxelMat.Sidewalk);
-        }
-      }
-  }
-
-  buildFacade(plane: Plane, crownStart: number, crownInset: number, rear = false): void {
-    const { spec } = this;
-    const len = this.planeLength(plane);
-    const margin = 3;
-    const usable = len - 2 * margin;
-    const bays = Math.max(1, Math.floor((usable + (spec.pitch - spec.windowW)) / spec.pitch));
-    const span = bays * spec.pitch - (spec.pitch - spec.windowW);
-    const first = margin + Math.floor((usable - span) / 2);
-    const windowStarts: number[] = [];
-    for (let b = 0; b < bays; b++) if (!rear || b % 2 === 0) windowStarts.push(first + b * spec.pitch);
-    const glassDepth = this.twoLayer ? 1 : 0;
-
-    for (let n = 0; n < spec.storeys; n++) {
-      const jf = this.slabTops[n];
-      const h = this.storeyHeight(n);
-      const inCrown = jf >= crownStart;
-      const inset = inCrown ? crownInset : 0;
-      const sLo = inCrown ? crownInset : 0;
-      const sHi = inCrown ? len - crownInset : len;
-      if (n === 0 && spec.storefront && plane === Plane.Front) {
-        this.buildStorefront(windowStarts, jf);
-        continue;
-      }
-      if (spec.ribbon) {
-        for (let s = sLo + 2; s < sHi - 2; s++)
-          for (let j = jf + 3; j < jf + h - 3; j++) {
-            const mullion = (s - sLo) % 4 === 0;
-            const lit = this.hash(s, plane, Math.floor(s / 4) * 1000 + n, 7) < spec.litFraction;
-            this.putP(plane, s, 0, j, mullion ? spec.facade : lit ? VoxelMat.GlassWarmLit : spec.glass, inset);
-          }
-        continue;
-      }
-      const jb = jf + (n === 0 ? 4 : 3);
-      const wh = Math.max(6, h - (n === 0 ? 8 : 7));
-      for (const s0 of windowStarts) {
-        if (s0 < sLo + 1 || s0 + spec.windowW > sHi - 1) continue;
-        const lit = this.hash(s0, plane, jb, 9) < spec.litFraction;
-        const glass = lit ? VoxelMat.GlassWarmLit : spec.glass;
-        const door = n === 0 && !spec.storefront && plane === Plane.Front && s0 === windowStarts[Math.floor(bays / 2)];
-        for (let s = s0; s < s0 + spec.windowW; s++)
-          for (let j = door ? jf : jb; j < jb + wh; j++) {
-            const meet = !door && j === jb + Math.floor(wh / 2) && spec.style !== 'tower';
-            this.putP(plane, s, 0, j, AIR, inset);
-            if (glassDepth === 1) this.putP(plane, s, 1, j, door ? (j < jf + 8 ? VoxelMat.WoodPlank : VoxelMat.GlassWarmLit) : meet ? spec.trim : glass, inset);
-            else this.putP(plane, s, 0, j, glass, inset);
-          }
-        if (spec.style !== 'tower') {
-          for (let s = s0 - 1; s <= s0 + spec.windowW; s++) {
-            this.putP(plane, s, -1, jb - 1, spec.trim, inset);
-            this.putP(plane, s, -1, jb + wh, spec.trim, inset);
-            this.putP(plane, s, 0, jb + wh, spec.trim, inset);
-          }
-          if (spec.style === 'commercial') for (let s = s0 - 1; s <= s0 + spec.windowW; s++) this.putP(plane, s, -1, jb + wh + 1, spec.trim, inset);
-        }
-      }
-      // Storey band.
-      if (spec.style !== 'tower') for (let s = sLo; s < sHi; s++) this.putP(plane, s, -1, jf - 1, spec.trim, inset);
-    }
-    // Pilasters between window bays on commercial and hall facades.
-    if (!rear && (spec.style === 'commercial' || spec.style === 'hall')) {
-      const top = crownStart < this.jR ? crownStart : this.jR - 4;
-      for (let b = 0; b <= bays; b++) {
-        const s = first + b * spec.pitch - Math.ceil((spec.pitch - spec.windowW) / 2) - 1;
-        if (s < 0 || s + 1 >= len) continue;
-        for (let j = this.slabTops[0]; j < top; j++) {
-          this.putP(plane, s, -1, j, spec.trim === VoxelMat.WoodTrim ? spec.facade : spec.trim);
-          this.putP(plane, s + 1, -1, j, spec.trim === VoxelMat.WoodTrim ? spec.facade : spec.trim);
-        }
-      }
-    }
-  }
-
-  /** Ground-floor shopfronts: bulkhead, warm-lit display glass, transom, blank sign band, awnings, doors. */
-  buildStorefront(windowStarts: number[], jf: number): void {
-    const { spec } = this;
-    const awning = spec.awning ?? VoxelMat.PlasterTerracotta;
-    windowStarts.forEach((s0, idx) => {
-      const sL = s0 - 1;
-      const sR = s0 + spec.windowW + 1;
-      const lit = this.hash(s0, 0, jf, 11) < 0.7;
-      const door = idx % 3 === 1;
-      for (let s = sL; s < sR; s++) {
-        for (let j = jf; j < jf + 21; j++) {
-          const rel = j - jf;
-          let outer: number = AIR;
-          let inner: number = AIR;
-          if (rel < 3) {
-            outer = door && s >= s0 && s < s0 + 3 ? AIR : spec.trim;
-            inner = door && s >= s0 && s < s0 + 3 ? AIR : VoxelMat.WoodPlank;
-          } else if (rel < 16) {
-            const mullion = (s - sL) % 4 === 0;
-            if (door && s >= s0 && s < s0 + 3) inner = rel < 14 ? (rel > 8 ? VoxelMat.GlassWarmLit : VoxelMat.WoodPlank) : spec.trim;
-            else inner = mullion ? VoxelMat.MetalGunmetal : lit ? VoxelMat.GlassWarmLit : VoxelMat.GlassDark;
-          } else if (rel === 16) {
-            outer = spec.trim;
-            inner = spec.trim;
-          } else if (rel < 19) {
-            inner = lit ? VoxelMat.GlassWarmLit : VoxelMat.GlassDark;
-          } else {
-            outer = this.facadeAt(s, 0, j);
-            inner = VoxelMat.PlasterCream;
-          }
-          this.put(s, 0, j, outer);
-          this.put(s, 1, j, inner);
-          if (rel < 19 && (inner === AIR || door)) this.put(s, 2, j, AIR);
-        }
-        // Awning sloping down and out, striped, with a valance.
-        for (let d = 1; d <= 6; d++) {
-          const row = jf + 20 - Math.floor((d - 1) / 2);
-          const stripe = ((s - sL) >> 1) % 2 === 0 ? awning : VoxelMat.PlasterCream;
-          this.put(s, -d, row, stripe);
-          // Share a full face at each fold, rather than just a diagonal edge.
-          if (d > 1 && d % 2 === 1) this.put(s, -d, row + 1, stripe);
-          if (d === 6) this.put(s, -d, row - 1, stripe);
-        }
-      }
-    });
-    // Ground storey cornice band above the awnings.
-    for (let s = 0; s < this.W; s++) {
-      this.put(s, -1, jf + 21, spec.trim);
-      this.put(s, 0, jf + 21, spec.trim);
-    }
-  }
-
-  /** Cornice, frieze, brackets and parapet along the top of a facade plane. */
-  buildRoofline(plane: Plane, crownInset: number, plain = false): void {
-    const { spec, jR } = this;
-    const len = this.planeLength(plane);
-    const inset = crownInset;
-    const sLo = crownInset;
-    const sHi = len - crownInset;
-    const parapet = plain ? 2 : spec.cornice === 'heavy' ? 4 : 2;
-    for (let s = sLo; s < sHi; s++) {
-      for (let j = jR; j < jR + parapet; j++) {
-        this.putP(plane, s, 0, j, this.facadeAt(s, plane, j), inset);
-        if (this.twoLayer) this.putP(plane, s, 1, j, VoxelMat.PlasterCream, inset);
-      }
-      if (plain) continue;
-      if (spec.cornice === 'heavy') {
-        for (let j = jR - 4; j < jR - 2; j++) this.putP(plane, s, 0, j, spec.trim, inset);
-        if ((s & 1) === 0) this.putP(plane, s, -1, jR - 2, spec.trim, inset);
-        if ((s - sLo) % 4 === 2) {
-          for (let j = jR - 2; j <= jR; j++) this.putP(plane, s, -1, j, spec.trim, inset);
-          for (let j = jR - 1; j <= jR; j++) this.putP(plane, s, -2, j, spec.trim, inset);
-          this.putP(plane, s, -3, jR, spec.trim, inset);
-        }
-        for (let d = -4; d <= 0; d++) {
-          this.putP(plane, s, d, jR + 1, spec.trim, inset);
-          this.putP(plane, s, d, jR + 2, spec.trim, inset);
-        }
-        for (let d = -3; d <= 0; d++) this.putP(plane, s, d, jR + 3, spec.trim, inset);
-      } else {
-        for (let d = -1; d <= 0; d++) this.putP(plane, s, d, jR + parapet - 1, spec.trim, inset);
-      }
-    }
-  }
-
-  /** Flat roof deck with mechanical boxes / water tanks. */
-  buildRoofDeck(crownInset: number): void {
-    const { spec, jR } = this;
-    const i0 = crownInset + 1;
-    const u1 = this.W - crownInset - 1;
-    const a1 = this.D - crownInset - 1;
-    for (let a = i0; a < a1; a++) for (let u = i0; u < u1; u++) this.put(u, a, jR - 1, VoxelMat.RoofSlate);
-    if (spec.style === 'commercial' || spec.style === 'hall') this.buildRoofTankAndSkylights(i0, u1, a1);
-    const boxes = spec.style === 'tower' ? 2 : 1;
-    for (let b = 0; b < boxes; b++) {
-      const bu = i0 + 3 + Math.floor(this.hash(b, 1, 1, 21) * Math.max(1, u1 - i0 - 14));
-      const ba = i0 + 3 + Math.floor(this.hash(b, 2, 2, 23) * Math.max(1, a1 - i0 - 14));
-      const h = spec.style === 'tower' ? 12 : 7;
-      for (let u = bu; u < Math.min(u1 - 1, bu + 9); u++)
-        for (let a = ba; a < Math.min(a1 - 1, ba + 9); a++)
-          for (let j = jR; j < jR + h; j++) {
-            const vent = j === jR + h - 1 && ((u + a) & 1) === 0;
-            this.put(u, a, j, vent ? VoxelMat.MetalGunmetal : spec.style === 'tower' ? VoxelMat.MetalGunmetal : VoxelMat.WoodPlank);
-          }
-    }
-  }
-
-  /** Timber water tank on a steel stand plus a row of skylights (commercial roofs). */
-  buildRoofTankAndSkylights(i0: number, u1: number, a1: number): void {
-    const { jR } = this;
-    const cu = i0 + 8 + Math.floor(this.hash(3, 3, 3, 29) * Math.max(1, u1 - i0 - 16));
-    const ca = a1 - 10;
-    const r = 6;
-    for (const [du, da] of [
-      [-4, -4],
-      [3, -4],
-      [-4, 3],
-      [3, 3],
-    ])
-      for (let j = jR; j < jR + 6; j++) this.put(cu + du, ca + da, j, VoxelMat.MetalGunmetal);
-    for (let a = ca - r; a <= ca + r; a++)
-      for (let u = cu - r; u <= cu + r; u++) {
-        const d = Math.hypot(u + 0.5 - cu, a + 0.5 - ca);
-        if (d > r) continue;
-        this.put(u, a, jR + 6, VoxelMat.WoodPlank);
-        for (let j = jR + 7; j < jR + 16; j++) if (d > r - 1) this.put(u, a, j, (j - jR) % 4 === 0 ? VoxelMat.MetalGunmetal : VoxelMat.WoodPlank);
-        for (let h = 0; h < 4; h++) if (d <= r - 0.5 - h * 1.6) this.put(u, a, jR + 16 + h, VoxelMat.RoofSlate);
-      }
-    for (let u = i0 + 4; u < u1 - 4; u += 7)
-      for (let du = 0; du < 4; du++)
-        for (let a = i0 + 4; a < i0 + 10; a++) {
-          const edge = du === 0 || du === 3 || a === i0 + 4 || a === i0 + 9;
-          this.put(u + du, a, jR, VoxelMat.WoodPlank);
-          this.put(u + du, a, jR + 1, edge ? VoxelMat.WoodPlank : VoxelMat.GlassDark);
-        }
-  }
-
-  /** Edwardian stacked square bays (flats) from the second storey to the roof. */
-  buildStackedBays(): void {
-    const { spec } = this;
-    const bw = 15;
-    const P = 3;
-    const starts: number[] = [];
-    for (let s = 6; s + bw < this.W - 4; s += bw + 9) starts.push(s);
-    for (const b0 of starts) {
-      for (let n = 1; n < spec.storeys; n++) {
-        const jf = this.slabTops[n];
-        const h = this.storeyHeight(n);
-        const jb = jf + 3;
-        const wh = h - 7;
-        for (let j = jf - 2; j < jf + h - 2; j++) {
-          const winRow = j >= jb && j < jb + wh;
-          for (let d = 1; d <= P; d++)
-            for (let s = b0; s < b0 + bw; s++) {
-              const side = s === b0 || s === b0 + bw - 1;
-              const front = d === P;
-              if (!(side || front)) {
-                this.put(s, -d, j, j === jf - 1 ? VoxelMat.WoodPlank : AIR);
-                continue;
-              }
-              let m: number = this.facadeAt(s, -d, j);
-              if (j === jf - 2 || j === jf - 1 || j === jb - 1 || j === jb + wh) m = spec.trim;
-              if (winRow) {
-                const post = side && (d === P || d === 1);
-                const frontPost = front && ((s - b0) % 5 === 0 || s === b0 + bw - 1);
-                if (post || frontPost) m = spec.trim;
-                else m = this.hash(s, n, b0, 27) < spec.litFraction ? VoxelMat.GlassWarmLit : spec.glass;
-              }
-              this.put(s, -d, j, m);
+/** Recessed, divided lights between regularly spaced masonry piers. */
+export function masonry(b:CityBuilder,lot:Parcel,wall:number,finish:number) {
+  const {x,z,east,south,base,roof,floors,purpose}=lot;
+  for(const parallel of [false,true]){
+    const start=parallel?z:x, end=parallel?south:east;
+    const count=Math.max(2,Math.floor((end-start)/3));
+    for(const side of [-1,1]){
+      const edge=parallel?(side===1?east:x):(side===1?south:z);
+      const face=(a:number,y:number,d:number,c:number,top:number,f:number,m:number)=>{
+        const lo=edge+(side===1?d:-f),hi=edge+(side===1?f:-d);
+        if(parallel) b.box(lo,y,a,hi,top,c,m);
+        else b.box(a,y,lo,c,top,hi,m);
+      };
+      face(start,base,-.4,end,roof,0,wall);
+      for(let level=0;level<floors;level++) {
+        const y=base+level*4;
+        const shop=level===0 && purpose==='shop';
+        face(start,y+3.4,-.4,end,y+3.8,.2,finish);
+        for(let i=0;i<count;i++){
+          const center=snap(start+(i+.5)*(end-start)/count), half=snap((end-start)/count*.5-.6);
+          const entry=level===0 && i===Math.floor(count/2);
+          if(entry){
+            face(center-1.2,y,-.6,center+1.2,y+2.8,.2,air);
+            const outer=parallel?edge:center;
+            for(let step=0;step<Math.round(5*(base-street(outer)));step++){
+              face(center-1.2,y-.4-step*.2,step*.4,center+1.2,y-.2*step,step*.4+.4,stone);
             }
-          if (winRow) for (let s = b0 + 1; s < b0 + bw - 1; s++) for (let a = 0; a < 2; a++) this.put(s, a, j, AIR);
+          } else {
+            const sill=y+(shop?.4:1);
+            face(center-half,sill,-.4,center+half,y+3,0,air);
+            face(center-half,sill,-.4,center+half,y+3,-.2,(level+i)%3===0?warm:glass);
+            face(center-.2,sill,-.4,center,y+3,0,finish);
+            face(center-half,y+2.4,-.4,center+half,y+2.6,0,finish);
+            face(center-half-.2,sill-.2,-.2,center+half+.2,sill,.2,trim);
+            face(center-half-.2,y+3,-.2,center+half+.2,y+3.2,.2,finish);
+          }
+          if(shop && !parallel && side===1){
+            const color=lot.id%2?red:mint;
+            for(let step=0;step<4;step++) face(center-half-.4,y+3.2-step*.2,step*.4,center+half+.4,y+3.4-step*.2,step*.4+.4,color);
+            for(let stripe=center-half-.4;stripe<center+half+.4;stripe+=.4) face(stripe,y+2.4,1.4,stripe+.2,y+2.8,1.6,cream);
+          }
         }
       }
-      // Bay cornice cap.
-      for (let d = 0; d <= P + 1; d++) for (let s = b0 - 1; s <= b0 + bw; s++) this.put(s, -d, this.jR - 2, spec.trim);
+      face(start,roof-.2,-.4,end,roof+.2,.4,finish);
+      face(start,roof+.2,-.4,end,roof+.6,0,wall);
+      face(start,roof+.6,-.4,end,roof+.8,.2,trim);
     }
   }
+}
 
-  info(): VictorianHouseInfo {
-    const { spec, frontI, dir, D } = this;
-    const iFar = frontI + dir * (D - 1);
-    const xMin = Math.min(frontI, iFar);
-    const xMax = Math.max(frontI, iFar) + 1;
-    const toX = (i: number): number => -96 + i * 0.2;
-    const floors = [...new Set(this.builtSlabs)].sort((p, q) => p - q);
-    return {
-      id: this.salt,
-      style: 'commercial',
-      street: spec.street,
-      min: [mm(toX(xMin)), mm(lowerY(this.gMin)), mm(spec.zMin)],
-      max: [mm(toX(xMax)), mm(lowerY(this.topJ)), mm(spec.zMax)],
-      facadeNormal: [-dir, 0, 0],
-      exposedSideNormal: spec.exposedLow ? [0, 0, -1] : spec.exposedHigh ? [0, 0, 1] : undefined,
-      floorTopY: floors.map((j) => mm(lowerY(j))),
-      storeyHeightM: mm(spec.upperStoreyCells * 0.2),
-      plaster: spec.facade,
-      trim: spec.trim,
-    };
+export function block(b:CityBuilder,lot:Parcel) {
+  const {x,z,east,south,id,base,floors,roof,purpose}=lot;
+  const market=purpose==='shop', cafe=market||purpose==='bakery';
+  const wall=market?[clay,cream,terracotta,ochre][id%4]:[brick,clay,brick,slate][id%4];
+  const finish=market?red:purpose==='fish'?mint:walnut;
+  const wide=east-x>10,deep=south-z>=10;
+  for(let level=0;level<=floors;level++) b.floor(lot,level,level===floors?concrete:oak);
+  masonry(b,lot,wall,finish);
+  for(let level=0;level<floors;level++){
+    const y=base+level*4;
+    if(deep) b.stairs(x+.8,y,z+1.8,market?steel:oak);
+    if(market && level>0){
+      const end=east+.8;
+      b.box(east,y-.2,z+.4,end+.8,y,z+6.6,iron);
+      b.railing(end+.8,z+.4,end+.8,z+6.6,y,steel);
+      b.box(east-.6,y,z+1,east+.2,y+2.6,z+2.8,air);
+      for(let step=0;step<20;step++){
+        const top=y-step*.2;
+        b.box(east,top-.4,z+2+step*.4,east+1.4,top,z+2.4+step*.4,steel);
+      }
+      b.beam([end+.6,y+1,z+2],[end+.6,y-3,z+10],.2,iron);
+    }
+    if(cafe && level===0) {
+      const counter=deep?south-3:z+1.6;
+      b.box(x+.6,y,counter,x+4.6,y+1,counter+.8,walnut);
+      b.box(x+.4,y+1,counter-.2,x+4.8,y+1.2,counter+1,stone);
+      for(let i=1;i<4;i++) {
+        b.post(x+i,y+1.2,counter+.4,y+1.6,.6,oak);
+        b.post(x+i,y+1.6,counter+.4,y+1.8,.4,cream);
+      }
+      table(b,east-2.6,y,south-3,2.4,false);
+      if(wide&&deep) table(b,east-3,y,z+3,3,false);
+    } else if(market){
+      rug(b,east-5,y,south-5,4,3,red);
+      lounge(b,east-4.6,y,south-4,slate);
+      if(wide) table(b,east-3,y,z+3);
+    } else if(purpose==='loft' || purpose==='gallery') {
+      if(wide) {
+        table(b,east-3,y,z+3.2,3,true,true);
+        b.box(east-5.4,y,z+6,east-.4,y+3.6,z+6.2,cream);
+        b.box(east-4.8,y+1.2,z+5.8,east-1,y+2.8,z+6,stone);
+      }
+      if(south-z>10) lounge(b,x+1,y,south-4,[mint,slate,terracotta][id%3]);
+      if(east-x>=10 && south-z>=14) table(b,east-3,y,south-5,3);
+    } else {
+      for(let i=x+1;i<east-2;i+=4) crate(b,i,y,south-3);
+      if(wide) table(b,east-3.6,y,z+2.8,3.2,false);
+    }
+    for(let i=x+5.6;i<east-2;i+=5.6) {
+      b.box(i,y+3.4,z,i+.4,y+3.8,south,walnut);
+      for(let j=z+4;j<south-3;j+=6) b.post(i+.2,y,j,y+3.6,.4,iron);
+    }
   }
+  if(purpose==='fish'||purpose==='sail') {
+    for(let line=x;line<east;line+=1.6) b.box(line,roof,z,line+1.4,roof+.2,south,mint);
+  }
+  b.box(east-3,roof,z+1,east-1,roof+1,z+2.6,slate);
+  for(let i=0;i<4;i++) b.box(east-2.8+i*.4,roof+1,z+1.2,east-2.6+i*.4,roof+1.2,z+2.4,iron);
+}
+
+export function tank(b:CityBuilder) {
+  for(const x of [30,34]) for(const z of [49,53]){
+    b.post(x,18.2,z,21,.4,walnut);
+    b.beam([x,18.4,z],[64-x,20.6,z],.2,oak);
+    b.beam([x,18.4,z],[x,20.6,102-z],.2,oak);
+  }
+  b.box(29.6,20.8,48.6,34.4,21,53.4,walnut);
+  for(let i=-11;i<11;i++) for(let j=-11;j<11;j++) {
+    const radius=Math.hypot(i+.5,j+.5);
+    if(radius>11) continue;
+    const a=32+i*.2,c=51+j*.2;
+    if(radius>=9){
+      b.box(a,21,c,a+.2,24,c+.2,(i+j)%3?oak:walnut);
+      for(const y of [21.2,22.6,23.8]) b.box(a,y,c,a+.2,y+.2,c+.2,iron);
+    }
+    const y=snap(24.2-radius*.02);
+    b.box(a,y-.4,c,a+.2,y,c+.2,tile);
+  }
+}
+
+export function lanterns(b:CityBuilder,x:number,z:number,east:number,south:number,y:number) {
+  const count=Math.max(2,Math.round(Math.hypot(east-x,south-z)/2.4));
+  let previous:[number,number,number]=[x,y,z];
+  for(let i=1;i<=count;i++){
+    const t=i/count, a=x+t*(east-x),c=z+t*(south-z),h=y-.8*Math.sin(t*Math.PI);
+    b.beam(previous,[a,h,c],.2,iron);
+    previous=[a,h,c];
+    if(i===count) continue;
+    b.post(a,h-1.4,c,h,.2,brass);
+    b.post(a,h-1.2,c,h-.2,.6,red);
+    b.post(a,h-1,c,h-.4,.8,red);
+    b.post(a,h-1.2,c,h-1,.4,light);
+    b.post(a,h-1.6,c,h-1.2,.2,red);
+  }
+}
+
+export function gate(b:CityBuilder,lot:Parcel) {
+  b.floor(lot,0,stone);
+  for(const [a,c,e,d] of [[80,24,112,28],[80,42,112,46],[80,28,86,42],[106,28,112,42],[100,38,106,42]]){
+    for(const y of [9.2,13.2]) {
+      b.box(a,y-.4,c,e,y,d,walnut);
+      b.box(a,y-.6,c,e,y-.4,d,red);
+    }
+    for(let i=a+.4;i<e;i+=3.8) for(const j of [c+.4,d-.4]){
+      b.post(i,5.2,j,13.2,.6,red);
+      for(const y of [8.2,12.2]) {
+        b.post(i,y,j,y+.4,1,brass);
+        b.post(i,y+.4,j,y+.6,1.6,mint);
+      }
+    }
+    // Kicked corners, jade tile courses and a raised, brass-capped ridge.
+    const horizontal=e-a>d-c;
+    for(let i=-4;i<Math.round((e-a)*5)+4;i++) for(let j=-4;j<Math.round((d-c)*5)+4;j++){
+      const h=horizontal?j:i, width=(horizontal?d-c:e-a)*5;
+      const along=horizontal?i:j, run=(horizontal?e-a:d-c)*5;
+      const ridge=1-Math.abs(h+.5-width/2)/(width/2+4);
+      const kick=Math.max(0,5-Math.min(along,run-along))**2*.012;
+      const top=snap(Math.min(16.2,13.6+ridge*(horizontal?1.6:1.2)+kick));
+      b.box(a+i*.2,top-.4,c+j*.2,a+i*.2+.2,top,c+j*.2+.2,ridge>.94?brass:along%5===0?slate:mint);
+    }
+  }
+  for(const side of [80,111.6]){
+    for(const z of [24,40]) b.box(side,5.2,z,side+.4,12.8,z+6,cream);
+    b.box(side,9.2,30,side+.4,12.8,40,cream);
+    for(let z=30;z<40;z+=2) b.box(side,10,z,side+.4,12,z+1.4,warm);
+  }
+  for(const end of [24,45.6]) {
+    b.box(80,5.2,end,112,12.8,end+.4,cream);
+    for(let i=81;i<=109;i+=4){
+      b.box(i,10,end,i+2,12,end+.4,warm);
+      b.box(i+.8,10,end,i+1,12,end+.4,red);
+      if(i!==93&&i!==97) b.box(i,6.2,end,i+2,8,end+.4,smoked);
+    }
+    b.arch(96,5.2,end+.2,3,2.2,false,.8,red);
+  }
+  for(const x of [80,108]) b.stairs(x+.4,5.2,34,oak);
+  for(const z of [28,42]){
+    b.railing(86,z,106,z,9.2,red);
+    lanterns(b,80,z,112,z,9);
+    for(const x of [89,102]) table(b,x,5.2,z===28?26:44,3.2,false);
+  }
+  for(const x of [86,106]) b.railing(x,28,x,42,9.2,red);
+  for(const x of [100,106]) for(const z of [38,42]) b.post(x,5.2,z,9.2,.6,red);
+  b.box(100,5.2,40,105,6.2,41.2,walnut);
+  b.box(99.8,6.2,39.8,105.2,6.4,41.4,stone);
+  for(const x of [101,102,103,104]) b.post(x,6.4,40.4,6.8,.6,oak);
+  for(const z of [14,20,34,39]) lanterns(b,z<28?145:148,z,z<28?150:152,z,12);
+  for(const z of [16,22,34,40]) lanterns(b,161,z,167,z,11);
+  for(const x of [137,144,170,176,182]) lanterns(b,x,27.6,x,32.4,11);
 }
