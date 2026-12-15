@@ -121,7 +121,13 @@ async function boot() {
       timings.length = 0;
       const info = (await shot.prepare(renderer)) ?? {};
       await renderer.finishMeshing();
-      if ('blastTimings' in info) Object.assign(info, { blastGpu: measurements(renderer.stats().framesSubmitted - (info.blastTimings as { blasts: number }).blasts) });
+      if ('blastTimings' in info) {
+        const start = renderer.stats().framesSubmitted - (info.blastTimings as { blasts: number }).blasts;
+        Object.assign(info, { blastGpu: {
+          ...measurements(start),
+          frameMs: timings.filter((sample) => !sample.isolated && sample.frame >= start).map((sample) => sample.elapsedMs),
+        } });
+      }
       renderer.resetTemporal();
       return { info, settleFrames: shot.settleFrames ?? 96 };
     },

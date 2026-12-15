@@ -808,6 +808,8 @@ fn vsClearSun(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 @vertex
 fn vsDepthWorld(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4<f32> {
   let packed = unpackFace(vi, inst);
+  // Retired face locations referenced by the previous draw are empty.
+  if ((packed.y & 63u) == 0u) { return vec4<f32>(2.0, 2.0, 2.0, 1.0); }
   let c = vec3<f32>(f32(packed.x & 1023u), f32((packed.x >> 10u) & 511u), f32((packed.x >> 19u) & 1023u));
   let wp = ORIGIN + c * VOXEL + vec3<f32>(0.0, f32(bitcast<i32>(packed.y) >> 20u) * 0.001, 0.0);
   return frame.viewProj * vec4<f32>(wp, 1.0);

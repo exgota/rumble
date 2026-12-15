@@ -426,6 +426,7 @@ export class RumbleV4Renderer {
     if (!this.world) return { chunks: 0, meshMs: 0, occupancyMs: 0 };
     const dirty = this.world.takeDirtyChunks();
     if (dirty.length === 0) return { chunks: 0, meshMs: 0, occupancyMs: 0 };
+    this.resolution.worldChanged(this.frameIndex);
     const start = performance.now();
     this.scheduler!.enqueue(dirty, this.camPos);
     const meshMs = performance.now() - start;

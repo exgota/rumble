@@ -22,6 +22,9 @@ export class ResolutionController {
   private previousFrame = -1;
   private settleUntil = 4;
   private samples = 0;
+  private recentCost = 0;
+  private editingUntil = -1;
+  private lastAdjustment = -1;
 
   constructor(
     readonly settings: QualitySettings,
@@ -36,6 +39,27 @@ export class ResolutionController {
     this.scale = fixedScale !== undefined && !enabled ? clamp(requested, 0.4, 1) : clamp(requested, settings.minScale, settings.maxScale);
   }
 
+  /** A structural change invalidates cached shadows and lighting. Reserve room
+   * for the rebuild before it reaches the asynchronous timestamp readback. */
+  worldChanged(frame: number): void {
+    if (!this.enabled) return;
+    const newBurst = frame > this.editingUntil;
+    this.editingUntil = frame + 24;
+    if (newBurst && this.recentCost * this.scale ** 2 > this.targetMs * 0.74) this.adjust(-0.05, frame);
+  }
+
+  private adjust(delta: number, frame: number): void {
+    if (this.lastAdjustment === frame) return;
+    const scale = clamp(this.scale * (1.0 + delta), this.settings.minScale, this.settings.maxScale);
+    if (Math.abs(scale - this.scale) < 0.002) { this.integral = 0; return; }
+    this.scale = scale;
+    this.changes++;
+    this.lastAdjustment = frame;
+    this.settleUntil = frame + 2;
+    this.movingAverage = 0;
+    this.samples = 0;
+  }
+
   observe(sample: GpuTiming, submitted: number): void {
     if (!this.enabled || sample.isolated || sample.frame <= this.previousFrame || sample.frame < this.settleUntil) return;
     this.previousFrame = sample.frame;
@@ -43,24 +67,27 @@ export class ResolutionController {
     if (!Number.isFinite(ms) || ms <= 0) return;
     const next = Math.min(ms, this.targetMs * 2.0);
     this.movingAverage = this.movingAverage ? this.movingAverage * 0.74 + next * 0.26 : next;
-    const error = 0.92 - this.movingAverage / this.targetMs;
+    // A brief cheap view should not consume all the headroom needed when
+    // turning back into the street. Track a decaying cost per unit image area.
+    const spare = this.movingAverage < this.targetMs * 0.64;
+    this.recentCost = Math.max(this.recentCost * (spare ? 0.975 : 0.997), this.movingAverage / (this.scale * this.scale));
+    const editing = sample.frame <= this.editingUntil;
+    const protectedMs = Math.max(this.movingAverage, this.recentCost * this.scale * this.scale * 0.90);
+    const error = (editing ? 0.82 : 0.88) - protectedMs / this.targetMs;
     if (Math.abs(error) < 0.055) {
       this.samples = 0;
       this.integral *= 0.72;
       this.previousError = error;
       return;
     }
-    if (++this.samples < (error < 0 ? 4 : 10)) return;
-    this.samples = 0;
+    if (error * this.previousError < 0) this.samples = 0;
     const derivative = error - this.previousError;
     this.previousError = error;
+    if (editing && error > 0) { this.samples = 0; return; }
+    if (++this.samples < (error < 0 ? 3 : spare ? 14 : 24)) return;
+    this.samples = 0;
     this.integral = clamp(this.integral + error, -0.25, 0.25);
-    const delta = clamp(0.34 * error + 0.08 * this.integral + 0.05 * derivative, -0.05, 0.05);
-    const scale = clamp(this.scale * (1.0 + delta), this.settings.minScale, this.settings.maxScale);
-    if (Math.abs(scale - this.scale) < 0.002) { this.integral = 0; return; }
-    this.scale = scale;
-    this.changes++;
-    this.settleUntil = submitted + 2;
-    this.movingAverage = 0;
+    const delta = clamp(0.34 * error + 0.08 * this.integral + 0.05 * derivative, -0.05, spare ? 0.05 : 0.035);
+    this.adjust(delta, submitted);
   }
 }

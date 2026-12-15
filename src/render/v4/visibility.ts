@@ -210,6 +210,7 @@ export class WorldGeometry {
   private readonly rows = new Uint32Array(CHUNK_COUNT * CHUNK_WORDS);
   private readonly allocations = new Map<number, Allocation>();
   private readonly free = new Map<number, number[]>();
+  private emptyFaces = new Uint32Array(0);
   private next = 0;
   private vertexCapacity = 0;
   private indexCapacity = 0;
@@ -239,7 +240,6 @@ export class WorldGeometry {
     this.hierarchy?.destroy();
     this.hierarchy = this.device.createBuffer({ size: Math.ceil(depth.width / 32) * Math.ceil(depth.height / 32) * 17 * 4, usage: GPUBufferUsage.STORAGE });
     this.bindings = undefined;
-    this.validOccluders = false;
   }
 
   private writeRecord(id: number, allocation: Allocation, words: Uint32Array): void {
@@ -252,6 +252,7 @@ export class WorldGeometry {
   }
 
   private rebuild(meshes: Pick<WorldMeshCache, 'chunkMeshes' | 'totalQuads'>): void {
+    this.validOccluders = false;
     this.indices?.destroy();
     this.vertices?.destroy();
     this.allocations.clear();
@@ -282,13 +283,17 @@ export class WorldGeometry {
   }
 
   upload(meshes: WorldMeshCache, dirty?: number[]): void {
-    this.validOccluders = false;
     if (!dirty || !this.vertices || meshes.totalQuads > this.indexCapacity) return this.rebuild(meshes);
     const queue = this.device.queue;
     for (const id of dirty) {
       const words = meshes.chunkMeshes.get(id);
       let allocation = this.allocations.get(id);
       if (allocation && allocation.capacity && (!words || words.length > allocation.capacity * WORDS_PER_QUAD)) {
+        // The previous draw still indexes these slots until we cull again.
+        // Retired slots must never occlude newly exposed geometry.
+        const length = allocation.capacity * PACKED_WORDS;
+        if (this.emptyFaces.length < length) this.emptyFaces = new Uint32Array(length);
+        queue.writeBuffer(this.vertices, allocation.first * QUAD_BYTES, this.emptyFaces, 0, length);
         let list = this.free.get(allocation.capacity);
         if (!list) this.free.set(allocation.capacity, list = []);
         list.push(allocation.first);
@@ -308,7 +313,8 @@ export class WorldGeometry {
       }
       if (!allocation) continue;
       if (words) {
-        const packed = new Uint32Array(words.length / WORDS_PER_QUAD * PACKED_WORDS);
+        // Also clear the unused tail of a shrinking chunk in the same upload.
+        const packed = new Uint32Array(allocation.capacity * PACKED_WORDS);
         packFaces(words, packed, 0);
         queue.writeBuffer(this.vertices, allocation.first * QUAD_BYTES, packed);
         this.writeRecord(id, allocation, words);
