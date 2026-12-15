@@ -11,9 +11,11 @@
  * Carving updates only the touched chunks (typically < 0.3 ms for a rocket crater) and records the
  * exact slot / table ranges the GPU backends must re-upload.
  */
-import { CHUNK_COUNT, CHUNK_DIM, CHUNK_VOLUME, type VoxelWorld } from './world';
+import { CHUNK_COUNT, CHUNK_DIM, CHUNKS_X, CHUNKS_Y, CHUNKS_Z, CHUNK_VOLUME, chunkIndexOf, type VoxelWorld } from './world';
 import { MATERIAL_TABLE_SIZE, VOXEL_MATERIAL_MASK, materialSpec } from './materials';
 
+export const COLUMN_COUNT = CHUNKS_X * CHUNKS_Z;
+const REGION_COLUMNS = CHUNKS_X / 4;
 export const SLOT_MASK_OFFSET = 0;
 export const SLOT_BITS_OFFSET = 2;
 export const SLOT_ALBEDO_OFFSET = 130;
@@ -60,6 +62,16 @@ export interface OccupancyUpdateStats {
 }
 
 export class VoxelOccupancyGrid {
+  /** Per XZ chunk column: maximum roof heights of the four forward quadrants
+   * (two packed pairs), this column's ceiling and the 8-bit vertical region mask.
+   * An upward ray must clear its entire quadrant, not just the current column. */
+  readonly skyline = new Uint32Array(COLUMN_COUNT * 4);
+  private readonly ceilings = new Uint16Array(CHUNK_COUNT);
+  private readonly regionPopulation = new Uint8Array(CHUNK_COUNT / 64);
+  private readonly changedColumns = new Set<number>();
+  private readonly changedRegions = new Set<number>();
+  private readonly quadrant = new Uint16Array(COLUMN_COUNT);
+
   readonly table = new Uint32Array(CHUNK_COUNT);
   readonly chunkAlbedo = new Uint32Array(CHUNK_COUNT);
   pool: Uint32Array;
@@ -83,7 +95,7 @@ export class VoxelOccupancyGrid {
   }
 
   get byteSize(): number {
-    return this.pool.byteLength + this.table.byteLength + this.chunkAlbedo.byteLength;
+    return this.pool.byteLength + this.table.byteLength + this.chunkAlbedo.byteLength + this.skyline.byteLength;
   }
 
   private allocateSlot(): number {
@@ -104,6 +116,63 @@ export class VoxelOccupancyGrid {
     if (index > this.tableMax) this.tableMax = index;
   }
 
+  private updateCeiling(index: number, localTop: number): void {
+    const x = index % CHUNKS_X;
+    const y = Math.floor(index / CHUNKS_X) % CHUNKS_Y;
+    const z = Math.floor(index / (CHUNKS_X * CHUNKS_Y));
+    const top = localTop === 0 ? 0 : y * CHUNK_DIM + localTop;
+    const old = this.ceilings[index];
+    if (top === old) return;
+    this.ceilings[index] = top;
+    this.changedColumns.add(x + z * CHUNKS_X);
+    if (!old || !top) {
+      const region = ((z >> 2) * REGION_COLUMNS + (x >> 2)) * 8 + (y >> 2);
+      this.regionPopulation[region] += top ? 1 : -1;
+      this.changedRegions.add(region >> 3);
+    }
+  }
+
+  private rebuildSkyline(): void {
+    for (const region of this.changedRegions) {
+      const x = (region % REGION_COLUMNS) * 4;
+      const z = Math.floor(region / REGION_COLUMNS) * 4;
+      let mask = 0;
+      for (let y = 0; y < 8; y++) if (this.regionPopulation[region * 8 + y]) mask |= 1 << y;
+      for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
+        this.skyline[(x + a + (z + b) * CHUNKS_X) * 4 + 3] = mask;
+      }
+    }
+    this.changedRegions.clear();
+    let changed = false;
+    for (const column of this.changedColumns) {
+      let top = 0;
+      for (let y = CHUNKS_Y - 1; y >= 0 && top === 0; y--) {
+        top = this.ceilings[chunkIndexOf(column % CHUNKS_X, y, Math.floor(column / CHUNKS_X))];
+      }
+      if (top !== this.skyline[column * 4 + 2]) {
+        this.skyline[column * 4 + 2] = top;
+        changed = true;
+      }
+    }
+    this.changedColumns.clear();
+    if (!changed) return;
+    // Two-dimensional suffix maxima. Each sweep reads only completed neighbours.
+    for (const dz of [1, -1]) for (const dx of [1, -1]) {
+      for (let z = dz > 0 ? CHUNKS_Z - 1 : 0; z >= 0 && z < CHUNKS_Z; z -= dz) {
+        for (let x = dx > 0 ? CHUNKS_X - 1 : 0; x >= 0 && x < CHUNKS_X; x -= dx) {
+          const column = x + z * CHUNKS_X;
+          const top = Math.max(this.skyline[column * 4 + 2],
+            x + dx >= 0 && x + dx < CHUNKS_X ? this.quadrant[column + dx] : 0,
+            z + dz >= 0 && z + dz < CHUNKS_Z ? this.quadrant[column + dz * CHUNKS_X] : 0);
+          this.quadrant[column] = top;
+          const offset = column * 4 + (dz < 0 ? 1 : 0);
+          if (dx > 0) this.skyline[offset] = top;
+          else this.skyline[offset] |= top << 16;
+        }
+      }
+    }
+  }
+
   /** Rebuild occupancy + albedo for the listed chunks. */
   updateChunks(world: VoxelWorld, chunkIndices: Iterable<number>): OccupancyUpdateStats {
     const t0 = performance.now();
@@ -120,6 +189,7 @@ export class VoxelOccupancyGrid {
       if (!chunk || chunk.solidCount === 0) {
         if (existing !== 0) {
           this.freeSlots.push(existing - 1);
+          this.updateCeiling(ci, 0);
           this.table[ci] = 0;
           this.chunkAlbedo[ci] = 0;
           this.markTable(ci);
@@ -141,11 +211,13 @@ export class VoxelOccupancyGrid {
       cnt.fill(0);
       emax.fill(0);
       const voxels = chunk.voxels;
+      let top = 0;
       let maskLo = 0;
       let maskHi = 0;
       for (let li = 0; li < CHUNK_VOLUME; li++) {
         const v = voxels[li];
         if (v === 0) continue;
+        top = Math.max(top, ((li >> 4) & 15) + 1);
         const m = v & VOXEL_MATERIAL_MASK;
         const sb = LUT_SB[li];
         pool[base + LUT_WORD[li]] |= LUT_BIT[li];
@@ -159,6 +231,7 @@ export class VoxelOccupancyGrid {
         cnt[sb]++;
         if (MAT_E[m] > emax[sb]) emax[sb] = MAT_E[m];
       }
+      this.updateCeiling(ci, top);
       pool[base + SLOT_MASK_OFFSET] = maskLo >>> 0;
       pool[base + SLOT_MASK_OFFSET + 1] = maskHi >>> 0;
       let tr = 0, tg = 0, tb = 0, tn = 0, te = 0;
@@ -179,13 +252,14 @@ export class VoxelOccupancyGrid {
       this.markTable(ci);
       this.dirtySlots.add(slot);
     }
+    this.rebuildSkyline();
     this.lastUpdate = { chunks: count, ms: performance.now() - t0 };
     return this.lastUpdate;
   }
 
   buildAll(world: VoxelWorld): OccupancyUpdateStats {
     const all: number[] = [];
-    for (let i = 0; i < world.chunks.length; i++) if (world.chunks[i]) all.push(i);
+    for (let i = 0; i < world.chunks.length; i++) if (world.chunks[i] || this.table[i]) all.push(i);
     return this.updateChunks(world, all);
   }
 

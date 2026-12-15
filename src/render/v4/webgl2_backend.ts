@@ -66,6 +66,7 @@ const SAMPLER_UNITS: Record<string, number> = {
   uReflPrev: 11,
   uDistPrev: 12,
   uShadowMap: 13,
+  uSkyline: 14,
   uSource: 14,
   uBloom: 15,
 };
@@ -153,6 +154,7 @@ export class WebGl2Backend implements RenderBackend {
   private readonly emptyVao: WebGLVertexArrayObject;
   private readonly regionMeshes = new Map<number, MeshBuffer>();
   private readonly entityMeshes = new Map<number, MeshBuffer>();
+  private readonly skylineTexture: WebGLTexture;
   private readonly chunkTableTexture: WebGLTexture;
   private readonly subBrickTexture: WebGLTexture;
   private readonly subBrickMirror = new Uint8Array(SUB_BRICKS_X * SUB_BRICKS_Y * SUB_BRICKS_Z);
@@ -250,6 +252,7 @@ export class WebGl2Backend implements RenderBackend {
     gl.bindVertexArray(null);
 
     // Occupancy textures.
+    this.skylineTexture = this.texture2d(gl.RGBA32UI, CHUNKS_X, CHUNKS_Z, gl.NEAREST);
     this.chunkTableTexture = gl.createTexture()!;
     this.bindScratch(gl.TEXTURE_3D, this.chunkTableTexture);
     gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R32UI, CHUNKS_X, CHUNKS_Y, CHUNKS_Z);
@@ -570,6 +573,8 @@ export class WebGl2Backend implements RenderBackend {
 
   uploadOccupancy(grid: VoxelOccupancyGrid, uploads: OccupancyUploads): void {
     const gl = this.gl;
+    this.bindScratch(gl.TEXTURE_2D, this.skylineTexture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, CHUNKS_X, CHUNKS_Z, gl.RGBA_INTEGER, gl.UNSIGNED_INT, grid.skyline, 0);
     const rowsNeeded = Math.max(1, Math.ceil(grid.capacity / POOL_SLOTS_PER_ROW));
     if (uploads.poolReallocated || rowsNeeded > this.poolRows) {
       gl.deleteTexture(this.poolTexture);
@@ -781,6 +786,7 @@ export class WebGl2Backend implements RenderBackend {
       gl.bufferSubData(gl.ARRAY_BUFFER, 0, s.debris, 0, debrisCount * DEBRIS_FLOATS);
     }
     // Persistent scene textures on their fixed units.
+    this.bindTexture(SAMPLER_UNITS.uSkyline, gl.TEXTURE_2D, this.skylineTexture);
     this.bindTexture(SAMPLER_UNITS.uChunkTable, gl.TEXTURE_3D, this.chunkTableTexture);
     this.bindTexture(SAMPLER_UNITS.uSubBricks, gl.TEXTURE_3D, this.subBrickTexture);
     this.bindTexture(SAMPLER_UNITS.uPool, gl.TEXTURE_2D, this.poolTexture);
@@ -890,6 +896,7 @@ export class WebGl2Backend implements RenderBackend {
     // ---- half-res GI + reflections with temporal accumulation ----
     if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
     beginPass('indirect');
+    this.bindTexture(SAMPLER_UNITS.uShadowMap, gl.TEXTURE_2D, this.shadowMap);
     this.bindTexture(SAMPLER_UNITS.uGiPrev, gl.TEXTURE_2D, t.gi[p ^ 1]);
     this.bindTexture(SAMPLER_UNITS.uReflPrev, gl.TEXTURE_2D, t.refl[p ^ 1]);
     this.bindTexture(SAMPLER_UNITS.uDistPrev, gl.TEXTURE_2D, t.dist[p ^ 1]);
@@ -987,7 +994,7 @@ export class WebGl2Backend implements RenderBackend {
     this.regionMeshes.clear();
     this.entityMeshes.clear();
     for (const program of Object.values(this.programs)) gl.deleteProgram(program.program);
-    for (const texture of [this.chunkTableTexture, this.subBrickTexture, this.poolTexture, this.entityTexture, this.heapTexture, this.shadowMap]) gl.deleteTexture(texture);
+    for (const texture of [this.skylineTexture, this.chunkTableTexture, this.subBrickTexture, this.poolTexture, this.entityTexture, this.heapTexture, this.shadowMap]) gl.deleteTexture(texture);
     gl.deleteFramebuffer(this.shadowFbo);
     for (const buffer of [this.frameUbo, this.paletteUbo, this.indexBuffer, this.debrisBuffer, this.wireBuffer]) if (buffer) gl.deleteBuffer(buffer);
     for (const vao of [this.voxelVao, this.debrisVao, this.wireVao, this.emptyVao]) gl.deleteVertexArray(vao);

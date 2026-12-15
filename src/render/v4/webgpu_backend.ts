@@ -6,7 +6,7 @@
  */
 import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT } from '../../voxel/world';
-import { SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
+import { COLUMN_COUNT, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
 import { WORDS_PER_QUAD } from '../../voxel/mesher';
 import { DEBRIS_FLOATS, ENTITY_FLOATS, type FrameSubmission, type RenderBackend } from './backend';
 import { FRAME_FLOATS, MAX_DEBRIS, MAX_ENTITIES, SHADOW_MAP_SIZE } from './shader_constants';
@@ -48,6 +48,7 @@ export class WebGpuBackend implements RenderBackend {
   private targets!: Targets;
   private frameBuffer: GPUBuffer;
   private paletteBuffer: GPUBuffer;
+  private skylineBuffer: GPUBuffer;
   private chunkTableBuffer: GPUBuffer;
   private poolBuffer: GPUBuffer;
   private poolCapacityWords = 0;
@@ -125,6 +126,7 @@ export class WebGpuBackend implements RenderBackend {
     const d = device;
     this.frameBuffer = d.createBuffer({ size: Math.ceil((FRAME_FLOATS * 4) / 16) * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.paletteBuffer = d.createBuffer({ size: 192 * 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.skylineBuffer = d.createBuffer({ size: COLUMN_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.chunkTableBuffer = d.createBuffer({ size: CHUNK_COUNT * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.poolBuffer = d.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.entityTableBuffer = d.createBuffer({ size: MAX_ENTITIES * ENTITY_FLOATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -161,7 +163,7 @@ export class WebGpuBackend implements RenderBackend {
       ],
     });
     this.bgl.g1 = d.createBindGroupLayout({
-      entries: [0, 1, 2, 3].map((binding) => ({ binding, visibility: VFC, buffer: { type: 'read-only-storage' as const } })),
+      entries: [0, 1, 2, 3, 4].map((binding) => ({ binding, visibility: VFC, buffer: { type: 'read-only-storage' as const } })),
     });
     this.bgl.debris = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }] });
     const tex = (binding: number, sampleType: GPUTextureSampleType = 'unfilterable-float'): GPUBindGroupLayoutEntry => ({
@@ -176,7 +178,8 @@ export class WebGpuBackend implements RenderBackend {
     });
     this.bgl.direct = d.createBindGroupLayout({ entries: [tex(0, 'depth'), tex(1), store(2, 'r32float')] });
     this.bgl.indirect = d.createBindGroupLayout({
-      entries: [tex(0, 'depth'), tex(1), tex(2), tex(3), tex(4), tex(5), tex(6), store(7, 'rgba16float'), store(8, 'rgba16float'), store(9, 'r32float')],
+      entries: [tex(0, 'depth'), tex(1), tex(2), tex(3), tex(4), tex(5), tex(6), store(7, 'rgba16float'), store(8, 'rgba16float'), store(9, 'r32float'),
+        tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }],
     });
     this.bgl.composite = d.createBindGroupLayout({
       entries: [
@@ -291,6 +294,7 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 1, resource: { buffer: this.poolBuffer } },
         { binding: 2, resource: { buffer: this.entityTableBuffer } },
         { binding: 3, resource: { buffer: this.heapBuffer } },
+        { binding: 4, resource: { buffer: this.skylineBuffer } },
       ],
     });
     this.group1Dirty = false;
@@ -350,6 +354,8 @@ export class WebGpuBackend implements RenderBackend {
           { binding: 7, resource: v(t.gi[p]) },
           { binding: 8, resource: v(t.refl[p]) },
           { binding: 9, resource: v(t.dist[p]) },
+          { binding: 10, resource: v(this.shadowMap) },
+          { binding: 11, resource: this.shadowSampler },
         ],
       }),
     ) as [GPUBindGroup, GPUBindGroup];
@@ -430,6 +436,7 @@ export class WebGpuBackend implements RenderBackend {
 
   uploadOccupancy(grid: VoxelOccupancyGrid, uploads: OccupancyUploads): void {
     const q = this.device.queue;
+    q.writeBuffer(this.skylineBuffer, 0, src(grid.skyline));
     const neededWords = grid.capacity * SLOT_WORDS;
     if (uploads.poolReallocated || neededWords > this.poolCapacityWords) {
       this.poolBuffer.destroy();

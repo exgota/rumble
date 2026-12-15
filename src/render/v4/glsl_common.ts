@@ -186,6 +186,8 @@ vec3 reconstructNdc(vec2 px, float ndcZ) {
 
 export const GLSL_TRACE = /* glsl */ `
 uniform highp usampler3D uChunkTable;
+uniform highp usampler2D uSkyline;
+uniform highp sampler2DShadow uShadowMap;
 uniform highp sampler3D uSubBricks;
 uniform highp usampler2D uPool;
 uniform highp usampler2D uHeap;
@@ -241,8 +243,13 @@ TraceHit traceGrid(vec3 roW, vec3 rdIn, float tMaxW, int maxIter) {
     vec3 bmin;
     float size;
     if (slot == 0u) {
-      bmin = vec3(c * 16);
-      size = 16.0;
+      uvec4 column = texelFetch(uSkyline, c.xz, 0);
+      uint roofs = pos.z ? column.x : column.y;
+      uint ceiling = pos.x ? (roofs & 65535u) : (roofs >> 16u);
+      if (pos.y && uint(v.y) >= ceiling) break;
+      bool emptyRegion = (column.w & (1u << (uint(c.y) >> 2u))) == 0u;
+      bmin = vec3(emptyRegion ? (c >> 2) * 64 : c * 16);
+      size = emptyRegion ? 64.0 : 16.0;
     } else if (texelFetch(uSubBricks, v >> 2, 0).r < 0.5) {
       bmin = vec3((v >> 2) * 4);
       size = 4.0;
@@ -383,8 +390,15 @@ vec3 hitRadiance(TraceHit h, vec3 ro, vec3 rd, int shadowIter) {
   float ndl = max(dot(h.normal, L), 0.0);
   vec3 direct = vec3(0.0);
   if (ndl > 0.0) {
-    TraceHit s = traceScene(p + h.normal * 0.06, L, 160.0, shadowIter, RAY_SHADOW);
-    if (!s.hit) direct = frame.sunColor.rgb * frame.sunDir.w * ndl;
+    vec4 c = frame.sunViewProj * vec4(p + h.normal * 0.10, 1.0);
+    float lit;
+    if (any(greaterThan(abs(c.xy), vec2(0.999))) || c.z < 0.0 || c.z > 1.0) {
+      TraceHit s = traceScene(p + h.normal * 0.06, L, 160.0, shadowIter, RAY_SHADOW);
+      lit = s.hit ? 0.0 : 1.0;
+    } else {
+      lit = textureLod(uShadowMap, vec3(c.xy * 0.5 + 0.5, c.z - 0.00010), 0.0);
+    }
+    direct = frame.sunColor.rgb * frame.sunDir.w * ndl * lit;
   }
   vec3 skyAmb = mix(frame.ambient.rgb, skyRadiance(vec3(0.0, 1.0, 0.0), false), 0.5 + 0.5 * h.normal.y);
   return h.albedo * (direct + skyAmb * 0.55) + h.albedo * h.emissive * 1.6;

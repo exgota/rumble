@@ -2,9 +2,9 @@
  * WGSL shader suite for the WebGPU path of RumbleV4Renderer.
  *
  *   gbuffer      raster micro-voxel regions / oriented entities / debris / water / wires into MRT
- *   shadowmap    sun-space depth (drives volumetric sun shafts only; surface shadows are ray traced)
+ *   shadowmap    sun-space depth for shafts and bounce lighting
  *   direct       per-pixel ray-traced sun visibility through the occupancy brickmap + entity volumes
- *   indirect     half-res 1-bounce voxel GI (with secondary sun rays at hits = 2nd bounce sky term)
+ *   indirect     half-res 1-bounce voxel GI (with secondary shadow lookups at hits = 2nd bounce sky term)
  *                + ray-traced glossy reflections, temporally accumulated with reprojection
  *   composite    PBR-ish shading, sky + far field, volumetric shafts, blackbody fireballs, haze
  *   bloom/post   bloom, scene-linear grade and hue-preserving display mapping
@@ -58,6 +58,7 @@ const PI: f32 = 3.14159265;
 @group(1) @binding(1) var<storage, read> pool: array<u32>;
 @group(1) @binding(2) var<storage, read> entities: array<Entity>;
 @group(1) @binding(3) var<storage, read> entityVoxels: array<u32>;
+@group(1) @binding(4) var<storage, read> skyline: array<vec4<u32>>;
 `;
 
 const COMMON_FN = /* wgsl */ `
@@ -175,8 +176,13 @@ fn traceGrid(roW: vec3<f32>, rdIn: vec3<f32>, tMaxW: f32, maxIter: i32) -> Trace
     var bmin: vec3<f32>;
     var size: f32;
     if (slot == 0u) {
-      bmin = vec3<f32>(c * 16);
-      size = 16.0;
+      let column = skyline[u32(c.x + c.z * CHUNKS.x)];
+      let roofs = select(column.y, column.x, pos.z);
+      let ceiling = select(roofs >> 16u, roofs & 65535u, pos.x);
+      if (pos.y && u32(v.y) >= ceiling) { break; }
+      let emptyRegion = (column.w & (1u << (u32(c.y) >> 2u))) == 0u;
+      bmin = vec3<f32>(select(c * 16, (c >> vec3<u32>(2u)) * 64, emptyRegion));
+      size = select(16.0, 64.0, emptyRegion);
     } else {
       let base = (slot - 1u) * SLOT_WORDS;
       let l = v & vec3<i32>(15);
@@ -301,7 +307,21 @@ fn sunVisibility(p: vec3<f32>, n: vec3<f32>, offset: f32) -> f32 {
   return select(1.0, 0.0, h.hit);
 }
 
-// Radiance leaving a traced hit toward the ray origin (sun bounce with secondary visibility ray,
+@group(2) @binding(10) var hitShadowMap: texture_depth_2d;
+@group(2) @binding(11) var hitShadowSampler: sampler_comparison;
+
+// Secondary rays see a wide lighting footprint. Use the shadow map inside its
+// frustum and trace only outside. Primary sun visibility remains voxel-exact.
+fn secondaryVisibility(p: vec3<f32>, normal: vec3<f32>) -> f32 {
+  let c = frame.sunViewProj * vec4<f32>(p + normal * 0.10, 1.0);
+  if (any(abs(c.xy) > vec2<f32>(0.999)) || c.z < 0.0 || c.z > 1.0) {
+    let h = traceScene(p + normal * 0.06, frame.sunDir.xyz, 160.0, 192, RAY_SHADOW);
+    return select(1.0, 0.0, h.hit);
+  }
+  return textureSampleCompareLevel(hitShadowMap, hitShadowSampler, c.xy * vec2<f32>(0.5, -0.5) + 0.5, c.z - 0.00010);
+}
+
+// Radiance leaving a traced hit toward the ray origin (sun bounce with secondary visibility,
 // sky fill, warm emissives). This is the 1st bounce; the sky/ground ambient term approximates the 2nd.
 fn hitRadiance(h: TraceHit, ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
   let p = ro + rd * h.t;
@@ -309,8 +329,7 @@ fn hitRadiance(h: TraceHit, ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
   let ndl = max(dot(h.normal, L), 0.0);
   var direct = vec3<f32>(0.0);
   if (ndl > 0.0) {
-    let s = traceScene(p + h.normal * 0.06, L, 160.0, 192, RAY_SHADOW);
-    if (!s.hit) { direct = frame.sunColor.rgb * frame.sunDir.w * ndl; }
+    direct = frame.sunColor.rgb * frame.sunDir.w * ndl * secondaryVisibility(p, h.normal);
   }
   let skyAmb = mix(frame.ambient.rgb, skyRadiance(vec3<f32>(0.0, 1.0, 0.0), false), 0.5 + 0.5 * h.normal.y);
   return h.albedo * (direct + skyAmb * 0.55) + h.albedo * h.emissive * 1.6;
@@ -691,7 +710,7 @@ fn feedbackIrradiance(p: vec3<f32>) -> vec4<f32> {
   return vec4<f32>(g.rgb, 1.0);
 }
 
-// Hit shading with multi-bounce ambient: direct sun (shadow ray) + emission + the previous frame's
+// Hit shading with multi-bounce ambient: direct sun (shadow map) + emission + the previous frame's
 // irradiance at the hit when available (bounce 2+), else the sky-dome approximation.
 fn hitRadianceMultiBounce(h: TraceHit, ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
   let fb = feedbackIrradiance(ro + rd * h.t + h.normal * 0.05);
@@ -701,8 +720,7 @@ fn hitRadianceMultiBounce(h: TraceHit, ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32
   let ndl = max(dot(h.normal, L), 0.0);
   var direct = vec3<f32>(0.0);
   if (ndl > 0.0) {
-    let s = traceScene(p + h.normal * 0.06, L, 160.0, 192, RAY_SHADOW);
-    if (!s.hit) { direct = frame.sunColor.rgb * frame.sunDir.w * ndl; }
+    direct = frame.sunColor.rgb * frame.sunDir.w * ndl * secondaryVisibility(p, h.normal);
   }
   return h.albedo * (direct + fb.rgb) + h.albedo * h.emissive * 1.6;
 }

@@ -849,7 +849,7 @@ export class RumbleV4Renderer {
       solidVoxels: this.world?.solidVoxelCount ?? 0,
       allocatedChunks: this.world?.allocatedChunkCount ?? 0,
       quads: this.meshes.totalQuads,
-      occupancyBytes: this.occupancy.usedSlots * 194 * 4 + this.occupancy.table.byteLength + this.occupancy.chunkAlbedo.byteLength,
+      occupancyBytes: this.occupancy.usedSlots * 194 * 4 + this.occupancy.table.byteLength + this.occupancy.chunkAlbedo.byteLength + this.occupancy.skyline.byteLength,
       occupancySlots: this.occupancy.usedSlots,
       lastChunkRebuildMs: this.statsState.lastChunkRebuildMs,
       lastChunksRebuilt: this.statsState.lastChunksRebuilt,
