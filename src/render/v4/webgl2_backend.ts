@@ -13,6 +13,7 @@
  * available so stored depth equals WebGPU NDC z, otherwise stored depth = 0.5 + 0.5 * ndc z and
  * the shaders convert (see glsl_common.ts).
  */
+import { BIN_DIMENSIONS, BIN_TEXTURE_HEIGHT } from './entity_bins';
 import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT, CHUNKS_X, CHUNKS_Y, CHUNKS_Z } from '../../voxel/world';
 import { SLOT_MASK_OFFSET, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
@@ -67,6 +68,7 @@ const SAMPLER_UNITS: Record<string, number> = {
   uDistPrev: 12,
   uShadowMap: 13,
   uSkyline: 14,
+  uEntityBins: 15,
   uSource: 14,
   uBloom: 15,
 };
@@ -160,6 +162,7 @@ export class WebGl2Backend implements RenderBackend {
   private readonly subBrickMirror = new Uint8Array(SUB_BRICKS_X * SUB_BRICKS_Y * SUB_BRICKS_Z);
   private poolTexture: WebGLTexture;
   private poolRows = 1;
+  private readonly entityBinTexture: WebGLTexture;
   private readonly entityTexture: WebGLTexture;
   private heapTexture: WebGLTexture;
   private heapRows = 1;
@@ -262,6 +265,7 @@ export class WebGl2Backend implements RenderBackend {
     gl.texStorage3D(gl.TEXTURE_3D, 1, gl.R8, SUB_BRICKS_X, SUB_BRICKS_Y, SUB_BRICKS_Z);
     this.nearestClamp(gl.TEXTURE_3D);
     this.poolTexture = this.texture2d(gl.R32UI, POOL_ROW_TEXELS, 1, gl.NEAREST);
+    this.entityBinTexture = this.texture2d(gl.RGBA32UI, BIN_DIMENSIONS[0], BIN_TEXTURE_HEIGHT, gl.NEAREST);
     this.entityTexture = this.texture2d(gl.RGBA32UI, ENTITY_TEXELS, MAX_ENTITIES, gl.NEAREST);
     this.heapTexture = this.texture2d(gl.R32UI, HEAP_TEXTURE_WIDTH, 1, gl.NEAREST);
 
@@ -777,6 +781,8 @@ export class WebGl2Backend implements RenderBackend {
     // ---- per-frame uploads ----
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.frameUbo);
     gl.bufferSubData(gl.UNIFORM_BUFFER, 0, s.frame, 0, FRAME_FLOATS);
+    this.bindScratch(gl.TEXTURE_2D, this.entityBinTexture);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, BIN_DIMENSIONS[0], BIN_TEXTURE_HEIGHT, gl.RGBA_INTEGER, gl.UNSIGNED_INT, s.entityBins, 0);
     const entityRows = Math.max(1, Math.min(MAX_ENTITIES, s.entityCount));
     this.bindScratch(gl.TEXTURE_2D, this.entityTexture);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, ENTITY_TEXELS, entityRows, gl.RGBA_INTEGER, gl.UNSIGNED_INT, new Uint32Array(s.entityTable, 0, entityRows * ENTITY_FLOATS), 0);
@@ -790,6 +796,7 @@ export class WebGl2Backend implements RenderBackend {
     this.bindTexture(SAMPLER_UNITS.uChunkTable, gl.TEXTURE_3D, this.chunkTableTexture);
     this.bindTexture(SAMPLER_UNITS.uSubBricks, gl.TEXTURE_3D, this.subBrickTexture);
     this.bindTexture(SAMPLER_UNITS.uPool, gl.TEXTURE_2D, this.poolTexture);
+    this.bindTexture(SAMPLER_UNITS.uEntityBins, gl.TEXTURE_2D, this.entityBinTexture);
     this.bindTexture(SAMPLER_UNITS.uEntities, gl.TEXTURE_2D, this.entityTexture);
     this.bindTexture(SAMPLER_UNITS.uHeap, gl.TEXTURE_2D, this.heapTexture);
 
@@ -994,7 +1001,7 @@ export class WebGl2Backend implements RenderBackend {
     this.regionMeshes.clear();
     this.entityMeshes.clear();
     for (const program of Object.values(this.programs)) gl.deleteProgram(program.program);
-    for (const texture of [this.skylineTexture, this.chunkTableTexture, this.subBrickTexture, this.poolTexture, this.entityTexture, this.heapTexture, this.shadowMap]) gl.deleteTexture(texture);
+    for (const texture of [this.skylineTexture, this.chunkTableTexture, this.subBrickTexture, this.poolTexture, this.entityBinTexture, this.entityTexture, this.heapTexture, this.shadowMap]) gl.deleteTexture(texture);
     gl.deleteFramebuffer(this.shadowFbo);
     for (const buffer of [this.frameUbo, this.paletteUbo, this.indexBuffer, this.debrisBuffer, this.wireBuffer]) if (buffer) gl.deleteBuffer(buffer);
     for (const vao of [this.voxelVao, this.debrisVao, this.wireVao, this.emptyVao]) gl.deleteVertexArray(vao);

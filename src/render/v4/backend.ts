@@ -11,6 +11,7 @@ export interface FrameSubmission {
   /** Entity table: MAX_ENTITIES * ENTITY_FLOATS (u32 dims written through a Uint32Array view). */
   entityTable: ArrayBuffer;
   entityCount: number;
+  entityBins: Uint32Array;
   /** Raster draws: entity mesh id + its row in the entity table. */
   entityDraws: Array<{ meshId: number; tableIndex: number; castsShadowMap: boolean }>;
   /** Region indices to rasterise in the G-buffer pass (frustum culled). */

@@ -1,4 +1,5 @@
 /** Constants shared by the WGSL and GLSL shader suites and the CPU-side renderer. */
+import { BIN_DIMENSIONS, BIN_SIZE } from './entity_bins';
 import { VOXEL_SIZE_M } from '../../shared/v4_protocol';
 import { CHUNKS_X, CHUNKS_Y, CHUNKS_Z, GRID_X, GRID_Y, GRID_Z, WORLD_ORIGIN } from '../../voxel/world';
 import { SLOT_ALBEDO_OFFSET, SLOT_BITS_OFFSET, SLOT_WORDS } from '../../voxel/occupancy';
@@ -31,6 +32,9 @@ export const SHADER_CONSTANTS = {
   originY: WORLD_ORIGIN[1],
   originZ: WORLD_ORIGIN[2],
   maxEntities: MAX_ENTITIES,
+  regionsX: BIN_DIMENSIONS[0], regionsY: BIN_DIMENSIONS[1], regionsZ: BIN_DIMENSIONS[2],
+  regionCount: BIN_DIMENSIONS[0] * BIN_DIMENSIONS[1] * BIN_DIMENSIONS[2],
+  regionSize: BIN_SIZE,
   maxExplosions: MAX_EXPLOSIONS,
   maxSmokeCarves: 4,
 } as const;
@@ -64,7 +68,9 @@ export const FRAME = {
   ambient: 108, // rgb ground bounce colour, history cap
   camBasis: 112, // forward xyz, tan(fov/2)
   explosions: 116, // MAX_EXPLOSIONS * 2 vec4: (center xyz, radius), (age01, seed, intensity, smoke)
-  smokeCarves: 116 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
+  entityMin: 116 + MAX_EXPLOSIONS * 8, // xyz in region space
+  entityMax: 120 + MAX_EXPLOSIONS * 8,
+  smokeCarves: 124 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
 } as const;
 export const MAX_SMOKE_CARVES = 4;
 export const FRAME_FLOATS = FRAME.smokeCarves + MAX_SMOKE_CARVES * 8;

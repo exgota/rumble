@@ -4,6 +4,7 @@
  * brickmap (sun shadows, 1-bounce GI with secondary sun rays, glossy reflections), temporal
  * accumulation, volumetric composite, bloom and tonemap.
  */
+import { ENTITY_BIN_COUNT } from './entity_bins';
 import { GpuTimings } from './gpu_timing';
 import { CHUNK_COUNT } from '../../voxel/world';
 import { COLUMN_COUNT, SLOT_WORDS, type OccupancyUploads, type VoxelOccupancyGrid } from '../../voxel/occupancy';
@@ -52,6 +53,7 @@ export class WebGpuBackend implements RenderBackend {
   private chunkTableBuffer: GPUBuffer;
   private poolBuffer: GPUBuffer;
   private poolCapacityWords = 0;
+  private entityBinBuffer: GPUBuffer;
   private entityTableBuffer: GPUBuffer;
   private heapBuffer: GPUBuffer;
   private heapCapacityBytes = 0;
@@ -129,6 +131,7 @@ export class WebGpuBackend implements RenderBackend {
     this.skylineBuffer = d.createBuffer({ size: COLUMN_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.chunkTableBuffer = d.createBuffer({ size: CHUNK_COUNT * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.poolBuffer = d.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    this.entityBinBuffer = d.createBuffer({ size: ENTITY_BIN_COUNT * 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.entityTableBuffer = d.createBuffer({ size: MAX_ENTITIES * ENTITY_FLOATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.heapBuffer = d.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.debrisBuffer = d.createBuffer({ size: MAX_DEBRIS * DEBRIS_FLOATS * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -163,7 +166,7 @@ export class WebGpuBackend implements RenderBackend {
       ],
     });
     this.bgl.g1 = d.createBindGroupLayout({
-      entries: [0, 1, 2, 3, 4].map((binding) => ({ binding, visibility: VFC, buffer: { type: 'read-only-storage' as const } })),
+      entries: [0, 1, 2, 3, 4, 5].map((binding) => ({ binding, visibility: VFC, buffer: { type: 'read-only-storage' as const } })),
     });
     this.bgl.debris = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } }] });
     const tex = (binding: number, sampleType: GPUTextureSampleType = 'unfilterable-float'): GPUBindGroupLayoutEntry => ({
@@ -295,6 +298,7 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 2, resource: { buffer: this.entityTableBuffer } },
         { binding: 3, resource: { buffer: this.heapBuffer } },
         { binding: 4, resource: { buffer: this.skylineBuffer } },
+        { binding: 5, resource: { buffer: this.entityBinBuffer } },
       ],
     });
     this.group1Dirty = false;
@@ -498,6 +502,7 @@ export class WebGpuBackend implements RenderBackend {
     const t = this.targets;
     this.ensureGroup1();
     d.queue.writeBuffer(this.frameBuffer, 0, src(s.frame));
+    d.queue.writeBuffer(this.entityBinBuffer, 0, src(s.entityBins));
     d.queue.writeBuffer(this.entityTableBuffer, 0, src(s.entityTable), 0, Math.max(1, s.entityCount) * ENTITY_FLOATS * 4);
     if (s.debrisCount > 0) d.queue.writeBuffer(this.debrisBuffer, 0, src(s.debris), 0, s.debrisCount * DEBRIS_FLOATS);
     let enc = d.createCommandEncoder({ label: 'rumble-v4-frame' });

@@ -31,6 +31,8 @@ struct Frame {
   ambient: vec4<f32>,
   camBasis: vec4<f32>,
   explosions: array<vec4<f32>, ${C.maxExplosions * 2}>,
+  entityMin: vec4<f32>,
+  entityMax: vec4<f32>,
   smokeCarves: array<vec4<f32>, ${C.maxSmokeCarves * 2}>,
 };
 
@@ -59,6 +61,7 @@ const PI: f32 = 3.14159265;
 @group(1) @binding(2) var<storage, read> entities: array<Entity>;
 @group(1) @binding(3) var<storage, read> entityVoxels: array<u32>;
 @group(1) @binding(4) var<storage, read> skyline: array<vec4<u32>>;
+@group(1) @binding(5) var<storage, read> entityBins: array<vec4<u32>>;
 `;
 
 const COMMON_FN = /* wgsl */ `
@@ -283,18 +286,50 @@ fn traceEntity(e: Entity, roW: vec3<f32>, rdW: vec3<f32>, tMaxW: f32) -> TraceHi
 const RAY_SHADOW: u32 = 1u;
 const RAY_SECONDARY: u32 = 2u;
 
+// Walk just the ray segment inside the dynamic scene. Keeping this walk separate
+// lets static skyline exits remain valid even for entities flying above the roofs.
+fn candidateEntities(ro: vec3<f32>, rd: vec3<f32>, distanceM: f32) -> vec3<u32> {
+  var mask = entityBins[${C.regionCount}].xyz;
+  if (any(frame.entityMin.xyz > frame.entityMax.xyz)) { return mask; }
+  let size = ${f(C.regionSize)};
+  let origin = (ro - ORIGIN) / size;
+  let direction = select(rd, vec3<f32>(1e-7), abs(rd) < vec3<f32>(1e-7));
+  let inv = 1.0 / direction;
+  let a = (frame.entityMin.xyz - origin) * inv;
+  let b = (frame.entityMax.xyz - origin) * inv;
+  let lo = min(a, b); let hi = max(a, b);
+  let t0 = max(0.0, max(lo.x, max(lo.y, lo.z)));
+  let t1 = min(distanceM / size, min(hi.x, min(hi.y, hi.z)));
+  if (t0 >= t1) { return mask; }
+  let bounds = vec3<i32>(${C.regionsX}, ${C.regionsY}, ${C.regionsZ});
+  var cell = clamp(vec3<i32>(floor(origin + direction * t0)), vec3<i32>(0), bounds - 1);
+  let step = vec3<i32>(sign(direction));
+  var next = (vec3<f32>(cell) + max(sign(direction), vec3<f32>(0.0)) - origin) * inv;
+  for (var i = 0; i < ${C.regionsX + C.regionsY + C.regionsZ}; i++) {
+    mask |= entityBins[u32(cell.x + bounds.x * (cell.y + bounds.y * cell.z))].xyz;
+    let axis = select(select(2, 1, next.y < next.z), 0, next.x < min(next.y, next.z));
+    if (next[axis] >= t1) { break; }
+    cell[axis] += step[axis];
+    if (cell[axis] < 0 || cell[axis] >= bounds[axis]) { break; }
+    next[axis] += abs(inv[axis]);
+  }
+  return mask;
+}
+
 fn traceScene(ro: vec3<f32>, rd: vec3<f32>, tMax: f32, maxIter: i32, kind: u32) -> TraceHit {
   var best = traceGrid(ro, rd, tMax, maxIter);
   if (kind == RAY_SHADOW && best.hit) { return best; }
-  let count = u32(frame.frameInfo.y);
-  for (var i = 0u; i < count; i++) {
-    let e = entities[i];
-    let flags = u32(e.aabbMin.w);
-    if ((flags & 1u) == 0u || (flags & 6u) != 0u) { continue; }
-    let h = traceEntity(e, ro, rd, best.t);
-    if (h.hit && h.t < best.t) {
-      best = h;
-      if (kind == RAY_SHADOW) { return best; }
+  let candidates = candidateEntities(ro, rd, best.t);
+  for (var word = 0u; word < 3u; word++) {
+    var bits = candidates[word];
+    while (bits != 0u) {
+      let i = word * 32u + countTrailingZeros(bits);
+      bits &= bits - 1u;
+      let h = traceEntity(entities[i], ro, rd, best.t);
+      if (h.hit && h.t < best.t) {
+        best = h;
+        if (kind == RAY_SHADOW) { return best; }
+      }
     }
   }
   return best;

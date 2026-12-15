@@ -47,6 +47,7 @@ import {
   type Mat4,
 } from './math';
 import { VFX_GLOW_COLORS, weatherAt, type WeatherState } from './weather';
+import { EntityBins } from './entity_bins';
 import type { GpuTiming } from './gpu_timing';
 import { WebGpuBackend } from './webgpu_backend';
 import { WebGl2Backend } from './webgl2_backend';
@@ -163,6 +164,7 @@ export class RumbleV4Renderer {
   private readonly explosions: ExplosionInstance[] = [];
   private readonly smokeCarves: Array<{ a: Vec3; b: Vec3; radius: number; strength: number }> = [];
   private readonly frame = new Float32Array(FRAME_FLOATS);
+  private readonly bins = new EntityBins();
   private readonly entityTable = new ArrayBuffer(MAX_ENTITIES * ENTITY_FLOATS * 4);
   private readonly debrisData = new Float32Array(MAX_DEBRIS * DEBRIS_FLOATS);
   private weather: WeatherState = weatherAt(0.85);
@@ -732,6 +734,7 @@ export class RumbleV4Renderer {
     this.backend.resize(width, height);
     const { viewProj } = this.buildFrame(width, height);
     // Entities -> table
+    this.bins.clear();
     const f32 = new Float32Array(this.entityTable);
     const u32 = new Uint32Array(this.entityTable);
     const draws: FrameSubmission['entityDraws'] = [];
@@ -777,10 +780,13 @@ export class RumbleV4Renderer {
       }
       f32.set([...min, e.flags], base + 36);
       f32.set([...max, e.volume.voxelSizeM], base + 40);
+      if ((e.flags & ENTITY_FLAG_CASTS) !== 0) this.bins.insert(row, min, max);
       draws.push({ meshId: e.meshId, tableIndex: row, castsShadowMap: (e.flags & ENTITY_FLAG_CASTS) !== 0 });
       row++;
     }
     this.frame[FRAME.frameInfo + 1] = row;
+    this.frame.set(this.bins.minimum, FRAME.entityMin);
+    this.frame.set(this.bins.maximum, FRAME.entityMax);
     if (this.heapDirtyEnd > 0 || this.heapReallocated) {
       this.backend.uploadEntityHeap(this.heap, this.heapDirtyStart === Infinity ? 0 : this.heapDirtyStart, this.heapDirtyEnd, this.heapReallocated);
       this.heapDirtyStart = Number.POSITIVE_INFINITY;
@@ -812,6 +818,7 @@ export class RumbleV4Renderer {
       frameIndex: this.frameIndex,
       entityTable: this.entityTable,
       entityCount: row,
+      entityBins: this.bins.masks,
       entityDraws: draws,
       visibleRegions: visible,
       shadowRegions,

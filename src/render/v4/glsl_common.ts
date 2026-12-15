@@ -62,6 +62,8 @@ layout(std140) uniform FrameBlock {
   vec4 ambient;
   vec4 camBasis;
   vec4 explosions[${C.maxExplosions * 2}];
+  vec4 entityMin;
+  vec4 entityMax;
   vec4 smokeCarves[${C.maxSmokeCarves * 2}];
 } frame;
 
@@ -187,6 +189,7 @@ vec3 reconstructNdc(vec2 px, float ndcZ) {
 export const GLSL_TRACE = /* glsl */ `
 uniform highp usampler3D uChunkTable;
 uniform highp usampler2D uSkyline;
+uniform highp usampler2D uEntityBins;
 uniform highp sampler2DShadow uShadowMap;
 uniform highp sampler3D uSubBricks;
 uniform highp usampler2D uPool;
@@ -359,17 +362,50 @@ TraceHit traceEntity(int row, vec3 roW, vec3 rdW, float tMaxW) {
 const uint RAY_SHADOW = 1u;
 const uint RAY_SECONDARY = 2u;
 
+uvec3 candidateEntities(vec3 ro, vec3 rd, float distanceM) {
+  uvec3 mask = texelFetch(uEntityBins, ivec2(0, ${C.regionsY * C.regionsZ}), 0).xyz;
+  if (any(greaterThan(frame.entityMin.xyz, frame.entityMax.xyz))) return mask;
+  float size = ${f(C.regionSize)};
+  vec3 origin = (ro - ORIGIN) / size;
+  vec3 direction = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
+  vec3 inv = 1.0 / direction;
+  vec3 a = (frame.entityMin.xyz - origin) * inv;
+  vec3 b = (frame.entityMax.xyz - origin) * inv;
+  vec3 lo = min(a, b), hi = max(a, b);
+  float t0 = max(0.0, max(lo.x, max(lo.y, lo.z)));
+  float t1 = min(distanceM / size, min(hi.x, min(hi.y, hi.z)));
+  if (t0 >= t1) return mask;
+  ivec3 bounds = ivec3(${C.regionsX}, ${C.regionsY}, ${C.regionsZ});
+  ivec3 cell = clamp(ivec3(floor(origin + direction * t0)), ivec3(0), bounds - 1);
+  ivec3 stride = ivec3(sign(direction));
+  vec3 edge = (vec3(cell) + max(sign(direction), vec3(0.0)) - origin) * inv;
+  for (int i = 0; i < ${C.regionsX + C.regionsY + C.regionsZ}; i++) {
+    mask |= texelFetch(uEntityBins, ivec2(cell.x, cell.y + bounds.y * cell.z), 0).xyz;
+    int axis = edge.x < min(edge.y, edge.z) ? 0 : (edge.y < edge.z ? 1 : 2);
+    if (edge[axis] >= t1) break;
+    cell[axis] += stride[axis];
+    if (cell[axis] < 0 || cell[axis] >= bounds[axis]) break;
+    edge[axis] += abs(inv[axis]);
+  }
+  return mask;
+}
+
 TraceHit traceScene(vec3 ro, vec3 rd, float tMax, int maxIter, uint kind) {
   TraceHit best = traceGrid(ro, rd, tMax, maxIter);
   if (kind == RAY_SHADOW && best.hit) return best;
-  int count = int(frame.frameInfo.y);
-  for (int i = 0; i < count; i++) {
-    uint flags = uint(entityVec(i, 9).w);
-    if ((flags & 1u) == 0u || (flags & 6u) != 0u) continue;
-    TraceHit h = traceEntity(i, ro, rd, best.t);
-    if (h.hit && h.t < best.t) {
-      best = h;
-      if (kind == RAY_SHADOW) return best;
+  uvec3 candidates = candidateEntities(ro, rd, best.t);
+  for (int word = 0; word < 3; word++) {
+    uint bits = candidates[word];
+    while (bits != 0u) {
+      // ES 3.00 lacks findLSB. A single set bit is exactly representable in f32.
+      uint bit = bits & (~bits + 1u);
+      int i = word * 32 + int(floatBitsToUint(float(bit)) >> 23u) - 127;
+      bits &= bits - 1u;
+      TraceHit h = traceEntity(i, ro, rd, best.t);
+      if (h.hit && h.t < best.t) {
+        best = h;
+        if (kind == RAY_SHADOW) return best;
+      }
     }
   }
   return best;
