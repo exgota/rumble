@@ -11,7 +11,10 @@
  * The body is a signed-region solid: smooth monotone side-profile curves along Z, a superelliptic
  * plan outline (blunt rounded nose, squarer tail), lateral crown and tumblehome in each section.
  * The solid is hollowed to a 2-voxel skin, materials are assigned from an estimated surface normal
- * plus body-line rules, then wheels, hubs and a minimal cabin interior are added.
+ * plus body-line rules, and the skin is then worked in relief: door shut lines, recessed lamp
+ * channels, intake slats, diffuser fins, a sill ledge and fender cameras. The 2.5 cm build adds
+ * what 5 cm cells are too coarse for: black gaskets around recessed side glass, arch lips, hatch
+ * shut lines, roof channels, rounded tyre shoulders and dished wheel faces.
  *
  * Local axes: +X right, +Y up, +Z forward (nose). Grid z = 0 is the rear bumper face.
  */
@@ -36,6 +39,11 @@ const FLARE_HALF_WIDTH = CYBERCAB_WIDTH_M / 2;
 const ARCH_RADIUS = 0.405;
 const ARCH_INNER_X = 0.4;
 const TYRE_INNER_X = 0.625;
+/** Voxels below this edge length carry the fine detail passes. */
+const FINE_VOXEL_M = 0.04;
+/** Wheel face radii: aero disc, then the bright rim lip (fine build), then tyre to the wheel radius. */
+const DISC_RADIUS = 0.225;
+const RIM_RADIUS = 0.255;
 
 /** Roof / hood centreline height (z from rear face, metres). */
 const TOP = new MonotoneCubicProfile([
@@ -182,11 +190,11 @@ export function buildCybercabVolume(voxelSize = CYBERCAB_VOXEL_SIZE_M): Cybercab
   const GRID_X = Math.round(CYBERCAB_WIDTH_M / S);
   const GRID_Y = Math.round(CYBERCAB_HEIGHT_M / S);
   const GRID_Z = Math.round(L / S);
-  const X0 = -(GRID_X * S) / 2;
   const index = (i: number, j: number, k: number) => i + GRID_X * (j + GRID_Y * k);
   const n = GRID_X * GRID_Y * GRID_Z;
   const solid = new Uint8Array(n);
-  const cx = (i: number): number => X0 + (i + 0.5) * S;
+  // Cell centres negate exactly, so boundary tests resolve identically on both sides.
+  const cx = (i: number): number => (i + 0.5 - GRID_X / 2) * S;
   const cy = (j: number): number => (j + 0.5) * S;
   const cz = (k: number): number => (k + 0.5) * S;
 
@@ -244,17 +252,8 @@ export function buildCybercabVolume(voxelSize = CYBERCAB_VOXEL_SIZE_M): Cybercab
         data[id] = classifySkin(cx(i), cy(j), cz(k), nx, ny, nz, S);
       }
 
-  // 4. Door seams: one-voxel grooves in the outer skin layer (single long door per side).
-  for (let k = 0; k < GRID_Z; k++)
-    for (let j = 0; j < GRID_Y; j++)
-      for (let i = 0; i < GRID_X; i++) {
-        const id = index(i, j, k);
-        if (!data[id]) continue;
-        const x = cx(i), y = cy(j), z = cz(k);
-        const outward = x > 0 ? 1 : -1;
-        if (at(solid, i + outward, j, k)) continue; // only the outermost lateral layer
-        if (isDoorSeam(y, z, S)) data[id] = 0;
-      }
+  // 4. Relief on the outer skin: gaskets, recessed glass, shut lines, lamp channels and trim.
+  sculptExteriorRelief(volume, solid);
 
   // 5. Cabin interior: floor pan, dash and two forward-facing seats (hidden until carved).
   for (let k = 0; k < GRID_Z; k++)
@@ -271,7 +270,7 @@ export function buildCybercabVolume(voxelSize = CYBERCAB_VOXEL_SIZE_M): Cybercab
         if (m) data[id] = m;
       }
 
-  // 6. Wheels: black tyres, champagne-gold aero disc covers, gunmetal hubs and axle stubs.
+  // 6. Wheels: black tyres, an aero disc with six dark slots, a hub cap and the axle stub.
   const r = CYBERCAB_WHEEL_RADIUS_M;
   for (const axleZ of [CYBERCAB_REAR_AXLE_Z_M, CYBERCAB_FRONT_AXLE_Z_M])
     for (let k = 0; k < GRID_Z; k++)
@@ -281,26 +280,179 @@ export function buildCybercabVolume(voxelSize = CYBERCAB_VOXEL_SIZE_M): Cybercab
           const d = Math.hypot(y - r, z - axleZ);
           if (ax < ARCH_INNER_X || d > r) continue;
           const id = index(i, j, k);
-          const outerColumn = ax > FLARE_HALF_WIDTH - S;
           let m = 0;
-          if (ax >= TYRE_INNER_X) {
-            if (outerColumn) {
-              if (d < 0.065) m = VoxelMat.MetalGunmetal;
-              else if (d < 0.235) {
-                const spoke = Math.cos(8 * Math.atan2(y - r, z - axleZ) + d * 3.0);
-                m = spoke > 0.15 ? VoxelMat.CybercabGold : VoxelMat.MetalGunmetal;
-              } else if (d < 0.265) m = VoxelMat.MetalGunmetal;
-              else if (d < r - 0.02) m = VoxelMat.DummyBlack;
-            } else if (ax >= TYRE_INNER_X + S || d < r - 0.01) {
-              m = d < 0.27 && ax > FLARE_HALF_WIDTH - 2 * S ? VoxelMat.MetalGunmetal : VoxelMat.DummyBlack;
-            }
-          } else if (d < 0.09) {
-            m = VoxelMat.MetalGunmetal; // hub carrier / axle stub ties the wheel to the body
-          }
+          if (ax >= TYRE_INNER_X) m = wheelMaterial(ax, d, Math.atan2(y - r, z - axleZ), S);
+          else if (d < 0.09) m = VoxelMat.MetalGunmetal; // hub carrier / axle stub ties the wheel to the body
           if (m) data[id] = m;
         }
 
   return { volume, pivot: [GRID_X / 2, 0, GRID_Z / 2] };
+}
+
+/** Tyre, rim and disc of one wheel. `depth` counts voxel columns inward from the outer face. */
+function wheelMaterial(ax: number, d: number, angle: number, S: number): number {
+  const r = CYBERCAB_WHEEL_RADIUS_M;
+  const depth = Math.floor((FLARE_HALF_WIDTH - ax) / S);
+  const hub = d < 0.075 ? (d < 0.035 ? VoxelMat.CybercabGold : VoxelMat.MetalGunmetal) : 0;
+  const slot = d > 0.11 && d < 0.205 && Math.cos(6 * angle) > 0.7;
+  if (S >= FINE_VOXEL_M) {
+    if (d > DISC_RADIUS) return VoxelMat.DummyBlack;
+    if (depth > 0) return VoxelMat.MetalGunmetal;
+    return hub || (slot ? VoxelMat.MetalGunmetal : VoxelMat.CybercabGold);
+  }
+  if (d > RIM_RADIUS) {
+    if (depth === 0 && d > r - 0.03) return 0; // rounded shoulder
+    return VoxelMat.DummyBlack;
+  }
+  if (depth === 0) return d > DISC_RADIUS ? VoxelMat.CybercabGold : hub; // rim lip proud of a dished disc
+  if (slot) return depth === 1 ? 0 : VoxelMat.MetalGunmetal;
+  return depth === 1 ? VoxelMat.CybercabGold : VoxelMat.DummyBlack;
+}
+
+/**
+ * Relief passes over the classified skin. `solid` is the un-hollowed body mask; air connected to the
+ * grid boundary is "outside", which keeps every pass off the cabin's inner faces.
+ */
+function sculptExteriorRelief(volume: VoxelVolume, solid: Uint8Array): void {
+  const { sx, sy, sz, data } = volume;
+  const S = volume.voxelSizeM;
+  const fine = S < FINE_VOXEL_M;
+  const at = (i: number, j: number, k: number): number => i + sx * (j + sy * k);
+  const inGrid = (i: number, j: number, k: number): boolean => i >= 0 && j >= 0 && k >= 0 && i < sx && j < sy && k < sz;
+  const cx = (i: number): number => (i + 0.5 - sx / 2) * S;
+  const cy = (j: number): number => (j + 0.5) * S;
+  const cz = (k: number): number => (k + 0.5) * S;
+  const column = (x: number): number => Math.floor((x + (sx * S) / 2) / S);
+  const row = (metres: number): number => Math.floor(metres / S);
+  const faces = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] as const;
+
+  const outside = new Uint8Array(data.length);
+  const queue: number[] = [];
+  const visit = (i: number, j: number, k: number): void => {
+    const id = at(i, j, k);
+    if (solid[id] || outside[id]) return;
+    outside[id] = 1;
+    queue.push(i, j, k);
+  };
+  for (let k = 0; k < sz; k++)
+    for (let j = 0; j < sy; j++)
+      for (let i = 0; i < sx; i++) if (i === 0 || j === 0 || k === 0 || i === sx - 1 || j === sy - 1 || k === sz - 1) visit(i, j, k);
+  while (queue.length) {
+    const k = queue.pop()!, j = queue.pop()!, i = queue.pop()!;
+    for (const [di, dj, dk] of faces) if (inGrid(i + di, j + dj, k + dk)) visit(i + di, j + dj, k + dk);
+  }
+  const exposed = (i: number, j: number, k: number): boolean =>
+    faces.some(([di, dj, dk]) => !inGrid(i + di, j + dj, k + dk) || outside[at(i + di, j + dj, k + dk)] === 1);
+
+  // Black gaskets: exposed glass that touches exposed paint. A 5 cm gasket breaks into dashes, so
+  // the coarse build keeps glass running straight to the paint.
+  if (fine) {
+    const gaskets: number[] = [];
+    for (let k = 0; k < sz; k++)
+      for (let j = 0; j < sy; j++)
+        for (let i = 0; i < sx; i++) {
+          if (data[at(i, j, k)] !== VoxelMat.CybercabGlass || cy(j) < BELT.at(cz(k)) - 0.02 || !exposed(i, j, k)) continue;
+          let touchesPaint = false;
+          for (let dk = -1; dk <= 1; dk++)
+            for (let dj = -1; dj <= 1; dj++)
+              for (let di = -1; di <= 1; di++)
+                if (inGrid(i + di, j + dj, k + dk) && data[at(i + di, j + dj, k + dk)] === VoxelMat.CybercabGold && exposed(i + di, j + dj, k + dk))
+                  touchesPaint = true;
+          if (touchesPaint) gaskets.push(at(i, j, k));
+        }
+    for (const id of gaskets) data[id] = VoxelMat.DummyBlack;
+  }
+
+  /** First solid voxel met when walking in from the grid face along one axis, or -1. */
+  const firstAlong = (length: number, fromHigh: boolean, idAt: (t: number) => number): number => {
+    for (let n = 0; n < length; n++) {
+      const t = fromHigh ? length - 1 - n : n;
+      if (data[idAt(t)]) return t;
+    }
+    return -1;
+  };
+
+  // Side glass sits one voxel behind its frame.
+  for (let k = 0; fine && k < sz; k++)
+    for (let j = 0; j < sy; j++)
+      for (const side of [-1, 1]) {
+        const i = firstAlong(sx, side > 0, (t) => at(t, j, k));
+        if (i < 0 || Math.abs(cx(i)) < 0.45 || data[at(i, j, k)] !== VoxelMat.CybercabGlass || cy(j) < BELT.at(cz(k))) continue;
+        const inner = at(i - side, j, k);
+        if (!data[inner]) continue;
+        data[at(i, j, k)] = 0;
+        data[inner] = VoxelMat.CybercabGlass;
+      }
+
+  // Single long door per side: one-voxel shut lines in the outermost lateral layer.
+  for (let k = 0; k < sz; k++)
+    for (let j = 0; j < sy; j++) {
+      if (!isDoorSeam(cy(j), cz(k), S)) continue;
+      for (const side of [-1, 1]) {
+        const i = firstAlong(sx, side > 0, (t) => at(t, j, k));
+        if (i >= 0) data[at(i, j, k)] = 0;
+      }
+    }
+
+  /** Highest solid voxel of a vertical column, or -1. */
+  const topOf = (i: number, k: number): number => firstAlong(sy, true, (t) => at(i, t, k));
+  // Rear hatch and front compartment shut lines, then the two roof channels of the design patent.
+  // Lines are laid out on the right half and mirrored by column index.
+  const mirrored = (i: number): [number, number] => [i, sx - 1 - i];
+  const groove = (i: number, k: number): void => {
+    const j = topOf(i, k);
+    if (j > 0 && data[at(i, j - 1, k)]) data[at(i, j, k)] = 0;
+  };
+  if (fine) {
+    for (let i = Math.floor(sx / 2); i <= column(0.55); i++)
+      for (const side of mirrored(i)) {
+        groove(side, row(0.96));
+        groove(side, row(3.38));
+      }
+    for (let k = row(3.38) + 1; k <= row(3.98); k++) for (const i of mirrored(column(0.55))) groove(i, k);
+    for (let k = row(0.2); k <= row(2.3); k++)
+      for (const i of mirrored(column(0.3))) {
+        const j = topOf(i, k);
+        if (j >= 0) data[at(i, j, k)] = VoxelMat.DummyBlack;
+      }
+  }
+
+  /** Sink the front (+1) or rear (-1) voxel of a column one cell, leaving a black backing. */
+  const recess = (i: number, j: number, end: 1 | -1, accepts: (material: number) => boolean): void => {
+    const k = firstAlong(sz, end > 0, (t) => at(i, j, t));
+    if (k < 0 || (end > 0 ? cz(k) < L - 0.6 : cz(k) > 0.4)) return;
+    const behind = at(i, j, k - end);
+    if (!accepts(data[at(i, j, k)]) || !data[behind]) return;
+    data[at(i, j, k)] = 0;
+    data[behind] = VoxelMat.DummyBlack;
+  };
+  const acceptAll = (): boolean => true;
+  for (let i = 0; i < sx; i++) {
+    const x = cx(i);
+    for (let j = 0; j < sy; j++) {
+      const y = cy(j);
+      // Deep channels above and below both full-width lamp strips.
+      if ((y > 0.5 && y < 0.55) || (y > 0.6 && y < 0.65)) recess(i, j, 1, (m) => m !== VoxelMat.CybercabLightbarWarm);
+      if ((y > 0.79 && y <= 0.84) || (y >= 0.93 && y < 0.96)) recess(i, j, -1, (m) => m !== VoxelMat.EmberAmber);
+      // Lower intake slats and diffuser fins.
+      if (y > 0.2 && y < 0.34 && Math.abs(x) < 0.55 && Math.floor(y / 0.05) % 2 === 0) recess(i, j, 1, acceptAll);
+      if (y > 0.2 && y < 0.4 && Math.abs(x) < 0.66 && Math.floor((Math.abs(x) + 0.05) / 0.11) % 2 === 1) recess(i, j, -1, acceptAll);
+    }
+  }
+
+  /** Add one voxel proud of the body side. */
+  const protrude = (j: number, k: number, material: number): void => {
+    for (const side of [-1, 1]) {
+      const i = firstAlong(sx, side > 0, (t) => at(t, j, k));
+      if (i >= 0 && Math.abs(cx(i)) > 0.6 && inGrid(i + side, j, k)) data[at(i + side, j, k)] = material;
+    }
+  };
+  // Sill ledge between the arches.
+  for (let k = row(CYBERCAB_REAR_AXLE_Z_M + ARCH_RADIUS + 0.06); k < row(CYBERCAB_FRONT_AXLE_Z_M - ARCH_RADIUS - 0.06); k++)
+    protrude(row(0.22), k, VoxelMat.DummyBlack);
+  // Fender cameras: a dark blade with a forward lens.
+  for (let k = row(3.03); k <= row(3.14); k++)
+    for (let j = row(0.7); j <= row(0.75); j++) protrude(j, k, k === row(3.14) ? VoxelMat.CybercabGlass : VoxelMat.DummyBlack);
 }
 
 function isDoorSeam(y: number, z: number, S: number): boolean {
@@ -320,6 +472,10 @@ function classifySkin(x: number, y: number, z: number, nx: number, ny: number, n
 
   // Wheel-well liners.
   if (ax <= FLARE_HALF_WIDTH - 2 * S && archDistance(y, z) < ARCH_RADIUS + 0.1 && y < 0.95) return VoxelMat.DummyBlack;
+
+  // Black lip around each wheel arch so the tyre reads against the body colour.
+  const arch = archDistance(y, z);
+  if (S < FINE_VOXEL_M && ax > 0.7 && y < 0.95 && Math.abs(nx) > 0.4 && arch >= ARCH_RADIUS && arch < ARCH_RADIUS + 0.035) return VoxelMat.DummyBlack;
 
   // Front: full-width warm lightbar along the hood leading edge over a dark recess.
   if (z > L - 0.6 && y > 0.55 && y < 0.6 && nz > 0.12 && ny < 0.8) return VoxelMat.CybercabLightbarWarm; // wraps the corners

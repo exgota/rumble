@@ -1,19 +1,73 @@
 /**
- * Street furniture for the San Francisco slice: street trees in sidewalk planters, cast-iron lamp
- * posts with warm lanterns, hydrants, bollards, timber utility poles (wire spans are returned for
- * the renderer, never voxelised), boulevard palms, the plaza redwood grove, promenade railing,
- * cable-car terminus bumpers and loose curbside rubble.
+ * Street furniture for the San Francisco slice: branched street trees in sidewalk planters,
+ * cast-iron lamp posts with warm lanterns, hydrants, bollards, timber utility poles (wire spans are
+ * returned for the renderer, never voxelised), boulevard palms, the plaza redwood grove, promenade
+ * railing, cable-car terminus bumpers and loose curbside rubble.
  */
 import { VoxelMat, type Vec3 } from '../shared/v4_protocol';
-import type { WireSpan } from './city_layout';
+import { CALIFORNIA, type WireSpan } from './city_layout';
 import { CityContext, lowerY, mm } from './city_grid';
 import { fbm3 } from './noise';
+import { GRID_X, GRID_Y, type VoxelWorld } from './world';
 
 /** Cell containing world x / z. */
 const cellX = (x: number): number => Math.floor((x + 96) * 5);
 const cellZ = (z: number): number => Math.floor((z + 112) * 5);
 
-/** Sidewalk planter (0.8 m opening with a stone rim) and a broadleaf street tree. */
+const cellKey = (i: number, j: number, k: number): number => i + GRID_X * (j + GRID_Y * k);
+const FACE_KEY_OFFSETS = [1, -1, GRID_X, -GRID_X, GRID_X * GRID_Y, -GRID_X * GRID_Y];
+
+/** Write only the cells face-connected to `root`, so that no twig or leaf starts out floating. */
+function writeConnectedCells(world: VoxelWorld, cells: ReadonlyMap<number, VoxelMat>, root: number): void {
+  const pending = [root];
+  const reached = new Set(pending);
+  while (pending.length > 0) {
+    const key = pending.pop()!;
+    world.set(key % GRID_X, Math.floor(key / GRID_X) % GRID_Y, Math.floor(key / (GRID_X * GRID_Y)), cells.get(key)!);
+    for (const offset of FACE_KEY_OFFSETS) {
+      const next = key + offset;
+      if (!cells.has(next) || reached.has(next)) continue;
+      reached.add(next);
+      pending.push(next);
+    }
+  }
+}
+
+/** Visit a face-connected run of cells from `from` to `to`: each step moves along exactly one axis. */
+function traceCells(from: Vec3, to: Vec3, visit: (i: number, j: number, k: number) => void): void {
+  const cell: Vec3 = [from[0], from[1], from[2]];
+  const span = [Math.abs(to[0] - from[0]), Math.abs(to[1] - from[1]), Math.abs(to[2] - from[2])];
+  const taken = [0, 0, 0];
+  visit(cell[0], cell[1], cell[2]);
+  for (let step = span[0] + span[1] + span[2]; step > 0; step--) {
+    let axis = 0;
+    let earliest = Infinity;
+    for (let a = 0; a < 3; a++) {
+      if (taken[a] >= span[a]) continue;
+      const crossing = (taken[a] + 0.5) / span[a];
+      if (crossing < earliest) {
+        earliest = crossing;
+        axis = a;
+      }
+    }
+    taken[axis]++;
+    cell[axis] += Math.sign(to[axis] - from[axis]);
+    visit(cell[0], cell[1], cell[2]);
+  }
+}
+
+/** One rounded leaf mass at the end of a limb; radii are in cells. */
+interface LeafCrown {
+  centre: Vec3;
+  radius: number;
+  height: number;
+}
+
+/**
+ * Sidewalk planter (0.8 m opening with a stone rim) and a broadleaf street tree: a 40 cm trunk
+ * forking into limbs that each carry a leaf crown. California St trees get ragged, open-edged,
+ * dappled crowns; trees on other streets get fewer, smoother crowns that mesh into far fewer quads.
+ */
 export function buildStreetTree(ctx: CityContext, x: number, z: number, salt: number): void {
   const { world } = ctx;
   const ci = cellX(x);
@@ -25,66 +79,104 @@ export function buildStreetTree(ctx: CityContext, x: number, z: number, salt: nu
       const rim = Math.abs(di) === 2 || Math.abs(dk) === 2;
       world.set(ci + di, g - 1, ck + dk, rim ? VoxelMat.TransamericaStone : VoxelMat.FoliageDeep);
     }
+  const detailed = Math.abs(x) < CALIFORNIA.frontageM;
   const h = ctx.hash(ci, salt, ck, 201);
-  const trunkTop = g + 14 + Math.floor(h * 4);
-  for (let j = g - 1; j < trunkTop; j++)
-    for (let di = 0; di < 2; di++) for (let dk = 0; dk < 2; dk++) world.set(ci + di - 1, j, ck + dk - 1, VoxelMat.WoodPlank);
-  // Canopy: noise-perturbed ellipsoid blob, ~4 m across, olive with deep shade pockets.
-  const rx = 10 + Math.floor(h * 2);
-  const ry = 8;
-  const cy = trunkTop + 5;
+  const random = (index: number, feature: number): number => ctx.hash(ci + index * 31, salt, ck, feature);
   const seed = (ctx.seed * 13 + salt * 7) | 0;
-  // Branches from the trunk top into the canopy.
-  for (let b = 0; b < 4; b++) {
-    const ang = (b / 4) * Math.PI * 2 + h * 3;
-    const ex = ci - 0.5 + Math.cos(ang) * rx * 0.6;
-    const ez = ck - 0.5 + Math.sin(ang) * rx * 0.6;
-    const steps = 8;
-    for (let s = 0; s <= steps; s++) {
-      const t = s / steps;
-      world.set(Math.floor(ci - 0.5 + (ex - ci + 0.5) * t), Math.floor(trunkTop - 2 + 6 * t), Math.floor(ck - 0.5 + (ez - ck + 0.5) * t), VoxelMat.WoodPlank);
-    }
+  const forkJ = g + 10 + Math.floor(h * 3);
+
+  const cells = new Map<number, VoxelMat>();
+  const grow = (i: number, j: number, k: number, material: VoxelMat): void => {
+    if (world.get(i, j, k) === 0) cells.set(cellKey(i, j, k), material);
+  };
+  for (let j = g - 1; j <= forkJ; j++)
+    for (let di = -1; di <= 0; di++) for (let dk = -1; dk <= 0; dk++) cells.set(cellKey(ci + di, j, ck + dk), VoxelMat.WoodPlank);
+  // Root flare.
+  const turn = h < 0.5 ? 1 : 0;
+  grow(ci - 2, g, ck - turn, VoxelMat.WoodPlank);
+  grow(ci + 1, g, ck + turn - 1, VoxelMat.WoodPlank);
+  grow(ci - turn, g, ck + 1, VoxelMat.WoodPlank);
+
+  // A high central crown, ringed by crowns that alternate in height so that sky shows between them.
+  const crowns: LeafCrown[] = [
+    { centre: [ci - 1 + Math.round(random(0, 207) * 2), forkJ + 13, ck - 1 + Math.round(random(0, 208) * 2)], radius: detailed ? 4.3 : 5, height: detailed ? 3.5 : 4.4 },
+  ];
+  const ringCount = detailed ? 5 : 3;
+  for (let n = 0; n < ringCount; n++) {
+    const angle = h * Math.PI * 2 + (n / ringCount) * Math.PI * 2 + (random(n, 202) - 0.5) * 0.5;
+    const reach = 5.8 + random(n, 204) * 1.2;
+    const radius = (detailed ? 3.2 : 4.2) + random(n, 205) * 0.8;
+    crowns.push({
+      centre: [
+        Math.round(ci - 0.5 + Math.cos(angle) * reach),
+        forkJ + 5 + (n % 2) * 4 + Math.floor(random(n, 206) * 2),
+        Math.round(ck - 0.5 + Math.sin(angle) * reach),
+      ],
+      radius,
+      height: radius * 0.78,
+    });
   }
-  for (let dj = -ry - 2; dj <= ry + 2; dj++)
-    for (let dk = -rx - 2; dk <= rx + 2; dk++)
-      for (let di = -rx - 2; di <= rx + 2; di++) {
-        const nx = (di + 0.5) / rx;
-        const ny = dj / ry;
-        const nz = (dk + 0.5) / rx;
-        const d = Math.sqrt(nx * nx + ny * ny + nz * nz);
-        if (d > 1.25) continue;
-        const i = ci + di;
-        const j = cy + dj;
-        const k = ck + dk;
-        const n = fbm3(i * 0.28, j * 0.28, k * 0.28, 2, seed);
-        if (d > 0.72 + 0.55 * (n - 0.35)) continue;
-        if (ctx.hash(i, j, k, 203) < 0.12) continue;
-        if (world.get(i, j, k) !== 0) continue;
-        const shade = fbm3(i * 0.5, j * 0.5, k * 0.5, 1, seed + 5) + (dj < 0 ? 0.15 : -0.05);
-        world.set(i, j, k, shade > 0.58 ? VoxelMat.FoliageDeep : VoxelMat.FoliageOlive);
-      }
+  // Limbs leave the trunk at staggered heights and end inside their crowns.
+  crowns.forEach(({ centre }, n) => {
+    const from: Vec3 = [centre[0] < ci ? ci - 1 : ci, forkJ - (n % 3), centre[2] < ck ? ck - 1 : ck];
+    traceCells(from, centre, (i, j, k) => grow(i, j, k, VoxelMat.WoodPlank));
+  });
+  for (const { centre, radius, height } of crowns) {
+    const across = Math.ceil(radius * 1.6);
+    const up = Math.ceil(height * 1.6);
+    for (let dj = -up; dj <= up; dj++)
+      for (let dk = -across; dk <= across; dk++)
+        for (let di = -across; di <= across; di++) {
+          const d = Math.hypot(di / radius, dj / height, dk / radius);
+          if (d > 1.6) continue;
+          const i = centre[0] + di;
+          const j = centre[1] + dj;
+          const k = centre[2] + dk;
+          const edge = detailed
+            ? 1 + (fbm3(i * 0.42, j * 0.42, k * 0.42, 2, seed) - 0.5) * 1.2
+            : 1 + (fbm3(i * 0.2, j * 0.2, k * 0.2, 1, seed) - 0.5) * 0.4;
+          if (d > edge) continue;
+          if (detailed && d > edge - 0.3 && ctx.hash(i, j, k, 203) < 0.16) continue;
+          if (cells.has(cellKey(i, j, k))) continue;
+          // Lit tops and shaded undersides, broken into clumps on California St.
+          const dapple = detailed ? (fbm3(i * 0.33, j * 0.33, k * 0.33, 1, seed + 5) - 0.5) * 2.6 : 0;
+          grow(i, j, k, dj / height + dapple > -0.35 ? VoxelMat.FoliageOlive : VoxelMat.FoliageDeep);
+        }
+  }
+  writeConnectedCells(world, cells, cellKey(ci - 1, g - 1, ck - 1));
 }
 
-/** Cast-iron lamp post (matte gunmetal) with a warm lantern, 4.4 m tall. */
+/**
+ * Cast-iron lamp post (matte gunmetal), 5.2 m: stepped plinth, collared shaft with a ladder rest,
+ * and a lantern that widens from its neck into a glass body under an overhanging cap.
+ */
 export function buildLampPost(ctx: CityContext, x: number, z: number): void {
   const { world } = ctx;
   const ci = cellX(x);
   const ck = cellZ(z);
   const g = ctx.terrain.ground(ck);
-  for (let j = g; j < g + 3; j++) for (let di = 0; di < 2; di++) for (let dk = 0; dk < 2; dk++) world.set(ci + di, j, ck + dk, VoxelMat.MetalGunmetal);
+  /** 3 x 3 layer around the shaft; `corners: false` leaves a rounded plus shape. */
+  const layer = (j: number, material: VoxelMat, corners: boolean): void => {
+    for (let di = -1; di <= 1; di++)
+      for (let dk = -1; dk <= 1; dk++) if (corners || di === 0 || dk === 0) world.set(ci + di, j, ck + dk, material);
+  };
   const top = g + 19;
-  for (let j = g + 3; j < top; j++) world.set(ci, j, ck, VoxelMat.MetalGunmetal);
-  world.set(ci, g + 9, ck, VoxelMat.MetalBrass);
-  // Lantern: base plate, glass cage with gunmetal corner posts, cap and finial.
+  // Plinth, footed one cell down wherever the hill falls away beneath it.
   for (let di = -1; di <= 1; di++)
-    for (let dk = -1; dk <= 1; dk++) {
-      world.set(ci + di, top, ck + dk, VoxelMat.MetalGunmetal);
-      const corner = Math.abs(di) === 1 && Math.abs(dk) === 1;
-      for (let j = top + 1; j < top + 4; j++) world.set(ci + di, j, ck + dk, corner ? VoxelMat.MetalGunmetal : VoxelMat.CybercabLightbarWarm);
-      world.set(ci + di, top + 4, ck + dk, VoxelMat.MetalGunmetal);
-    }
-  for (const [di, dk] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) world.set(ci + di, top + 5, ck + dk, VoxelMat.MetalGunmetal);
-  world.set(ci, top + 5, ck, VoxelMat.MetalGunmetal);
+    for (let dk = -1; dk <= 1; dk++) if (world.get(ci + di, g - 1, ck + dk) === 0) world.set(ci + di, g - 1, ck + dk, VoxelMat.MetalGunmetal);
+  layer(g, VoxelMat.MetalGunmetal, true);
+  layer(g + 1, VoxelMat.MetalGunmetal, false);
+  layer(g + 2, VoxelMat.MetalGunmetal, false);
+  for (let j = g + 3; j <= top; j++) world.set(ci, j, ck, VoxelMat.MetalGunmetal);
+  layer(g + 4, VoxelMat.MetalGunmetal, false);
+  world.set(ci, g + 9, ck, VoxelMat.MetalBrass);
+  world.set(ci - 1, top - 2, ck, VoxelMat.MetalGunmetal);
+  world.set(ci + 1, top - 2, ck, VoxelMat.MetalGunmetal);
+  layer(top + 1, VoxelMat.GlassWarmLit, false);
+  layer(top + 2, VoxelMat.CybercabLightbarWarm, false);
+  layer(top + 3, VoxelMat.GlassWarmLit, false);
+  layer(top + 4, VoxelMat.MetalGunmetal, true);
+  layer(top + 5, VoxelMat.MetalGunmetal, false);
   world.set(ci, top + 6, ck, VoxelMat.MetalBrass);
 }
 
@@ -118,7 +210,7 @@ export interface UtilityPole {
   cap: Vec3;
 }
 
-/** Timber utility pole (~8.4 m) with a crossarm along X and gunmetal insulators. */
+/** Timber utility pole (~8.4 m) with two crossarms along X, gunmetal insulators and, on some, a transformer. */
 export function buildUtilityPole(ctx: CityContext, x: number, z: number): UtilityPole {
   const { world } = ctx;
   const ci = cellX(x);
@@ -126,17 +218,29 @@ export function buildUtilityPole(ctx: CityContext, x: number, z: number): Utilit
   const g = ctx.terrain.ground(ck);
   const top = g + 42;
   for (let j = g - 1; j < top; j++) for (let di = 0; di < 2; di++) for (let dk = 0; dk < 2; dk++) world.set(ci + di, j, ck + dk, VoxelMat.WoodPlank);
+  // Reflective band above head height.
+  for (let di = 0; di < 2; di++) for (let dk = 0; dk < 2; dk++) world.set(ci + di, g + 9, ck + dk, VoxelMat.MetalBrass);
   const arm = top - 3;
+  const lowerArm = arm - 5;
   for (let di = -5; di <= 6; di++) world.set(ci + di, arm, ck, VoxelMat.WoodPlank);
-  // Diagonal braces.
-  for (let t = 1; t <= 3; t++) {
-    world.set(ci - t, arm - 4 + t, ck, VoxelMat.WoodPlank);
-    world.set(ci + 1 + t, arm - 4 + t, ck, VoxelMat.WoodPlank);
+  for (let di = -3; di <= 4; di++) world.set(ci + di, lowerArm, ck, VoxelMat.WoodPlank);
+  // Stepped braces: every cell shares a face with the pole, the arm or the previous step.
+  for (const [offset, row] of [[1, arm - 2], [2, arm - 2], [2, arm - 1], [3, arm - 1], [1, lowerArm - 1]]) {
+    world.set(ci - offset, row, ck, VoxelMat.WoodPlank);
+    world.set(ci + 1 + offset, row, ck, VoxelMat.WoodPlank);
   }
   for (const di of [-5, -2, 3, 6]) world.set(ci + di, arm + 1, ck, VoxelMat.MetalGunmetal);
+  for (const di of [-3, 4]) world.set(ci + di, lowerArm + 1, ck, VoxelMat.MetalGunmetal);
   world.set(ci, top, ck, VoxelMat.MetalGunmetal);
-  // Transformer can on every pole for silhouette.
-  for (let j = arm - 9; j < arm - 5; j++) for (let di = 2; di < 4; di++) for (let dk = 0; dk < 2; dk++) world.set(ci + di, j, ck + dk, VoxelMat.MetalGunmetal);
+  // Rounded transformer can, bracketed to the pole, with a single bushing on its lid.
+  if (ctx.hash(ci, 0, ck, 229) < 0.55) {
+    for (let j = arm - 13; j < arm - 9; j++) {
+      for (let di = 2; di <= 4; di++) world.set(ci + di, j, ck, VoxelMat.MetalGunmetal);
+      world.set(ci + 3, j, ck - 1, VoxelMat.MetalGunmetal);
+      world.set(ci + 3, j, ck + 1, VoxelMat.MetalGunmetal);
+    }
+    world.set(ci + 3, arm - 9, ck, VoxelMat.MetalGunmetal);
+  }
   const yArm = mm(lowerY(arm + 2));
   const xC = -96 + (ci + 0.5) * 0.2;
   const zC = mm(-112 + (ck + 0.5) * 0.2);
@@ -177,6 +281,7 @@ export function buildPalm(ctx: CityContext, x: number, z: number, salt: number):
   for (let f = 0; f < fronds; f++) {
     const ang = (f / fronds) * Math.PI * 2 + h * 5;
     const len = 12 + Math.floor(ctx.hash(f, salt, ck, 213) * 5);
+    let previous: Vec3 = [tx, top, ck];
     for (let s = 0; s < len; s++) {
       const r = s;
       const droop = Math.floor((s * s) / 22) - Math.floor(s / 3);
@@ -184,13 +289,17 @@ export function buildPalm(ctx: CityContext, x: number, z: number, salt: number):
       const fz = ck + 0.5 + Math.sin(ang) * r;
       const fy = top + 1 - droop;
       const mat = s % 3 === 0 ? VoxelMat.FoliageDeep : VoxelMat.FoliageOlive;
-      world.set(Math.floor(fx), fy, Math.floor(fz), mat);
+      const joint: Vec3 = [Math.floor(fx), fy, Math.floor(fz)];
+      traceCells(previous, joint, (i, j, k) => world.set(i, j, k, mat));
+      previous = joint;
       if (s > 2 && s < len - 2) {
         // Leaflets either side of the rachis.
         const px = -Math.sin(ang);
         const pz = Math.cos(ang);
-        world.set(Math.floor(fx + px), fy - 1, Math.floor(fz + pz), VoxelMat.FoliageOlive);
-        world.set(Math.floor(fx - px), fy - 1, Math.floor(fz - pz), VoxelMat.FoliageOlive);
+        for (const side of [-1, 1]) {
+          const tip: Vec3 = [Math.floor(fx + side * px), fy - 1, Math.floor(fz + side * pz)];
+          traceCells(joint, tip, (i, j, k) => world.set(i, j, k, VoxelMat.FoliageOlive));
+        }
       }
     }
   }
@@ -204,7 +313,10 @@ export function buildRedwood(ctx: CityContext, x: number, z: number, salt: numbe
   const g = ctx.terrain.ground(ck);
   const h = ctx.hash(ci, salt, ck, 221);
   const height = 60 + Math.floor(h * 25);
-  for (let j = g - 1; j < g + height - 4; j++) for (let di = 0; di < 2; di++) for (let dk = 0; dk < 2; dk++) world.set(ci + di, j, ck + dk, VoxelMat.WoodPlank);
+  const cells = new Map<number, VoxelMat>();
+  for (let j = g - 1; j < g + height - 4; j++) for (let di = 0; di < 2; di++) for (let dk = 0; dk < 2; dk++) {
+    cells.set(cellKey(ci + di, j, ck + dk), VoxelMat.WoodPlank);
+  }
   const seed = (ctx.seed * 17 + salt) | 0;
   const crownBase = 12;
   for (let dj = crownBase; dj < height; dj++) {
@@ -220,10 +332,11 @@ export function buildRedwood(ctx: CityContext, x: number, z: number, salt: numbe
         const k = ck + dk;
         const n = fbm3(i * 0.35, j * 0.5, k * 0.35, 2, seed);
         if (d > r * (0.55 + 0.6 * n)) continue;
-        if (world.get(i, j, k) !== 0) continue;
-        world.set(i, j, k, n > 0.55 ? VoxelMat.FoliageOlive : VoxelMat.FoliageDeep);
+        if (world.get(i, j, k) !== 0 || cells.has(cellKey(i, j, k))) continue;
+        cells.set(cellKey(i, j, k), n > 0.55 ? VoxelMat.FoliageOlive : VoxelMat.FoliageDeep);
       }
   }
+  writeConnectedCells(world, cells, cellKey(ci, g - 1, ck));
 }
 
 /** Promenade railing along the seawall coping: gunmetal posts every 2 m, top and mid rails. */
@@ -266,7 +379,7 @@ export function scatterRubble(ctx: CityContext, zRanges: ReadonlyArray<readonly 
     const z = range[0] + (range[1] - range[0]) * h2;
     const side = h3 < 0.5 ? -1 : 1;
     const onSidewalk = h3 > 0.25 && h3 < 0.75;
-    const ax = onSidewalk ? 7.3 + h1 * 2.6 : 6.2 + h2 * 0.7;
+    const ax = CALIFORNIA.roadHalfWidthM + (onSidewalk ? 0.3 + h1 * 2.6 : h2 * 0.7 - 0.8);
     const i = cellX(side * ax);
     const k = cellZ(z);
     const base = onSidewalk ? ctx.terrain.ground(k) : ctx.terrain.street(k);

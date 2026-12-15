@@ -20,6 +20,7 @@
 import { VoxelMat, type Vec3 } from '../shared/v4_protocol';
 import {
   CALIFORNIA,
+  PARCELS,
   SEGMENTS,
   californiaStreetSurfaceY,
   type CameraAnchor,
@@ -96,8 +97,8 @@ interface VictorianRow {
 
 const VICTORIAN_ROWS: readonly VictorianRow[] = [
   { street: 'california', frontAbsX: CALIFORNIA.frontageM, outward: 1, detail: 'full', turretChance: 1 },
-  { street: 'parallel', frontAbsX: 42.4, outward: -1, detail: 'reduced', turretChance: 0.5 },
-  { street: 'parallel', frontAbsX: 54.4, outward: 1, detail: 'reduced', turretChance: 0.5 },
+  { street: 'parallel', frontAbsX: PARCELS.innerFront, outward: -1, detail: 'reduced', turretChance: 0.5 },
+  { street: 'parallel', frontAbsX: PARCELS.outerFront, outward: 1, detail: 'reduced', turretChance: 0.5 },
 ];
 
 export function buildSanFranciscoVoxelWorld(seed: number): { world: VoxelWorld; layout: SanFranciscoCityLayout } {
@@ -181,7 +182,7 @@ function buildVictorianRows(ctx: CityContext, rng: () => number): void {
         const trim = plaster !== VoxelMat.PlasterCream && rng() < 0.3 ? VoxelMat.PlasterCream : VoxelMat.WoodTrim;
         const upper = row.street === 'california' && lot.zMin >= SEGMENTS.blockA[0];
         const frontage = side < 0
-          ? [VoxelMat.PlasterSlate, VoxelMat.PlasterCream, VoxelMat.PlasterTerracotta, VoxelMat.BrickWarm, VoxelMat.PlasterCream]
+          ? [VoxelMat.PlasterCream, VoxelMat.PlasterCream, VoxelMat.BrickWarm, VoxelMat.PlasterTerracotta, VoxelMat.PlasterCream]
           : [VoxelMat.PlasterTerracotta, VoxelMat.PlasterMint, VoxelMat.PlasterMint, VoxelMat.PlasterMint, VoxelMat.PlasterOchre];
         const color = upper ? frontage[HILL_LOTS.indexOf(lot) - firstUpper] : plaster;
         const house = buildVictorianHouse(ctx, {
@@ -291,11 +292,11 @@ function buildFlats(ctx: CityContext, rng: () => number): void {
           ...masonryDefaults(),
           style: 'flats',
           street: 'alley',
-          frontX: side * 72.4,
+          frontX: side * PARCELS.outerRow,
           dir: side,
           zMin,
           zMax,
-          depthM: 96 - 72.4,
+          depthM: 96 - PARCELS.outerRow,
           storeys: 4 + Math.floor(rng() * 2),
           groundStoreyCells: 18,
           upperStoreyCells: 17,
@@ -344,7 +345,11 @@ function buildDowntownTowers(ctx: CityContext, rng: () => number): void {
   for (const lot of lots) {
     const [facade, glass, ribbon] = skins[Math.floor(rng() * skins.length) % skins.length];
     const heightM = 30 + rng() * 40;
-    const storeys = Math.max(8, Math.round(heightM / 3.8));
+    // Step down toward the bay view corridor. Taller peripheral blocks frame
+    // the pyramid from the water without crowding its silhouette from the hill.
+    const distance = Math.min(Math.abs(lot.x0), Math.abs(lot.x1));
+    const heightLimit = distance === 30 ? (lot.x0 > 0 ? (lot.zMax < -40 ? 9 : 7) : 15) : distance < 58 ? 12 : 18;
+    const storeys = Math.min(heightLimit, Math.max(8, Math.round(heightM / 3.8)) + (distance >= 58 ? 4 : 0));
     ctx.houses.push(
       buildMasonryBuilding(ctx, {
         ...masonryDefaults(),
@@ -405,6 +410,9 @@ function buildPlazaHall(ctx: CityContext): void {
 
 function buildStreetFurniture(ctx: CityContext): WireSpan[] {
   const wires: WireSpan[] = [];
+  const curb = CALIFORNIA.roadHalfWidthM;
+  const poleX = curb + 0.6;
+  const treeX = curb + 1.25;
   const poles: UtilityPole[] = [];
   const poleAt = (x: number, z: number): UtilityPole => {
     const p = buildUtilityPole(ctx, x, z);
@@ -415,8 +423,8 @@ function buildStreetFurniture(ctx: CityContext): WireSpan[] {
   // intersection; spans run along the curb, across each intersection and over the street.
   const eastZ = [78, 69.6, 43, 33, 10, -13, -23];
   const westZ = [43, 33, -13, -23];
-  const east = eastZ.map((z) => poleAt(7.6, z));
-  const west = westZ.map((z) => poleAt(-7.6, z));
+  const east = eastZ.map((z) => poleAt(poleX, z));
+  const west = westZ.map((z) => poleAt(-poleX, z));
   for (let n = 0; n + 1 < east.length; n++) {
     wires.push(wireSpan(east[n].armEnds[0], east[n + 1].armEnds[0]));
     wires.push(wireSpan(east[n].armEnds[1], east[n + 1].armEnds[1]));
@@ -426,11 +434,10 @@ function buildStreetFurniture(ctx: CityContext): WireSpan[] {
     [2, 3],
   ])
     wires.push(wireSpan(west[a].armEnds[1], west[b].armEnds[1]));
-  westZ.forEach((z, n) => wires.push(wireSpan(west[n].cap, east[eastZ.indexOf(z)].cap)));
-  // Diagonal service drops from the mid-block +X poles to the -X corners.
-  wires.push(wireSpan(east[eastZ.indexOf(69.6)].cap, west[westZ.indexOf(43)].cap));
-  wires.push(wireSpan(east[eastZ.indexOf(10)].cap, west[westZ.indexOf(33)].cap));
-  wires.push(wireSpan(east[eastZ.indexOf(10)].cap, west[westZ.indexOf(-13)].cap));
+  // Keep service lines on the curbs and cross streets. Leave the downhill
+  // view open above the two trackways.
+  wires.push(wireSpan(west[westZ.indexOf(-23)].cap, east[eastZ.indexOf(-23)].cap));
+
   // Cross-street pole lines (along X) on the downhill sidewalk of each intersection.
   for (const zCross of [33, -23]) {
     for (const side of [-1, 1] as const) {
@@ -451,36 +458,36 @@ function buildStreetFurniture(ctx: CityContext): WireSpan[] {
     for (const side of [-1, 1] as const) {
       if (zLo === SEGMENTS.blockA[0]) {
         for (const z of side < 0 ? [47.5, 53.9, 67.8] : [48.5, 56.3, 73.6]) {
-          buildStreetTree(ctx, side * 8.25, z, salt++);
+          buildStreetTree(ctx, side * treeX, z, salt++);
         }
-        for (const z of [50.5, 62.65]) buildLampPost(ctx, side * 7.65, z);
+        for (const z of [50.5, 62.65]) buildLampPost(ctx, side * poleX, z);
         continue;
       }
       for (let z = zLo + 3 + (side > 0 ? 0 : 5); z < zHi - 2; z += 10.5) {
-        if (!nearPole(side * 8.2, z)) buildStreetTree(ctx, side * 8.2, z, salt++);
+        if (!nearPole(side * treeX, z)) buildStreetTree(ctx, side * treeX, z, salt++);
         const lz = z + 5.25;
-        if (lz < zHi - 1.5 && !nearPole(side * 7.6, lz)) buildLampPost(ctx, side * 7.6, lz);
+        if (lz < zHi - 1.5 && !nearPole(side * poleX, lz)) buildLampPost(ctx, side * poleX, lz);
       }
     }
   }
   // Parallel streets.
   for (const [zLo, zHi] of [SEGMENTS.blockA, SEGMENTS.blockB]) {
     for (const side of [-1, 1] as const) {
-      for (const ax of [43.4, 53.4]) {
-        for (let z = zLo + 4 + (ax > 50 ? 6 : 0); z < zHi - 3; z += 12) {
+      for (const ax of [PARCELS.innerCurb - 1, PARCELS.outerCurb + 1]) {
+        for (let z = zLo + 4 + (ax > PARCELS.outerCurb ? 6 : 0); z < zHi - 3; z += 12) {
           buildStreetTree(ctx, side * ax, z, salt++);
-          if (z + 6 < zHi - 2) buildLampPost(ctx, side * (ax > 50 ? 53.0 : 43.8), z + 6);
+          if (z + 6 < zHi - 2) buildLampPost(ctx, side * (ax > PARCELS.outerCurb ? PARCELS.outerCurb + 0.6 : PARCELS.innerCurb - 0.6), z + 6);
         }
       }
     }
   }
   // Hydrants at each California St corner.
-  for (const side of [-1, 1] as const) for (const z of [30.6, 45.4, -10.6, -25.4]) buildHydrant(ctx, side * 7.9, z);
+  for (const side of [-1, 1] as const) for (const z of [30.6, 45.4, -10.6, -25.4]) buildHydrant(ctx, side * (curb + 0.9), z);
 
   // Plaza: lamps on the plaza edges, bollards protecting the plaza from the roadway.
   for (const side of [-1, 1] as const) {
-    for (let z = SEGMENTS.plaza[0] + 1.2; z < SEGMENTS.plaza[1] - 0.6; z += 2.4) buildBollard(ctx, side * 7.7, z);
-    for (const z of [-58, -79]) buildLampPost(ctx, side * 8.4, z);
+    for (let z = SEGMENTS.plaza[0] + 1.2; z < SEGMENTS.plaza[1] - 0.6; z += 2.4) buildBollard(ctx, side * (curb + 0.7), z);
+    for (const z of [-58, -79]) buildLampPost(ctx, side * (curb + 1.4), z);
   }
   for (const x of [-56, -40, 40, 56]) buildLampPost(ctx, x, -57.6);
   // Redwood grove west of the pyramid.
@@ -521,11 +528,11 @@ function buildPlacements(ctx: CityContext): SanFranciscoCityLayout['placements']
   const parkedX = CALIFORNIA.roadHalfWidthM - 0.877 - 0.25;
   const cybercabsParked: GroundPose[] = [
     // +X curb: downhill traffic side, facing -Z.
-    ...[52, 65.1, 74, -2, 12, 26, -40].map((z) => onRoad(z === 65.1 ? 5.52 : parkedX, z, Math.PI)),
+    ...[52, 64.5, 74, -2, 12, 26, -40].map((z) => onRoad(z === 64.5 ? 5.46 : parkedX, z, Math.PI)),
     // -X curb: uphill traffic side, facing +Z.
-    ...[48, 66.8, 4, 18, -48].map((z) => onRoad(z === 66.8 ? -4.96 : -parkedX, z, 0)),
+    ...[48, 66.3, 4, 18, -48].map((z) => onRoad(z === 66.3 ? -5.06 : -parkedX, z, 0)),
   ];
-  const laneX = 3.65;
+  const laneX = 4.15;
   const cybercabsDriving: GroundPose[] = [onRoad(laneX, 57, Math.PI), onRoad(laneX, 27, Math.PI), onRoad(-laneX, 38, 0), onRoad(-laneX, 4, 0), onRoad(laneX, -38, Math.PI)];
   const cableCars: GroundPose[] = [
     onRoad(CALIFORNIA.trackCentersX[1], 20, Math.PI),
@@ -533,8 +540,8 @@ function buildPlacements(ctx: CityContext): SanFranciscoCityLayout['placements']
     onRoad(CALIFORNIA.trackCentersX[0], -70, 0),
   ];
   const dummies: GroundPose[] = [
-    onGround(-9.2, 58, Math.PI / 2),
-    onGround(8.9, 15, -Math.PI / 2),
+    onGround(-CALIFORNIA.roadHalfWidthM - 2.2, 58, Math.PI / 2),
+    onGround(CALIFORNIA.roadHalfWidthM + 1.9, 15, -Math.PI / 2),
     onGround(12, -60, Math.PI),
     onGround(-2, -98, 0),
   ];

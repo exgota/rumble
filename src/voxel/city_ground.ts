@@ -6,7 +6,7 @@
  * Every surface follows `californiaStreetSurfaceY(z)` quantised to 0.2 m cells.
  */
 import { VoxelMat } from '../shared/v4_protocol';
-import { CALIFORNIA, SEGMENTS, californiaStreetSurfaceY } from './city_layout';
+import { CALIFORNIA, PARCELS, SEGMENTS, californiaStreetSurfaceY } from './city_layout';
 import { CityContext, centreX, centreZ, edgeI, edgeK, lowerZ } from './city_grid';
 import { fbm3 } from './noise';
 import { GRID_X, GRID_Z, WORLD_ORIGIN } from './world';
@@ -38,7 +38,7 @@ const MEDIAN_Z_MAX = -87;
 const MEDIAN_GAP_HALF_M = 9;
 /** Cable car rails end at the plaza terminus. */
 export const RAIL_TERMINUS_Z = -76;
-export const RAIL_GAUGE_HALF_CELLS = 3;
+export const RAIL_GAUGE_HALF_CELLS = Math.round(CALIFORNIA.railOffsetM * 5);
 
 /** Index of the cell that contains world x (cell centres never sit on the lattice). */
 const cellContainingX = (x: number): number => Math.floor((x - WORLD_ORIGIN[0]) * 5);
@@ -66,21 +66,21 @@ export function classifySurface(x: number, z: number): SurfaceKind {
   if (zl >= 0) {
     if (zl >= CROSS_ROAD_LOCAL_MIN && zl < CROSS_ROAD_LOCAL_MAX) return SurfaceKind.Road;
     if (ax < CALIFORNIA.roadHalfWidthM) return SurfaceKind.Road;
-    if (ax >= 44.4 && ax < 52.4) return SurfaceKind.Road;
-    if ((ax >= 24.4 && ax < 28.4) || (ax >= 68.4 && ax < 72.4)) return SurfaceKind.Alley;
+    if (ax >= PARCELS.innerCurb && ax < PARCELS.outerCurb) return SurfaceKind.Road;
+    if ((ax >= PARCELS.nearAlley && ax < PARCELS.secondRow) || (ax >= PARCELS.farAlley && ax < PARCELS.outerRow)) return SurfaceKind.Alley;
     return SurfaceKind.Sidewalk;
   }
   if (ax < CALIFORNIA.roadHalfWidthM) return SurfaceKind.Road;
   if (ax < CALIFORNIA.frontageM) return SurfaceKind.Sidewalk;
-  if (ax < 24.4) return SurfaceKind.Lot;
-  if (ax < 28.4) return SurfaceKind.Alley;
+  if (ax < PARCELS.nearAlley) return SurfaceKind.Lot;
+  if (ax < PARCELS.secondRow) return SurfaceKind.Alley;
   if (z < SEGMENTS.blockC[1]) return SurfaceKind.Lot; // downtown tower lots
-  if (ax < 42.4) return SurfaceKind.Lot;
-  if (ax < 44.4) return SurfaceKind.Sidewalk;
-  if (ax < 52.4) return SurfaceKind.Road;
-  if (ax < 54.4) return SurfaceKind.Sidewalk;
-  if (ax < 68.4) return SurfaceKind.Lot;
-  if (ax < 72.4) return SurfaceKind.Alley;
+  if (ax < PARCELS.innerFront) return SurfaceKind.Lot;
+  if (ax < PARCELS.innerCurb) return SurfaceKind.Sidewalk;
+  if (ax < PARCELS.outerCurb) return SurfaceKind.Road;
+  if (ax < PARCELS.outerFront) return SurfaceKind.Sidewalk;
+  if (ax < PARCELS.farAlley) return SurfaceKind.Lot;
+  if (ax < PARCELS.outerRow) return SurfaceKind.Alley;
   return SurfaceKind.Lot;
 }
 
@@ -220,9 +220,9 @@ function roadTopMaterial(
   if (california && zl >= 0) {
     // Continental crosswalk bars across California St on both sides of each intersection.
     const crossing = (zl >= 0.4 && zl < 2.2) || (zl >= 9.8 && zl < 11.6);
-    if (crossing && Math.floor((x + 7) / 0.6) % 2 === 0) return VoxelMat.Sidewalk;
+    if (crossing && Math.floor((x + CALIFORNIA.roadHalfWidthM) / 0.6) % 2 === 0) return VoxelMat.Sidewalk;
   }
-  if (!california && zl >= 0 && ax >= 7.4 && ax < 10.0) {
+  if (!california && zl >= 0 && ax >= CALIFORNIA.roadHalfWidthM + 0.4 && ax < CALIFORNIA.frontageM - 0.4) {
     // Crosswalk across each cross street, continuing the California St sidewalks.
     if (Math.floor(zl / 0.6) % 2 === 0) return VoxelMat.Sidewalk;
   }

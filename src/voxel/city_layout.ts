@@ -10,20 +10,34 @@
 import type { Quat, Vec3, VoxelMat } from '../shared/v4_protocol';
 
 export const CALIFORNIA = {
-  /** Curb face |x| (roadway half width). */
-  roadHalfWidthM: 7.0,
+  /** Nearest cell to the DataSF curb survey at Powell–Stockton (17.65 m total). */
+  roadHalfWidthM: 8.8,
   /** Building frontage line |x|. */
-  frontageM: 10.4,
+  frontageM: 12.4,
   /** Sidewalk curb rise above road surface. */
   curbRiseM: 0.2,
   /** Cable car track centre lines (x). */
   trackCentersX: [-1.7, 1.7] as const,
   /** Rail centre offset from track centre (gauge ~1.0 m centre-to-centre). */
-  railOffsetM: 0.5,
+  railOffsetM: 0.54,
   /** Lot frontage (25 ft) and depth. */
   lotFrontageM: 7.6,
   lotDepthM: 14.0,
   alleyWidthM: 4.0,
+} as const;
+
+// Parcel edges and the parallel street follow the measured centre street.
+// Keep the buildable lot depth, the rear alley and the playable side road intact.
+const nearAlley = CALIFORNIA.frontageM + CALIFORNIA.lotDepthM;
+const secondRow = nearAlley + CALIFORNIA.alleyWidthM;
+const innerFront = secondRow + CALIFORNIA.lotDepthM;
+const innerCurb = innerFront + 2;
+const outerCurb = innerCurb + 8;
+const outerFront = outerCurb + 2;
+const farAlley = outerFront + CALIFORNIA.lotDepthM;
+export const PARCELS = {
+  nearAlley, secondRow, innerFront, innerCurb, outerCurb, outerFront, farAlley,
+  outerRow: farAlley + CALIFORNIA.alleyWidthM,
 } as const;
 
 /** Z spans (min, max) of each segment, downhill order. */

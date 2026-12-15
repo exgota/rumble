@@ -196,12 +196,30 @@ class VictorianBuilder {
     return Math.min(u, this.W - 1 - u, a - this.S, this.B - 1 - a);
   }
 
+  /** Upper California St carries the close-range ornament; back rows stay plain. */
+  get ornate(): boolean {
+    return this.spec.street === 'california';
+  }
+
+  /** Contrasting inset colour for panels, legible even where the lot accent equals its siding. */
+  get panel(): VoxelMat {
+    if (this.accent !== this.plaster) return this.accent;
+    if (this.plaster === VoxelMat.PlasterCream) return VoxelMat.PlasterOchre;
+    if (this.plaster === VoxelMat.PlasterMint) return VoxelMat.PlasterTerracotta;
+    return VoxelMat.PlasterCream;
+  }
+
+  get timberFramed(): boolean {
+    return this.spec.detail === 'full' && this.W >= 30;
+  }
+
   // ---------------------------------------------------------------- build
 
   build(): VictorianHouseInfo {
     const { spec } = this;
     this.layout = this.computeLayout();
     this.buildShell();
+    if (this.timberFramed) this.buildTimberFraming();
     this.buildFoundation();
     this.buildYards();
     this.buildCornerBoards();
@@ -239,6 +257,12 @@ class VictorianBuilder {
     const bayW = angled ? ANGLED_BAY_WIDTH : SQUARE_BAY_WIDTH;
     let bay0 = 2;
     let porch0 = W - PORCH_WIDTH - 2;
+    const downhillEntry = spec.street === 'california' && spec.zMin >= 44 && !spec.turret &&
+      ((spec.dir < 0 && spec.zMin >= 62) || spec.dir > 0 && spec.zMin < 55);
+    if (downhillEntry) {
+      porch0 = 2;
+      bay0 = W - bayW - 2;
+    }
     let turret: FacadeLayout['turret'];
     if (spec.turret && spec.exposed === 'low') {
       turret = { centreU: TURRET_RADIUS + 0.5 };
@@ -252,9 +276,12 @@ class VictorianBuilder {
       { s0: bay0 + bayW - 7, w: WINDOW_W },
     ];
     const porchWindow = { s0: porch0 + 3, w: WINDOW_W };
-    const gapStart = bay0 + bayW;
+    const gapStart = downhillEntry ? porch0 + PORCH_WIDTH : bay0 + bayW;
+    const gap = (downhillEntry ? bay0 : porch0) - gapStart;
     const narrow: { s0: number; w: number }[] = [];
-    if (porch0 - gapStart >= 6 && !turret) narrow.push({ s0: gapStart + 2, w: 2 });
+    if (gap >= 18 && !turret && spec.street === 'california') {
+      narrow.push({ s0: gapStart + 2, w: WINDOW_W }, { s0: gapStart + gap - WINDOW_W - 2, w: WINDOW_W });
+    } else if (gap >= 6 && !turret) narrow.push({ s0: gapStart + 2, w: 2 });
     return {
       bay: { u0: bay0, width: bayW, angled },
       porch: { u0: porch0 },
@@ -292,6 +319,34 @@ class VictorianBuilder {
     }
   }
 
+  /**
+   * Members that outlast plaster in a blast: front-wall blocking, braces, jack studs and doubled
+   * headers, plus deeper joists under each front-room ceiling. Openings are cut later.
+   */
+  buildTimberFraming(): void {
+    const { W, S, B } = this;
+    const { windows, bay } = this.layout;
+    const stud = VoxelMat.WoodStud;
+    const wall = S + 1;
+    for (let n = 0; n < 3; n++) {
+      const jf = this.slabTops[n];
+      const joistRow = this.slabTops[n + 1] - 2;
+      const head = jf + 4 + WINDOW_H;
+      for (let u = 2; u < W - 2; u++) this.put(u, wall, jf + 8, stud);
+      for (let h = 0; h < joistRow - jf; h++) {
+        this.put(2 + h, wall, jf + h, stud);
+        this.put(W - 3 - h, wall, jf + h, stud);
+      }
+      for (const { s0, w } of windows[n]) {
+        for (let u = s0 - 1; u <= s0 + w; u++) for (let j = head; j < head + 2; j++) this.put(u, wall, j, stud);
+        for (const u of [s0 - 1, s0 + w]) for (let j = jf; j < head; j++) this.put(u, wall, j, stud);
+      }
+      if (bay) for (let u = bay.u0; u < bay.u0 + bay.width; u++) for (let j = head; j < head + 2; j++) this.put(u, wall, j, stud);
+      // Deeper joists only across the front rooms that shear off; hidden framing is not free to mesh.
+      for (let a = S + 4; a <= S + 20; a += 4) for (let u = 3; u < W - 3; u++) this.put(u, a, joistRow - 1, stud);
+    }
+  }
+
   /** Brick foundation from the sloped ground up to the first floor joists. */
   buildFoundation(): void {
     const { W, S, B, jF1 } = this;
@@ -323,8 +378,10 @@ class VictorianBuilder {
 
   buildCornerBoards(): void {
     for (let j = this.jF1 - 2; j < this.jR; j++) {
-      this.putP(Plane.Front, 0, 0, j, this.trim);
-      this.putP(Plane.Front, this.W - 1, 0, j, this.trim);
+      for (const u of [0, this.W - 1]) {
+        this.putP(Plane.Front, u, 0, j, this.trim);
+        if (this.ornate) this.putP(Plane.Front, u, -1, j, this.trim);
+      }
     }
   }
 
@@ -334,6 +391,7 @@ class VictorianBuilder {
       for (let s = s0; s < s1; s++) {
         for (let j = jf - 2; j < jf; j++) if (this.getP(plane, s, 0, j) === this.plaster) this.putP(plane, s, 0, j, this.accent);
         this.putP(plane, s, -1, jf - 1, this.trim);
+        if (this.ornate && (s - s0) % 3 === 1) this.putP(plane, s, -1, jf - 2, this.trim);
       }
     }
   }
@@ -375,6 +433,7 @@ class VictorianBuilder {
     const { jR, trim, accent } = this;
     for (let s = s0; s < s1; s++) {
       for (let j = jR - 5; j < jR - 3; j++) if (this.getP(plane, s, 0, j) === this.plaster) this.putP(plane, s, 0, j, accent);
+      if (this.ornate && (s - s0) % 6 >= 3) this.putP(plane, s, 0, jR - 4, this.panel);
       if ((s & 1) === 0) this.putP(plane, s, -1, jR - 3, trim);
       if ((s - s0) % 6 === 1) {
         for (let j = jR - 2; j <= jR; j++) this.putP(plane, s, -1, j, trim);
@@ -399,6 +458,15 @@ class VictorianBuilder {
       for (let j = jR - 5; j < jR - 3; j++) if (this.getP(Plane.Front, s, 0, j) === this.plaster) this.putP(Plane.Front, s, 0, j, accent);
       for (let d = -2; d <= 0; d++) this.putP(Plane.Front, s, d, jR - 1, trim);
       this.putP(Plane.Front, s, -1, jR - 2, trim);
+      if (!this.ornate) continue;
+      // Panelled frieze, dentils and scrolled brackets under the eave.
+      if (s % 6 >= 2 && s % 6 <= 4) for (let j = jR - 5; j < jR - 3; j++) this.putP(Plane.Front, s, 0, j, this.panel);
+      if ((s & 1) === 0) this.putP(Plane.Front, s, -1, jR - 3, trim);
+      if (s % 6 === 0) {
+        this.putP(Plane.Front, s, -1, jR - 4, trim);
+        this.putP(Plane.Front, s, -1, jR - 3, trim);
+        this.putP(Plane.Front, s, -2, jR - 2, trim);
+      }
     }
     // Gable walls (front and back): skin, studs, interior skin.
     for (let u = 0; u < W; u++) {
@@ -428,16 +496,24 @@ class VictorianBuilder {
       const mu = m(u);
       this.put(u, S - 1, jR + mu - 1, trim);
       this.put(u, S - 2, jR + mu - 1, trim);
+      // Pendant teeth on the barge board.
+      if (this.ornate && (u & 1) === 0 && mu > 1) this.put(u, S - 2, jR + mu - 2, trim);
     }
     for (let j = jR + half; j < jR + half + 4; j++) {
       this.put(half - 1, S - 2, j, trim);
       this.put(half, S - 2, j, trim);
     }
+    // Very narrow infill roofs have no room above the attic floor for a sash.
+    if (half < 12) return;
     // Gable window with pediment hood.
     this.sash(Plane.Front, half - 2, jR + 4, 4, 6, this.isLit(half, jR + 4), 'pediment');
+    // Small flanking sashes make the triple gable window.
+    if (this.ornate) for (const s0 of [half - 7, half + 5]) this.sash(Plane.Front, s0, jR + 4, 2, 4, this.isLit(s0, jR + 4));
     // Small vent oculus above it.
-    this.putP(Plane.Front, half - 1, 0, jR + 13, VoxelMat.GlassDark);
-    this.putP(Plane.Front, half, 0, jR + 13, VoxelMat.GlassDark);
+    if (half >= 15) {
+      this.putP(Plane.Front, half - 1, 0, jR + 13, VoxelMat.GlassDark);
+      this.putP(Plane.Front, half, 0, jR + 13, VoxelMat.GlassDark);
+    }
   }
 
   // ---------------------------------------------------------------- openings
@@ -473,6 +549,18 @@ class VictorianBuilder {
     }
   }
 
+  /** Raised casing, sill corbels, keystone and inset apron panel around a street-facing sash. */
+  dressWindow(plane: Plane, s0: number, jb: number, w: number, h: number): void {
+    const { trim } = this;
+    for (const s of [s0 - 1, s0 + w]) {
+      for (let j = jb; j < jb + h; j++) this.putP(plane, s, -1, j, trim);
+      this.putP(plane, s, -1, jb - 2, trim);
+    }
+    if (w < 3) return;
+    for (let s = s0; s < s0 + w; s++) for (let j = jb - 3; j < jb - 1; j++) this.putP(plane, s, 0, j, this.panel);
+    this.putP(plane, s0 + Math.floor(w / 2), -1, jb + h + 2, trim);
+  }
+
   buildFacadeWindows(): void {
     const hood = this.spec.style === 'queen_anne' ? 'pediment' : 'flat';
     this.layout.windows.forEach((row, n) => {
@@ -480,6 +568,7 @@ class VictorianBuilder {
       for (const win of row) {
         const h = win.w <= 2 ? WINDOW_H : WINDOW_H;
         this.sash(Plane.Front, win.s0, jb, win.w, h, this.isLit(win.s0, jb), win.w <= 2 ? 'flat' : hood);
+        if (this.ornate) this.dressWindow(Plane.Front, win.s0, jb, win.w, h);
       }
     });
   }
@@ -499,7 +588,10 @@ class VictorianBuilder {
     const hood = this.spec.style === 'queen_anne' ? 'pediment' : 'flat';
     for (let n = 0; n < 3; n++) {
       const jb = this.slabTops[n] + 4;
-      for (let s0 = start; s0 + WINDOW_W < this.B - 3; s0 += 12) this.sash(plane, s0, jb, WINDOW_W, WINDOW_H, this.isLit(s0 + 300, jb), hood);
+      for (let s0 = start; s0 + WINDOW_W < this.B - 3; s0 += 12) {
+        this.sash(plane, s0, jb, WINDOW_W, WINDOW_H, this.isLit(s0 + 300, jb), hood);
+        if (this.ornate) this.dressWindow(plane, s0, jb, WINDOW_W, WINDOW_H);
+      }
     }
   }
 
@@ -511,20 +603,21 @@ class VictorianBuilder {
     const P = BAY_PROJECTION;
     const BW = ANGLED_BAY_WIDTH;
     const jBot = this.slabTops[0] - 2;
-    const jTop = this.slabTops[2] - 2;
+    const floors = this.spec.street === 'california' && this.spec.zMin >= 44 ? 3 : 2;
+    const jTop = this.slabTops[floors] - 2;
     const lo = (t: number): number => b0 + t;
     const hi = (t: number): number => b0 + BW - t; // exclusive
-    this.openFacadeBehindBay(b0 + 2, b0 + BW - 2);
+    this.openFacadeBehindBay(b0 + 2, b0 + BW - 2, floors);
     for (let j = jBot; j < jTop; j++) {
       const slab = this.isSlabRow(j);
       const joist = this.isJoistRow(j);
-      const floor = j >= this.slabTops[1] - 2 ? 1 : 0;
+      const floor = Math.min(floors - 1, Math.floor((j - jBot) / STOREY_CELLS));
       const jf = this.slabTops[floor];
       const winRow = j >= jf + 4 && j < jf + 4 + WINDOW_H;
       const midRow = j === jf + 4 + Math.floor(WINDOW_H / 2);
       const sillRow = j === jf + 3;
       const headRow = j === jf + 4 + WINDOW_H;
-      const belt = j >= this.slabTops[1] - 2 && j < this.slabTops[1];
+      const belt = floor > 0 && j < jf;
       for (let t = 1; t <= P; t++) {
         const a = S - t;
         for (let u = lo(t); u < hi(t); u++) {
@@ -543,6 +636,8 @@ class VictorianBuilder {
           if (belt || sillRow || headRow || j === jBot) m = trim;
           if (frontOuter && (u === lo(P) || u === hi(P) - 1)) m = trim; // corner posts
           if (diag && t === 1) m = trim; // posts where the bay meets the facade
+          const apron = this.ornate && j > jf && j < jf + 3;
+          if (apron && ((frontOuter && u >= lo(P) + 2 && u < hi(P) - 2) || (diag && (t === 2 || t === 3)))) m = this.panel;
           if (winRow && !(frontOuter && (u === lo(P) || u === hi(P) - 1)) && !(diag && t === 1)) {
             const frontWin = u >= lo(P) + 2 && u < hi(P) - 2;
             if (frontOuter) m = frontWin ? AIR : trim;
@@ -554,21 +649,23 @@ class VictorianBuilder {
       }
     }
     // Projecting pilasters and recessed spandrel panels on the upper street.
-    if (this.spec.street === 'california' && this.spec.zMin >= 44) {
-      for (let floor = 0; floor < 2; floor++) {
+    if (floors === 3) {
+      for (let floor = 0; floor < floors; floor++) {
         const base = this.slabTops[floor];
         for (let u = lo(P); u < hi(P); u++) {
           const end = u === lo(P) || u === hi(P) - 1;
           if (end) for (let j = base + 4; j <= base + 13; j++) this.put(u, S - P - 1, j, trim);
           for (let j = base + 13; j <= base + 14; j++) this.put(u, S - P - 1, j, j === base + 13 ? trim : this.accent);
           this.put(u, S - P - 2, base + 14, trim);
-          this.put(u, S - P - 1, base + 1, end ? trim : this.accent);
+          this.put(u, S - P - 1, base + 1, end ? trim : this.panel);
           this.put(u, S - P - 1, base + 2, trim);
         }
       }
     }
+    // Dentil band under each floor line of the two-storey bays (the taller bays carry pilasters).
+    if (this.ornate && floors === 2) this.buildBayDentils(lo(P), hi(P), floors);
     // Protruding sills around the bay outline.
-    for (let floor = 0; floor < 2; floor++) {
+    for (let floor = 0; floor < floors; floor++) {
       const jSill = this.slabTops[floor] + 3;
       for (let t = 1; t <= P + 1; t++)
         for (const u of [lo(t) - 1, hi(t)]) this.put(u, S - t, jSill, trim);
@@ -626,6 +723,8 @@ class VictorianBuilder {
           let m: number = band ? trim : plaster;
           const post = side && (t === 1 || t === P);
           if (post) m = trim;
+          if (this.ornate && !post && j > jf && j < jf + 3 && (side || (frontOuter && frontWins.some(([x0, x1]) => u >= x0 && u < x1))))
+            m = this.panel;
           if (winRow && !post) {
             const inWin = frontWins.some(([x0, x1]) => u >= x0 && u < x1);
             if (frontOuter && !side) m = inWin ? AIR : trim;
@@ -636,6 +735,7 @@ class VictorianBuilder {
         }
       }
     }
+    if (this.ornate) this.buildBayDentils(b0, b0 + BW, 2);
     for (let floor = 0; floor < 2; floor++) {
       const jSill = this.slabTops[floor] + 3;
       for (let u = b0 - 1; u <= b0 + BW; u++) this.put(u, S - P - 1, jSill, trim);
@@ -653,13 +753,18 @@ class VictorianBuilder {
     for (let u = b0; u < b0 + BW; u += 3) this.put(u, S - P - 1, jTop - 1, trim);
   }
 
+  buildBayDentils(u0: number, u1: number, floors: number): void {
+    for (let floor = 0; floor < floors; floor++)
+      for (let u = u0; u < u1; u += 2) this.put(u, this.S - BAY_PROJECTION - 1, this.slabTops[floor] + 14, this.trim);
+  }
+
   bayGlass(floor: number): VoxelMat {
     return this.hash(floor, 0, 0, 41) < 0.45 ? VoxelMat.GlassWarmLit : VoxelMat.GlassDark;
   }
 
-  /** Opens the facade wall behind a bay for floors 1-2 (headers kept) so the bay joins the room. */
-  openFacadeBehindBay(u0: number, u1: number): void {
-    for (let n = 0; n < 2; n++) {
+  /** Open each room to its bay while retaining the floor headers. */
+  openFacadeBehindBay(u0: number, u1: number, floors = 2): void {
+    for (let n = 0; n < floors; n++) {
       const jf = this.slabTops[n];
       for (let j = jf; j < jf + 13; j++) for (let a = this.S; a < this.S + 3; a++) for (let u = u0; u < u1; u++) this.put(u, a, j, AIR);
     }
@@ -690,8 +795,10 @@ class VictorianBuilder {
       for (let a = 1; a < 3; a++) {
         const edge = u === b0 + 1 || u === b0 + bw - 2 || a === 1;
         this.put(u, a, gu, edge ? VoxelMat.BrickWarm : VoxelMat.FoliageDeep);
-        if (!edge && this.hash(u, a, gu, 47) < 0.8) this.put(u, a, gu + 1, VoxelMat.FoliageOlive);
-        if (!edge && this.hash(u, a, gu, 49) < 0.35) this.put(u, a, gu + 2, VoxelMat.FoliageDeep);
+        if (!edge && this.hash(u, a, gu, 47) < 0.8) {
+          this.put(u, a, gu + 1, VoxelMat.FoliageOlive);
+          if (this.hash(u, a, gu, 49) < 0.35) this.put(u, a, gu + 2, VoxelMat.FoliageDeep);
+        }
       }
     }
   }
@@ -764,7 +871,7 @@ class VictorianBuilder {
     for (const u of [p0, p0 + PW - 1]) {
       for (let a = bottomA; a < S; a++) {
         const top = surface(a);
-        for (let j = this.g[u]; j <= top; j++) this.put(u, a, j, this.brick(u, a, j));
+        for (let j = this.g[u]; j <= top; j++) this.put(u, a, j, this.ornate && j === top ? trim : this.brick(u, a, j));
         const railTop = top + 4;
         if ((a & 1) === 0 || a === bottomA) for (let j = top + 1; j < railTop; j++) this.put(u, a, j, trim);
         this.put(u, a, railTop, trim);
@@ -783,6 +890,42 @@ class VictorianBuilder {
     }
     // Porch light (warm lantern) beside the door.
     this.put(d0 - 2, back - 1, jF1 + 8, VoxelMat.GlassWarmLit);
+    if (this.ornate) this.buildPortico(p0, surface(S - 1) + 1);
+  }
+
+  /** Arched spandrel, turned posts and bracketed canopy. Everything over the stair stays above head height. */
+  buildPortico(p0: number, base: number): void {
+    const { W, S, jF1, trim } = this;
+    const PW = PORCH_WIDTH;
+    const centre = p0 + Math.floor(PW / 2);
+    const radius = (PW - 2) / 2;
+    for (let u = p0 + 1; u < p0 + PW - 1; u++) {
+      const arch = jF1 + 9 + Math.round(Math.sqrt(radius * radius - (u - centre) * (u - centre)));
+      for (let j = arch; j <= jF1 + 14; j++) this.put(u, S - 1, j, j === arch ? trim : this.panel);
+    }
+    for (const [u, outward] of [
+      [p0, -1],
+      [p0 + PW - 1, 1],
+    ]) {
+      this.put(u, S - 1, jF1 + 14, trim);
+      // Square plinth, mid collar and stepped capital bracket.
+      for (const j of [base, base + 1, jF1 + 4]) {
+        this.put(u, S - 2, j, trim);
+        this.put(u + outward, S - 1, j, trim);
+      }
+      this.put(u, S - 2, jF1 + 11, trim);
+      this.put(u, S - 2, jF1 + 12, trim);
+    }
+    this.put(centre, S - 2, jF1 + 13, trim);
+    this.put(centre, S - 2, jF1 + 14, trim);
+    for (let u = Math.max(0, p0 - 1); u <= Math.min(W - 1, p0 + PW); u++) {
+      if ((u & 1) === 0) this.put(u, S - 2, jF1 + 14, trim);
+      for (let a = S - 3; a < S; a++) {
+        if (a > S - 3) this.put(u, a, jF1 + 15, trim);
+        this.put(u, a, jF1 + 16, trim);
+        if (a > S - 3) this.put(u, a, jF1 + 17, VoxelMat.RoofSlate);
+      }
+    }
   }
 
   // ---------------------------------------------------------------- turret
@@ -885,8 +1028,28 @@ class VictorianBuilder {
           const door = a >= aP + 5 && a < aP + 9 && j < jf + 11;
           if (!door) this.put(uP, a, j, VoxelMat.PlasterCream);
         }
+      if (this.timberFramed) this.buildPartitionStuds(jf, clear, doorU, aP, uP);
       if (spec.detail === 'full') this.buildFurniture(n, jf, aP, uP);
     }
+  }
+
+  /** Stud layer behind each partition's plaster face: plates, 0.8 m studs and framed doorways. */
+  buildPartitionStuds(jf: number, clear: number, doorU: number, aP: number, uP: number): void {
+    const { W, B } = this;
+    const stud = VoxelMat.WoodStud;
+    for (let u = 3; u < W - 3; u++)
+      for (let j = jf; j < jf + clear; j++) {
+        const door = u >= doorU && u < doorU + 4 && j < jf + 11;
+        const jamb = u === doorU - 1 || u === doorU + 4;
+        const header = u >= doorU && u < doorU + 4 && j === jf + 11;
+        if (!door && (jamb || header || (u & 3) === 0 || j === jf || j === jf + clear - 1)) this.put(u, aP + 1, j, stud);
+      }
+    for (let a = aP + 2; a < B - 3; a++)
+      for (let j = jf; j < jf + clear; j++) {
+        const door = a >= aP + 5 && a < aP + 9 && j < jf + 11;
+        const jamb = a === aP + 4 || a === aP + 9;
+        if (!door && (jamb || (a & 3) === 0 || j === jf || j === jf + clear - 1)) this.put(uP + 1, a, j, stud);
+      }
   }
 
   buildFurniture(n: number, jf: number, aP: number, uP: number): void {
@@ -967,7 +1130,7 @@ class VictorianBuilder {
           if (d > r) continue;
           this.put(u, a, jR + 4, VoxelMat.WoodPlank);
           for (let j = jR + 5; j < jR + 12; j++) if (d > r - 1) this.put(u, a, j, (j - jR) % 3 === 0 ? VoxelMat.MetalGunmetal : VoxelMat.WoodPlank);
-          if (d <= r - 1.5) this.put(u, a, jR + 12, VoxelMat.RoofSlate);
+          this.put(u, a, jR + 12, VoxelMat.RoofSlate);
           if (d <= r - 3) this.put(u, a, jR + 13, VoxelMat.RoofSlate);
         }
     } else if (pick < 0.8) {

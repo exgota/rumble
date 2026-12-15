@@ -338,6 +338,8 @@ class MasonryBuilder {
           const row = jf + 20 - Math.floor((d - 1) / 2);
           const stripe = ((s - sL) >> 1) % 2 === 0 ? awning : VoxelMat.PlasterCream;
           this.put(s, -d, row, stripe);
+          // Share a full face at each fold, rather than just a diagonal edge.
+          if (d > 1 && d % 2 === 1) this.put(s, -d, row + 1, stripe);
           if (d === 6) this.put(s, -d, row - 1, stripe);
         }
       }

@@ -1,12 +1,16 @@
 /**
- * Double-ended California Street cable car (visdev_3 #05) at 5 cm voxels.
+ * Double-ended California Street cable car (visdev_1 / visdev_2, visdev_3 #05) at 5 cm voxels.
  *
  * Cable Car Museum roster: 30 ft 3 in x 8 ft x 10 ft 2 in (9.22 x 2.44 x 3.10 m). On the 5 cm
  * lattice the car is 9.2 x 2.4 x 3.1 m. Layout along Z (symmetric fore and aft):
- *   |z| < 2.1      enclosed centre cabin: vermilion lower panels, brass belt rail, cream sash-window band
- *   2.1 .. 4.4     open-sided end sections: outward-facing plank benches, brass grab poles
- *   4.4 .. 4.6     bowed end bulkheads: vermilion dash with warm headlamp, cream window wall, sign box
- * Running boards along both sides, clerestory roof with a raised monitor, gunmetal wheel trucks.
+ *   |z| < 2.1      enclosed centre cabin: inset lower panels, brass belt rail, framed sash windows
+ *   2.1 .. 4.3     open-sided end sections: slatted benches, timber posts, steel grab poles
+ *   4.3 .. 4.6     bowed end bulkheads: divided arched windows, gilded dash, headlamp, bumper, pilot
+ * Cream-edged running boards along both sides, a crowned timber roof with a glazed clerestory and
+ * signal bell, and two trucks with bright-rimmed wheels, leaf springs and wooden track brakes.
+ *
+ * Detail is authored in whole lattice cells: x from the centre plane, y from the rail plane, z from
+ * mid-car, always in the +x/+z quadrant and folded onto the other three.
  *
  * Local axes: +X right, +Y up (y = 0 is the rail plane), +Z forward. Pivot = bottom centre.
  */
@@ -18,10 +22,8 @@ import {
   ImplicitVoxelModel,
   boxShape,
   ellipsoidShape,
-  frustumShape,
   metresToLocalVoxel,
   mirrorSymmetricShape,
-  prismShape,
   shapeFromPredicate,
 } from './assets_geometry';
 
@@ -30,173 +32,315 @@ export const CABLE_CAR_LENGTH_M = 9.2;
 export const CABLE_CAR_WIDTH_M = 2.4;
 export const CABLE_CAR_HEIGHT_M = 3.1;
 
-const HALF_LENGTH = CABLE_CAR_LENGTH_M / 2;
-const BODY_HALF_WIDTH = 1.1;
-const CABIN_HALF_LENGTH = 2.1;
-const END_WALL_Z = 4.4;
-const FLOOR_TOP = 0.7;
-const LETTERBOARD_BOTTOM = 2.5;
-const ROOF_DECK_BOTTOM = 2.7;
-const TRUCK_CENTRE_Z = 3.1;
+const CELL = CABLE_CAR_VOXEL_SIZE_M;
 
-/** Box authored in the +x/+z quadrant, folded to all four quadrants. */
-const quadrantBox = (a: Vec3, b: Vec3): BoundedShape => mirrorSymmetricShape(boxShape(a, b), true, true);
 /** Shape authored in the +x/+z quadrant, folded to all four quadrants. */
 const quadrant = (shape: BoundedShape): BoundedShape => mirrorSymmetricShape(shape, true, true);
 
-/** End-wall bow: the bulkheads curve back by one voxel toward the corners. */
-const endWallBow = (ax: number): number => 0.1 * Math.min(1, (ax / BODY_HALF_WIDTH) ** 2);
+/** Lattice cells [x0, x1) x [y0, y1) x [z0, z1). */
+const cells = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number): BoundedShape =>
+  quadrant(boxShape([x0 * CELL, y0 * CELL, z0 * CELL], [x1 * CELL, y1 * CELL, z1 * CELL]));
 
-export function buildCableCarVolume(): { volume: VoxelVolume; pivot: Vec3 } {
-  const model = new ImplicitVoxelModel();
+/** Lattice index of a folded (non-negative) coordinate. */
+const cellIndex = (metres: number): number => Math.floor(Math.abs(metres) / CELL);
 
-  // --- Running gear: two trucks, each with two axles, at both ends. --------------------------
-  for (const axleZ of [TRUCK_CENTRE_Z - 0.55, TRUCK_CENTRE_Z + 0.55]) {
-    model.add(quadrant(prismShape('x', [0, 0.25, axleZ], 0.25, 0.5, 0.7)), VoxelMat.MetalGunmetal); // wheels on the rails (|x| = 0.6, city_ground RAIL_GAUGE_HALF_CELLS)
-    model.add(quadrant(prismShape('x', [0, 0.25, axleZ], 0.07, 0, 0.85)), VoxelMat.MetalGunmetal); // axle + journal boxes
-    model.add(quadrant(prismShape('x', [0, 0.25, axleZ], 0.1, 0.7, 0.85)), VoxelMat.MetalBrass); // brass journal caps
+/** Cells inside the given index bounds that also satisfy `test`. */
+const cellsWhere = (min: Vec3, max: Vec3, test: (i: number, j: number, k: number) => boolean): BoundedShape =>
+  quadrant(
+    shapeFromPredicate([min[0] * CELL, min[1] * CELL, min[2] * CELL], [max[0] * CELL, max[1] * CELL, max[2] * CELL], (x, y, z) =>
+      test(cellIndex(x), cellIndex(y), cellIndex(z)),
+    ),
+  );
+
+/** End-wall bow in cells: the bulkheads step back toward the corners. */
+const endBow = (i: number): number => (i < 6 ? 0 : i < 19 ? 1 : 2);
+
+/**
+ * Layer of a bowed end bulkhead. Depth 0 is the wall face, -1 the glazing plane behind it, and
+ * positive depths stand proud of the face.
+ */
+const endFace = (x0: number, y0: number, x1: number, y1: number, depth: number, thickness = 1): BoundedShape =>
+  cellsWhere([x0, y0, 83], [x1, y1, 92], (i, _j, k) => {
+    const offset = k - (88 - endBow(i));
+    return offset >= depth && offset < depth + thickness;
+  });
+
+/** Gilded dash ornament, top row first; column 0 sits next to the headlamp. */
+const DASH_ORNAMENT = [
+  '.##########',
+  '.##########',
+  '......####.',
+  '.....####..',
+  '....###....',
+  '...###.....',
+  '..####.....',
+  '.####......',
+  '##########.',
+  '.########..',
+];
+
+/** Cabin sash modules per quarter: jamb, seven-cell light, jamb, pier. */
+const CABIN_WINDOWS = [0, 1, 2, 3].map((n) => 1 + 10 * n);
+/** Open-section timber post stations and the grab-pole stations between them (z cells). */
+const POSTS = [53, 64, 75];
+const GRAB_POLES = [47, 58, 69, 80, 86];
+/** Bench bracket stations (z cells). */
+const BENCH_SUPPORTS = [43, 64, 85];
+const AXLES = [51, 73];
+
+/** Running gear: bright-rimmed wheels, sprung side frames, wooden track brakes (authored for one truck). */
+function addTrucks(model: ImplicitVoxelModel): void {
+  for (const axle of AXLES) {
+    const radial = (j: number, k: number): number => Math.hypot(j + 0.5 - 5, k + 0.5 - axle);
+    const disc = (x0: number, x1: number, radius: number): BoundedShape =>
+      cellsWhere([x0, 0, axle - 6], [x1, 11, axle + 6], (_i, j, k) => radial(j, k) <= radius);
+    model.add(disc(10, 14, 5), VoxelMat.MetalGunmetal); // flange and tread on the rails (|x| = 0.6, city_ground RAIL_GAUGE_HALF_CELLS)
+    model.paint(cellsWhere([13, 0, axle - 6], [14, 11, axle + 6], (_i, j, k) => radial(j, k) > 3.4), VoxelMat.SteelRail); // bright tyre rim
+    model.add(disc(0, 11, 1.4), VoxelMat.MetalGunmetal); // axle
+    model.add(cells(14, 3, axle - 2, 16, 7, axle + 2), VoxelMat.MetalGunmetal); // journal box
+    model.add(cells(14, 4, axle - 1, 17, 6, axle + 1), VoxelMat.MetalBrass); // journal cap
   }
-  model.add(quadrantBox([0.7, 0.15, TRUCK_CENTRE_Z - 0.85], [0.8, 0.45, TRUCK_CENTRE_Z + 0.85]), VoxelMat.MetalGunmetal); // side frames
-  model.add(quadrantBox([0, 0.4, TRUCK_CENTRE_Z - 0.75], [0.8, 0.5, TRUCK_CENTRE_Z + 0.75]), VoxelMat.MetalGunmetal); // bolster plate
-  model.add(quadrantBox([0, 0.3, TRUCK_CENTRE_Z - 0.15], [0.3, 0.5, TRUCK_CENTRE_Z + 0.15]), VoxelMat.MetalGunmetal); // centre bearing
-  model.add(quadrantBox([0, 0.1, 0], [0.1, 0.5, 0.6]), VoxelMat.MetalGunmetal); // grip shank housing through the slot
+  // Equaliser frame: chords, pedestals and a three-leaf spring with its centre buckle.
+  model.add(cells(14, 8, 44, 16, 9, 80), VoxelMat.MetalGunmetal);
+  model.add(cells(14, 3, 53, 16, 4, 71), VoxelMat.MetalGunmetal);
+  for (const z of [45, 77]) model.add(cells(14, 3, z, 16, 10, z + 2), VoxelMat.MetalGunmetal);
+  model.add(cells(14, 7, 54, 16, 8, 70), VoxelMat.SteelRail);
+  model.add(cells(14, 6, 56, 16, 7, 68), VoxelMat.MetalGunmetal);
+  model.add(cells(14, 5, 58, 16, 6, 66), VoxelMat.SteelRail);
+  model.add(cells(14, 4, 60, 17, 8, 64), VoxelMat.DummyBlack);
+  // Wooden track brake shoe on hangers, and a brake block at each wheel.
+  model.add(cells(11, 1, 57, 13, 3, 67), VoxelMat.WoodStud);
+  for (const z of [58, 65]) {
+    model.add(cells(12, 3, z, 13, 9, z + 1), VoxelMat.MetalGunmetal);
+    model.add(cells(12, 8, z, 15, 9, z + 1), VoxelMat.MetalGunmetal);
+  }
+  for (const z of [56, 67]) {
+    model.add(cells(11, 3, z, 13, 7, z + 1), VoxelMat.DummyBlack);
+    model.add(cells(13, 4, z, 15, 5, z + 1), VoxelMat.MetalGunmetal);
+  }
+  model.add(cells(0, 8, 60, 14, 10, 64), VoxelMat.MetalGunmetal); // bolster
+  model.add(cells(0, 6, 59, 6, 8, 65), VoxelMat.MetalGunmetal); // centre bearing
+}
 
-  // --- Underframe, floor, running boards, end fenders. ----------------------------------------
-  model.add(quadrantBox([0, 0.5, 0], [1.0, 0.6, 4.4]), VoxelMat.MetalGunmetal);
-  model.add(quadrantBox([0, 0.6, 0], [BODY_HALF_WIDTH, FLOOR_TOP, 4.4]), VoxelMat.WoodPlank);
-  model.add(quadrantBox([1.1, 0.4, 0], [1.2, 0.5, 4.2]), (x, y, z) => (Math.floor(Math.abs(z) * 10) % 6 === 0 ? VoxelMat.WoodStud : VoxelMat.WoodPlank));
-  for (const bz of [0.45, 1.45, 2.65, 3.75]) model.add(quadrantBox([1.0, 0.4, bz], [1.1, 0.6, bz + 0.1]), VoxelMat.MetalGunmetal); // board brackets
-  model.add(quadrantBox([0, 0.4, 4.4], [0.9, 0.6, HALF_LENGTH]), VoxelMat.MetalGunmetal); // end fender / buffer
+/** Floor frame, running boards, under-floor equipment and the grip that reaches into the slot. */
+function addUnderframe(model: ImplicitVoxelModel): void {
+  model.add(cells(0, 10, 0, 20, 12, 88), VoxelMat.MetalGunmetal);
+  model.add(cells(0, 12, 0, 22, 14, 88), VoxelMat.WoodPlank);
+  model.add(cells(20, 9, 0, 22, 12, 85), VoxelMat.DummyBlack); // side sills
+  model.add(cells(22, 12, 0, 23, 14, 86), (_x, y) => (cellIndex(y) === 13 ? VoxelMat.MetalBrass : VoxelMat.CableCarVermilion));
+  // Running boards: timber tread with a worn nosing, cream fascia and iron hangers.
+  model.add(cells(22, 9, 0, 24, 10, 84), (x) => (cellIndex(x) === 23 ? VoxelMat.WoodStud : VoxelMat.WoodPlank));
+  model.add(cells(23, 8, 0, 24, 9, 84), VoxelMat.CableCarCream);
+  for (const z of [2, 30, 57, 82]) {
+    model.add(cells(20, 8, z, 23, 9, z + 2), VoxelMat.MetalGunmetal);
+    model.add(cells(20, 9, z, 21, 12, z + 2), VoxelMat.MetalGunmetal);
+  }
+  model.add(cells(0, 2, 0, 2, 10, 12), VoxelMat.MetalGunmetal); // grip shank through the slot
+  model.add(cells(0, 2, 0, 3, 4, 16), VoxelMat.MetalGunmetal); // grip jaws
+  model.add(cells(5, 9, 12, 6, 10, 46), VoxelMat.SteelRail); // brake pull rods
+  model.add(cells(13, 6, 9, 19, 10, 27), VoxelMat.MetalGunmetal); // equipment locker
+  model.add(cells(15, 6, 31, 19, 10, 37), VoxelMat.WoodPlank); // sand box
+}
 
-  // --- Enclosed centre cabin. ----------------------------------------------------------------
-  const cabinSideField = (x: number, y: number, z: number): number => {
-    if (y < 1.5) return (y > 0.8 && y < 0.9) || (y > 1.3 && y < 1.4) ? VoxelMat.CableCarCream : VoxelMat.CableCarVermilion;
-    if (y < 1.6) return VoxelMat.MetalBrass;
-    // Sash windows: 0.4 m panes on a 0.6 m pitch, sash bar at 2.0-2.1 m.
-    const az = Math.abs(z);
-    const pane = Math.floor((az - 0.1) / 0.6);
-    const inPane = az > 0.1 && (az - 0.1) % 0.6 < 0.4 && pane < 3;
-    if (inPane && y > 1.7 && y < 2.4) {
-      if (y > 2.0 && y < 2.1) return VoxelMat.CableCarCream;
+/** Enclosed centre cabin: inset panels, framed sash windows and a doorway to each open end. */
+function addCabin(model: ImplicitVoxelModel): void {
+  model.add(cells(20, 14, 0, 22, 50, 42), (_x, y) => {
+    const j = cellIndex(y);
+    return (j >= 16 && j < 28) || j >= 47 ? VoxelMat.CableCarCream : VoxelMat.CableCarVermilion;
+  });
+  for (const jamb of CABIN_WINDOWS) {
+    const pane = (jamb - 1) / 10;
+    // Vermilion inset panel with a thin gilt line.
+    model.paint(cells(21, 18, jamb, 22, 27, jamb + 9), (_x, y, z) => {
+      const j = cellIndex(y), k = cellIndex(z);
+      return j === 18 || j === 26 || k === jamb || k === jamb + 8 ? VoxelMat.MetalBrass : VoxelMat.CableCarVermilion;
+    });
+    // Sash window: painted muntins and arched head on the glazing, proud timber architrave around it.
+    model.paint(cells(21, 32, jamb + 1, 22, 46, jamb + 8), (x, y, z) => {
+      const j = cellIndex(y), k = cellIndex(z) - jamb;
+      if (j === 40 || k === 4 || (j === 45 && (k === 1 || k === 7))) return VoxelMat.WoodStud;
       // Deterministic warm-lit panes (interior lamps) on a few sashes per side.
       const side = x > 0 ? 1 : 0;
       const fore = z > 0 ? 1 : 0;
-      const upper = y > 2.05 ? 1 : 0;
-      const lit = (pane * 7 + side * 3 + fore * 5 + upper * 2) % 4 === 1;
-      return lit ? VoxelMat.GlassWarmLit : VoxelMat.GlassDark;
+      const upper = j > 40 ? 1 : 0;
+      return (pane * 7 + side * 3 + fore * 5 + upper * 2) % 4 === 1 ? VoxelMat.GlassWarmLit : VoxelMat.GlassDark;
+    });
+    for (const k of [jamb, jamb + 8]) model.add(cells(22, 32, k, 23, 46, k + 1), VoxelMat.WoodStud);
+    model.add(cells(22, 46, jamb, 23, 47, jamb + 9), VoxelMat.WoodStud);
+  }
+  model.add(cells(22, 15, 0, 23, 16, 42), VoxelMat.MetalBrass);
+  model.add(cells(22, 30, 0, 23, 31, 42), VoxelMat.MetalBrass); // belt rail
+  model.add(cells(22, 31, 0, 23, 32, 42), VoxelMat.CableCarVermilion); // window sill
+  model.add(cells(22, 48, 0, 23, 49, 42), VoxelMat.MetalBrass);
+
+  // Bulkhead partitions with a central doorway and a glazed light either side.
+  model.add(cells(0, 14, 40, 22, 50, 42), (_x, y) => (cellIndex(y) < 30 ? VoxelMat.CableCarVermilion : VoxelMat.CableCarCream));
+  model.subtract(cells(0, 14, 39, 8, 44, 43));
+  model.add(cells(8, 14, 40, 10, 45, 43), VoxelMat.WoodPlank); // door jambs
+  model.add(cells(0, 44, 40, 10, 46, 43), VoxelMat.WoodStud);
+  model.subtract(cells(11, 30, 41, 19, 44, 42));
+  model.paint(cells(11, 30, 40, 19, 44, 41), VoxelMat.GlassDark);
+  for (const x of [10, 19]) model.add(cells(x, 29, 42, x + 1, 45, 43), VoxelMat.WoodStud);
+  for (const y of [29, 44]) model.add(cells(10, y, 42, 20, y + 1, 43), VoxelMat.WoodStud);
+  model.add(cells(12, 14, 0, 20, 22, 38), VoxelMat.WoodPlank); // longitudinal interior benches
+}
+
+/** Open end section: slatted benches, central spine, posts, grab poles, overhead rail and gong. */
+function addOpenSection(model: ImplicitVoxelModel): void {
+  // Outward-facing bench: seamed timber seat and backrest over iron brackets and a recessed apron.
+  model.add(cells(9, 22, 42, 21, 23, 86), (x) => (cellIndex(x) === 20 ? VoxelMat.WoodStud : VoxelMat.WoodPlank));
+  model.add(cells(9, 23, 42, 11, 33, 86), (_x, y) => (cellIndex(y) % 3 === 2 ? VoxelMat.WoodPlank : VoxelMat.WoodStud));
+  model.add(cells(11, 14, 42, 12, 22, 86), VoxelMat.CableCarVermilion);
+  for (const z of BENCH_SUPPORTS) model.add(cells(18, 14, z, 20, 22, z + 1), VoxelMat.MetalGunmetal);
+  // Spine wall, open above the backrests.
+  model.add(cells(0, 14, 42, 2, 34, 86), (_x, y) => (cellIndex(y) >= 32 ? VoxelMat.CableCarVermilion : VoxelMat.WoodPlank));
+  model.add(cells(0, 34, 64, 2, 54, 66), VoxelMat.WoodStud); // central roof post
+  model.add(cells(0, 46, 42, 2, 48, 86), VoxelMat.WoodPlank);
+
+  // Timber posts with brass shoes and capitals, joined by a header with stepped braces.
+  for (const z of POSTS) {
+    model.add(cells(20, 14, z, 22, 50, z + 2), VoxelMat.WoodStud);
+    for (const y of [14, 42]) model.add(cells(20, y, z, 23, y + 1, z + 2), VoxelMat.MetalBrass);
+  }
+  model.add(cells(20, 14, 42, 22, 50, 44), VoxelMat.CableCarVermilion);
+  model.add(cells(20, 14, 86, 22, 50, 87), VoxelMat.CableCarVermilion);
+  model.add(cells(20, 48, 42, 22, 50, 87), VoxelMat.CableCarVermilion);
+  model.add(cells(21, 47, 42, 23, 48, 87), VoxelMat.MetalBrass);
+  for (const z of [44, ...POSTS.flatMap((p) => [p + 2, p]), 86]) {
+    const along = z === 44 || POSTS.includes(z - 2) ? 1 : -1;
+    for (let step = 0; step < 2; step++) {
+      const k = along > 0 ? z + step : z - 1 - step;
+      model.add(cells(20, 45 + step, k, 21, 48, k + 1), VoxelMat.WoodStud);
     }
-    return VoxelMat.CableCarCream;
-  };
-  model.add(quadrantBox([1.0, FLOOR_TOP, 0], [BODY_HALF_WIDTH, LETTERBOARD_BOTTOM, CABIN_HALF_LENGTH]), cabinSideField);
-  // Cabin partitions with a central doorway into each open section.
-  model.add(quadrantBox([0, FLOOR_TOP, 2.0], [1.0, LETTERBOARD_BOTTOM, CABIN_HALF_LENGTH]), (x, y) =>
-    y < 1.5 ? VoxelMat.CableCarVermilion : VoxelMat.CableCarCream,
-  );
-  model.subtract(quadrantBox([0, FLOOR_TOP, 1.95], [0.4, 2.2, 2.15]));
-  model.add(quadrantBox([0.4, FLOOR_TOP, 2.0], [0.5, 2.2, CABIN_HALF_LENGTH]), VoxelMat.WoodPlank); // door jambs
-  model.add(quadrantBox([0.6, FLOOR_TOP, 0], [1.0, 1.1, 1.9]), VoxelMat.WoodPlank); // longitudinal interior benches
-
-  // --- Open-sided end sections. ---------------------------------------------------------------
-  model.add(quadrantBox([1.0, FLOOR_TOP, CABIN_HALF_LENGTH], [BODY_HALF_WIDTH, 1.1, END_WALL_Z]), (x, y) =>
-    y > 0.8 && y < 0.9 ? VoxelMat.CableCarCream : VoxelMat.CableCarVermilion,
-  ); // dash / kick panels below the benches
-  model.add(quadrantBox([0.4, 1.1, 2.2], [BODY_HALF_WIDTH, 1.2, 4.3]), VoxelMat.WoodPlank); // outward-facing bench seats
-  model.add(quadrantBox([0.4, FLOOR_TOP, 2.2], [0.5, 1.1, 4.3]), VoxelMat.CableCarVermilion); // bench risers
-  model.add(quadrantBox([0.3, 1.2, 2.2], [0.4, 1.7, 4.3]), (x, y) => (Math.floor(y * 10 + 1e-6) % 2 === 0 ? VoxelMat.WoodPlank : VoxelMat.WoodStud)); // slatted backrests
-  model.add(quadrantBox([0, FLOOR_TOP, 2.2], [0.3, 1.7, 4.3]), (x, y) => (y > 1.6 ? VoxelMat.CableCarVermilion : VoxelMat.CableCarCream)); // centre partition
-  // Brass grab poles and the corner posts.
-  for (const pz of [2.75, 3.45, 4.15]) {
-    model.add(quadrant(prismShape('y', [1.05, 0, pz], 0.05, 1.2, LETTERBOARD_BOTTOM)), VoxelMat.MetalBrass);
   }
-  model.add(quadrantBox([1.0, FLOOR_TOP, 2.1], [BODY_HALF_WIDTH, LETTERBOARD_BOTTOM, 2.2]), VoxelMat.CableCarVermilion);
-  model.add(quadrantBox([1.0, FLOOR_TOP, 4.3], [BODY_HALF_WIDTH, LETTERBOARD_BOTTOM, END_WALL_Z]), VoxelMat.CableCarVermilion);
-  model.add(quadrantBox([0.95, 2.3, 2.2], [1.05, 2.4, 4.3]), VoxelMat.MetalBrass); // overhead grab rail
-  // Hanging gong bells over each grip station.
+  // Steel grab poles standing on the running board, gripped by black clamps.
+  for (const z of GRAB_POLES) {
+    model.add(cells(22, 10, z, 23, 50, z + 1), (_x, y) => (cellIndex(y) === 29 || cellIndex(y) === 30 ? VoxelMat.DummyBlack : VoxelMat.SteelRail));
+  }
+  // Overhead brass grab rail.
+  model.add(cells(18, 45, 42, 19, 46, 86), VoxelMat.MetalBrass);
+  for (const z of [...POSTS, 43, 85]) model.add(cells(19, 45, z, 20, 46, z + 1), VoxelMat.MetalGunmetal);
+  // Hanging gong bell over each grip station.
   model.add(quadrant(ellipsoidShape([0, 2.38, 3.55], [0.14, 0.15, 0.14])), VoxelMat.MetalBrass);
-  model.add(quadrantBox([0, 2.45, 3.5], [0.05, ROOF_DECK_BOTTOM, 3.6]), VoxelMat.MetalGunmetal);
+  model.add(cells(0, 49, 70, 1, 54, 72), VoxelMat.MetalGunmetal);
+}
 
-  // --- Bowed end bulkheads: vermilion dash, warm headlamp, cream window wall. ------------------
-  const endWall = shapeFromPredicate([-BODY_HALF_WIDTH, FLOOR_TOP, -4.5], [BODY_HALF_WIDTH, LETTERBOARD_BOTTOM, 4.5], (x, y, z) => {
-    const az = Math.abs(z);
-    const bow = endWallBow(Math.abs(x));
-    return az >= END_WALL_Z - bow && az <= 4.5 - bow;
+/** Bowed bulkheads: gilded dash, headlamp, divided arched windows, bumper beam and pilot. */
+function addEndBulkheads(model: ImplicitVoxelModel): void {
+  model.add(endFace(0, 14, 22, 50, -1, 2), (_x, y) => {
+    const j = cellIndex(y);
+    return j < 33 || j >= 48 ? VoxelMat.CableCarVermilion : VoxelMat.CableCarCream;
   });
-  model.add(endWall, (x, y) => {
-    const ax = Math.abs(x);
-    if (y < 1.6) return y > 0.8 && y < 0.9 ? VoxelMat.CableCarCream : VoxelMat.CableCarVermilion;
-    if (y < 1.7) return VoxelMat.MetalBrass;
-    const pane = (ax < 0.245 || (ax > 0.36 && ax < 0.90)) && y > 1.78 && y < 2.42;
-    if (pane) return VoxelMat.GlassDark;
-    if (ax > 0.97 || y < 1.76 || y > 2.45) return VoxelMat.MetalBrass;
-    return VoxelMat.WoodPlank;
-  });
-  // Headlamp: warm lens in a brass bezel, proud of the dash.
-  model.add(mirrorSymmetricShape(prismShape('z', [0, 1.25, 0], 0.23, 4.45, HALF_LENGTH), false, true), VoxelMat.MetalBrass);
-  model.add(mirrorSymmetricShape(prismShape('z', [0, 1.25, 0], 0.155, 4.5, HALF_LENGTH), false, true), VoxelMat.GlassWarmLit);
-  // Brass dash chevron trim either side of the headlamp.
-  model.paint(
-    shapeFromPredicate([-0.9, 0.9, -4.6], [0.9, 1.3, 4.6], (x, y, z) => {
-      const ax = Math.abs(x);
-      const az = Math.abs(z);
-      if (az < 4.3 || ax < 0.3) return false;
-      return Math.abs(y - (0.95 + (ax - 0.3) * 0.45)) < 0.06;
-    }),
+  model.paint(endFace(20, 33, 22, 48, -1, 2), VoxelMat.CableCarVermilion);
+
+  // Dash: inset gilt frame, mirrored ornament and a blank number plate.
+  for (const y of [15, 29]) model.add(endFace(0, y, 20, y + 1, 1), VoxelMat.MetalBrass);
+  model.add(endFace(19, 16, 20, 29, 1), VoxelMat.MetalBrass);
+  model.add(
+    cellsWhere([6, 17, 83], [17, 27, 92], (i, j, k) => DASH_ORNAMENT[26 - j]?.[i - 6] === '#' && k === 89 - endBow(i)),
     VoxelMat.MetalBrass,
-    [VoxelMat.CableCarVermilion],
   );
+  model.add(endFace(0, 25, 5, 28, 1), (x, y) => (cellIndex(y) === 26 && cellIndex(x) < 4 ? VoxelMat.MetalGunmetal : VoxelMat.MetalBrass));
 
-  // --- Letterboard, roof deck, clerestory monitor. -------------------------------------------
-  model.add(quadrantBox([1.0, LETTERBOARD_BOTTOM, 0], [1.2, ROOF_DECK_BOTTOM, 4.5]), VoxelMat.CableCarVermilion);
-  model.add(
-    quadrant(
-      shapeFromPredicate([0, LETTERBOARD_BOTTOM, 4.3], [1.2, ROOF_DECK_BOTTOM, 4.5], (x, y, z) => z <= 4.5 - endWallBow(x) && z >= 4.3 - endWallBow(x)),
-    ),
-    VoxelMat.CableCarVermilion,
-  );
-  model.add(
-    quadrant(
-      shapeFromPredicate([0, ROOF_DECK_BOTTOM, 0], [1.2, 2.9, 4.55], (x, y, z) => {
-        // Crowned roof deck: 0.1 m at the eaves, 0.2 m at the centreline; rounded ends.
-        const crown = x < 0.7 ? 2.9 : 2.8;
-        return y < crown && z <= 4.55 - endWallBow(x) * 1.5;
-      }),
-    ),
-    (x, y) => (y > 2.8 ? VoxelMat.RoofSlate : VoxelMat.WoodPlank),
-  );
-  model.add(quadrantBox([0, 2.9, 0], [0.6, 3.0, 3.7]), (x, y, z) => {
-    const az = Math.abs(z);
-    const vent = Math.abs(x) > 0.5 && az % 0.5 > 0.15 && az % 0.5 < 0.35;
-    return vent ? VoxelMat.GlassDark : VoxelMat.CableCarCream;
-  });
-  model.add(
-    quadrant(shapeFromPredicate([0, 3.0, 0], [0.7, 3.1, 3.85], (x, y, z) => z < 3.85 - Math.max(0, x - 0.4))),
-    (x) => (Math.floor(Math.abs(x) * 10 + 1e-6) % 3 === 2 ? VoxelMat.WoodStud : VoxelMat.WoodPlank),
-  );
-  // Roof-mounted signal bell at each end (warning gong cover).
-  model.add(quadrant(frustumShape('y', [0, 0, 4.05], 0.16, 0.06, 2.9, 3.1)), VoxelMat.MetalBrass);
+  // Headlamp: gunmetal can, brass bezel and a warm lens proud of the dash.
+  const lampRadius = (i: number, j: number): number => Math.hypot(i + 0.5, j + 0.5 - 20);
+  const lamp = (depth: number, thickness: number, radius: number): BoundedShape =>
+    cellsWhere([0, 15, 83], [5, 25, 92], (i, j, k) => {
+      const offset = k - (88 - endBow(i));
+      return offset >= depth && offset < depth + thickness && lampRadius(i, j) <= radius;
+    });
+  model.add(lamp(1, 2, 4.2), VoxelMat.MetalGunmetal);
+  model.add(lamp(3, 1, 3.8), (x, y) => (lampRadius(cellIndex(x), cellIndex(y)) > 2.7 ? VoxelMat.MetalBrass : VoxelMat.SteelRail));
+  model.paint(lamp(3, 1, 2), VoxelMat.CybercabLightbarWarm);
 
-  // --- Destination sign boxes above each end: cream face, dark frame, no text. ---------------
-  model.add(quadrantBox([0, ROOF_DECK_BOTTOM, 4.3], [0.6, 3.1, HALF_LENGTH]), (x, y, z) => {
-    const ax = Math.abs(x);
-    const face = Math.abs(z) > 4.5 && ax < 0.5 && y > 2.8 && y < 3.0;
-    return face ? VoxelMat.CableCarCream : VoxelMat.MetalGunmetal;
-  });
+  model.add(endFace(0, 30, 22, 31, 1), VoxelMat.MetalBrass);
+  model.add(endFace(0, 31, 22, 32, 1), VoxelMat.CableCarVermilion);
 
-  // Inset varnished frames, gold scroll panels and narrow brass edging.
-  for (const height of [0.74, 1.47, 1.69, 2.48, 2.65]) {
-    model.add(quadrantBox([0, height, 4.45], [1.06, height + 0.055, 4.52]), VoxelMat.MetalBrass);
+  // Three arched lights: divided glazing set back one cell inside proud timber architraves.
+  const windows: Array<[number, number, number]> = [
+    // [first glazed column, end column, muntin column]
+    [0, 5, 1],
+    [9, 16, 12],
+  ];
+  for (const [first, end, muntin] of windows) {
+    model.subtract(endFace(first, 34, end, 46, 0));
+    model.paint(endFace(first, 34, end, 46, -1), (x, y) => (cellIndex(x) === muntin || cellIndex(y) === 41 ? VoxelMat.WoodStud : VoxelMat.GlassDark));
+    model.add(endFace(end - 1, 45, end, 46, 0), VoxelMat.WoodStud);
+    model.add(endFace(end, 33, end + 1, 47, 1), VoxelMat.WoodStud);
+    if (first > 0) {
+      model.add(endFace(first, 45, first + 1, 46, 0), VoxelMat.WoodStud);
+      model.add(endFace(first - 1, 33, first, 47, 1), VoxelMat.WoodStud);
+    }
+    const jamb = first > 0 ? first - 1 : 0;
+    model.add(endFace(jamb, 46, end + 1, 47, 1), VoxelMat.WoodStud);
+    model.add(endFace(jamb, 33, end + 1, 34, 1), VoxelMat.WoodStud);
   }
-  for (const x of [0.29, 0.94]) {
-    model.add(quadrantBox([x, 1.7, 4.4], [x + 0.055, 2.49, 4.51]), VoxelMat.CableCarCream);
-  }
-  model.paint(endWall, (x, y) => {
-    const ax = Math.abs(x);
-    if (y < 0.85 || y > 1.40 || ax < 0.38 || ax > 0.98) return VoxelMat.CableCarVermilion;
-    const bevel = Math.abs(y - 1.13);
-    return ax > 0.78 || bevel < 0.08 || (ax > 0.58 && bevel > 0.19) ? VoxelMat.MetalBrass : VoxelMat.CableCarVermilion;
-  }, [VoxelMat.CableCarVermilion]);
-  model.add(mirrorSymmetricShape(prismShape('z', [0, 1.18, 0], 0.15, 4.52, HALF_LENGTH), false, true), VoxelMat.MetalGunmetal);
-  model.add(mirrorSymmetricShape(prismShape('z', [0, 1.18, 0], 0.085, 4.55, HALF_LENGTH), false, true), VoxelMat.CybercabLightbarWarm);
+  // Corner posts with brass capitals and a steel pole on each corner.
+  model.add(endFace(20, 14, 22, 50, 1), VoxelMat.CableCarVermilion);
+  for (const y of [14, 30, 48]) model.paint(endFace(20, y, 22, y + 1, 1), VoxelMat.MetalBrass);
+
+  // Letterboard across the end, edged top and bottom, with a gilt panel.
+  model.add(endFace(0, 50, 23, 54, -2, 3), VoxelMat.CableCarVermilion);
+  for (const y of [50, 53]) model.add(endFace(0, y, 23, y + 1, 1), VoxelMat.MetalBrass);
+  model.add(endFace(0, 51, 7, 53, 1), VoxelMat.MetalBrass);
+
+  // Heavy timber bumper, coupler and the pale pilot slung beneath it.
+  model.add(cells(0, 9, 86, 22, 14, 92), VoxelMat.DummyBlack);
+  for (const x of [5, 13, 20]) model.paint(cells(x, 11, 91, x + 1, 12, 92), VoxelMat.MetalGunmetal);
+  model.add(cells(0, 10, 90, 3, 12, 92), VoxelMat.MetalGunmetal);
+  model.add(cells(0, 3, 88, 15, 9, 91), VoxelMat.Sidewalk);
+  model.add(cells(0, 3, 88, 15, 4, 91), VoxelMat.MetalGunmetal);
+  model.paint(cells(0, 5, 90, 2, 7, 91), VoxelMat.DummyBlack);
+}
+
+/** Letterboard, crowned timber deck, glazed clerestory, signal bell and marker lamps. */
+function addRoof(model: ImplicitVoxelModel): void {
+  model.add(cells(20, 50, 0, 23, 54, 86), VoxelMat.CableCarVermilion);
+  for (const y of [50, 53]) model.add(cells(23, y, 0, 24, y + 1, 86), VoxelMat.MetalBrass);
+  model.add(cells(23, 51, 0, 24, 53, 14), VoxelMat.MetalBrass);
+
+  /** One roof course ending `end` cells from mid-car (less the bow), with a contrasting rim. */
+  const course = (y: number, halfWidth: number, end: number, rim: number): void => {
+    model.add(cellsWhere([0, y, 0], [halfWidth, y + 1, end], (i, _j, k) => k < end - endBow(i)), (x, _y, z) => {
+      const i = cellIndex(x), k = cellIndex(z);
+      if (i === halfWidth - 1 || k >= end - 1 - endBow(i)) return rim;
+      return i % 4 === 3 ? VoxelMat.WoodPlank : VoxelMat.WoodStud;
+    });
+  };
+  course(54, 24, 91, VoxelMat.CableCarVermilion);
+  course(55, 23, 90, VoxelMat.MetalBrass);
+  course(56, 20, 87, VoxelMat.CableCarVermilion);
+
+  // Clerestory monitor: open the deck crown, then raise glazed side and end walls on it.
+  model.subtract(cells(0, 56, 0, 14, 57, 70));
+  const wall = (_x: number, y: number): number => (cellIndex(y) === 59 ? VoxelMat.WoodStud : VoxelMat.CableCarVermilion);
+  model.add(cells(12, 56, 0, 14, 60, 70), wall);
+  model.add(cells(0, 56, 68, 14, 60, 70), wall);
+  for (let z = 1; z < 64; z += 9) model.paint(cells(13, 57, z, 14, 59, z + 7), VoxelMat.GlassDark);
+  model.paint(cells(2, 57, 69, 11, 59, 70), VoxelMat.GlassDark);
+
+  model.add(cellsWhere([0, 60, 0], [16, 61, 74], (i, _j, k) => k < 74 - Math.max(0, i - 11)), (x, _y, z) => {
+    const i = cellIndex(x), k = cellIndex(z);
+    if (i === 15 || k >= 73 - Math.max(0, i - 11)) return VoxelMat.CableCarVermilion;
+    return i % 4 === 3 ? VoxelMat.WoodPlank : VoxelMat.WoodStud;
+  });
+  model.add(cells(0, 61, 0, 9, 62, 56), (x) => (cellIndex(x) === 8 ? VoxelMat.MetalBrass : VoxelMat.WoodPlank));
+  // Signal bell: a dark dome on a brass seat.
+  model.paint(cells(0, 60, 67, 4, 61, 74), VoxelMat.MetalBrass);
+  model.add(cellsWhere([0, 61, 68], [3, 62, 73], (i, _j, k) => i < 2 || (k > 68 && k < 72)), VoxelMat.DummyBlack);
+  // Red marker lamps at the roof corners.
+  model.add(cells(19, 56, 83, 21, 57, 85), VoxelMat.MetalBrass);
+  model.add(cells(19, 57, 83, 21, 58, 85), VoxelMat.CableCarVermilion);
+}
+
+export function buildCableCarVolume(): { volume: VoxelVolume; pivot: Vec3 } {
+  const model = new ImplicitVoxelModel();
+  addTrucks(model);
+  addUnderframe(model);
+  addCabin(model);
+  addOpenSection(model);
+  addEndBulkheads(model);
+  addRoof(model);
   const placed = model.rasterize({ voxelSizeM: CABLE_CAR_VOXEL_SIZE_M, latticeAnchorM: [0, 0, 0] });
   return { volume: placed.volume, pivot: metresToLocalVoxel(placed, [0, 0, 0]) };
 }

@@ -18,7 +18,7 @@ const module = await build({
       export { CITY_FORMAT, MESH_FORMAT, decodeMeshes, decodeSpawn } from './src/voxel/city_stream';
       export { VoxelOccupancyGrid, SLOT_WORDS } from './src/voxel/occupancy';
       export { WorldMeshCache } from './src/voxel/mesher';
-      export { chunkCoordsOf, WORLD_ORIGIN } from './src/voxel/world';
+      export { chunkCoordsOf, WORLD_ORIGIN, CHUNKS_X, CHUNKS_Y, GRID_X, GRID_Y, GRID_Z } from './src/voxel/world';
     `,
     resolveDir: root,
   },
@@ -27,6 +27,7 @@ const module = await build({
 const {
   buildCybercabAsset, buildCableCarAsset, buildFirstPersonHands, buildSanFranciscoVoxelWorld, VoxelOccupancyGrid, WorldMeshCache, chunkCoordsOf, WORLD_ORIGIN,
   CITY_FORMAT, MESH_FORMAT, decodeMeshes, decodeSpawn, SLOT_WORDS,
+  CHUNKS_X, CHUNKS_Y, GRID_X, GRID_Y, GRID_Z,
 } = await import('data:text/javascript;base64,' + Buffer.from(module.outputFiles[0].contents).toString('base64'));
 
 function buffer(view) { return Buffer.from(view.buffer, view.byteOffset, view.byteLength); }
@@ -131,6 +132,34 @@ for (const [id, words] of meshes.chunkMeshes) {
 }
 
 const verify = process.argv.includes('--verify');
+if (verify) {
+  // Flood the actual decoded scene before any world edits. The narrowest
+  // valid connection is a shared voxel face, as in the carving solver.
+  const blocks = restored.world.chunks.map((chunk) => chunk?.solidCount ? chunk.voxels.slice() : null);
+  const queue = new Uint32Array(restored.world.solidVoxelCount);
+  const offsets = [1, -1, 1024, -1024, 524288, -524288];
+  const root = restored.world.chunks.find((chunk) => chunk?.solidCount);
+  assert.ok(root);
+  const start = blocks[root.index].findIndex((value) => value !== 0);
+  blocks[root.index][start] = 0;
+  queue[0] = (root.cx * 16 + (start & 15)) |
+    ((root.cy * 16 + ((start >> 4) & 15)) << 10) | ((root.cz * 16 + (start >> 8)) << 19);
+  let count = 1;
+  for (let head = 0; head < count; head++) {
+    for (const offset of offsets) {
+      const key = queue[head] + offset;
+      const i = key & 1023, j = (key >> 10) & 511, k = key >>> 19;
+      if (i >= GRID_X || j >= GRID_Y || k >= GRID_Z) continue;
+      const row = blocks[(i >> 4) + CHUNKS_X * ((j >> 4) + CHUNKS_Y * (k >> 4))];
+      const local = (i & 15) | ((j & 15) << 4) | ((k & 15) << 8);
+      if (!row || !row[local]) continue;
+      row[local] = 0;
+      queue[count++] = key;
+    }
+  }
+  assert.equal(count, restored.world.solidVoxelCount, 'detached material in the initial world');
+  console.log('Connected initial world:', count, 'solid voxels');
+}
 if (!verify) mkdirSync(output, { recursive: true });
 for (const [key, packet] of Object.entries(packets)) {
   const file = new URL('san_francisco_' + key + '.bin', output);
