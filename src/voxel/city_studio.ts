@@ -1,7 +1,100 @@
-import { CityBuilder, air, brass, brick, cream, glass, iron, light, mint, oak, red, slate, smoked, steel, stone, tile, walnut } from './city_construction';
+import type { ArchitecturalDetail, ArchitecturalKind, QuarterTurns } from './architectural_detail';
+import { CityBuilder, air, black, brick, cream, glass, iron, oak, slate, smoked, steel, stone, tile, walnut } from './city_construction';
 import { masonry } from './city_blocks';
-import { lounge, planter, rack, rug, shelves, table, tree } from './city_furniture';
-import { snap, type Parcel } from './city_survey';
+import { planter, table } from './city_furniture';
+import { point, snap, type Parcel } from './city_survey';
+import {
+  CONFERENCE_POD,
+  COURT_STAIR,
+  COURT_BALUSTRADE,
+  CURTAIN_WALL,
+  GARDEN_BRIDGE,
+  LIBRARY_BOOKCASE,
+  LIBRARY_GALLERY,
+  LIBRARY_READING,
+  LIBRARY_VAULT,
+  SERVER_BLOCK,
+  SERVICE_TUNNEL,
+  SKYBRIDGE_GLASS_M,
+  STUDIO_LOUNGE,
+  SWITCHBACK_STAIR,
+  conferencePodTemplate,
+  courtBalustradeTemplate,
+  courtStairCoreTop,
+  courtStairTemplate,
+  curtainColumnOffsets,
+  curtainOpeningCovers,
+  curtainVisionBay,
+  curtainWallTemplate,
+  gardenBridgeTemplate,
+  glassSkybridgeTemplate,
+  libraryBookcaseTemplate,
+  libraryGalleryTemplate,
+  libraryReadingRoomTemplate,
+  libraryVaultCurve,
+  libraryVaultTemplate,
+  screenCladdingTemplate,
+  serverRackBlockTemplate,
+  serviceTunnelTemplate,
+  skybridgeCoarseTop,
+  skybridgeExtent,
+  studioLoungeTemplate,
+  switchbackStairTemplate,
+  type SwitchbackStairStyle,
+  type BookcaseWall,
+  type CurtainOpening,
+  type SkybridgeSpecification,
+} from './fine_soma_studio';
+import type { VoxelVolume } from './sculpt';
+
+/** Draw distance of fine interiors: rooms are drawn only when the camera is near. */
+const INTERIOR_CULL_M = 48;
+const LIBRARY_CULL_M = 45;
+const BASEMENT_CULL_M = 32;
+
+interface Placement {
+  turns?: QuarterTurns;
+  cullDistanceM?: number;
+  shared?: boolean;
+}
+
+/** Place a fine template with its minimum corner at survey (x, y, z). */
+function place(b: CityBuilder, kind: ArchitecturalKind, x: number, y: number, z: number, volume: VoxelVolume, options: Placement = {}) {
+  const detail: ArchitecturalDetail = { kind, origin: point(x, y, z), volume };
+  if (options.turns) detail.quarterTurns = options.turns;
+  if (options.cullDistanceM !== undefined) detail.cullDistanceM = options.cullDistanceM;
+  if (options.shared) detail.shared = true;
+  b.world.architecturalDetails.push(detail);
+}
+
+// ------------------------------------------------------------------------------------- stairs
+
+/**
+ * The footprint of `CityBuilder.stairs` with only its 20 cm tread and landing cores, wrapped in the
+ * fine switchback template (treads, stringers, soffits and rails). Repeats up `storeys` floors.
+ */
+function switchbackStairs(b: CityBuilder, x: number, y: number, z: number, style: SwitchbackStairStyle, cullDistanceM: number) {
+  const S = SWITCHBACK_STAIR;
+  for (let storey = 0; storey < style.storeys; storey++) {
+    const floor = y + 4 * storey;
+    const start = style.reverse ? z + S.lengthM : z,
+      sign = style.reverse ? -1 : 1;
+    const tread = (a: number, c: number, lo: number, hi: number, top: number) => {
+      const first = start + sign * lo,
+        last = start + sign * hi;
+      b.box(a, top - 0.4, Math.min(first, last), c, top, Math.max(first, last), oak);
+    };
+    b.box(x, floor + 3.4, z, x + S.widthM, floor + 4.01, z + S.lengthM, air);
+    for (let i = 0; i < S.steps; i++) {
+      tread(x, x + S.flightM, i * S.goingM, (i + 1) * S.goingM, floor + S.riseM * (i + 1));
+      tread(x + S.flightM + S.wellM, x + S.widthM, i * S.goingM, (i + 1) * S.goingM, floor + 4 - S.riseM * i);
+    }
+    tread(x, x + S.widthM, S.steps * S.goingM, S.lengthM, floor + S.landingM);
+  }
+  place(b, 'interior', x - S.marginM, y, z - S.marginM, switchbackStairTemplate(style), { cullDistanceM });
+}
+
+// ------------------------------------------------------------------------------------- B1 hall and tunnel
 
 /** The tunnel ceiling and court floor are ordinary supported slabs above a continuous cut. */
 export function lowerHall(b: CityBuilder) {
@@ -12,161 +105,241 @@ export function lowerHall(b: CityBuilder) {
     b.box(x, 0.8, z, east, 1.2, south, slate);
     b.box(x, 4.8, z, east, 5.2, south, stone);
     for (const side of [x, east - 0.2]) b.box(side, 1.2, z, side + 0.2, 4.8, south, cream);
-    for (let station = z + 1; station < south; station += 4) {
-      b.box(x, 4.4, station, east, 4.8, station + 0.4, iron);
-      for (const side of [x + 0.2, east - 0.6]) {
-        b.box(side, 1.2, station, side + 0.4, 4.8, station + 0.4, iron);
-        b.box(side, 2.6, station - 0.2, side + 0.4, 3.2, station, light);
-      }
-      b.box(95, 4.2, station, 97, 4.4, station + 0.4, light);
-    }
   }
+  // Nothing from the buildings above hangs into the cut (the studio's perimeter beam crosses it).
+  b.box(93.2, 1.2, 92.2, 98.8, 4.8, 128, air);
+  b.box(86.2, 1.2, 128.2, 105.8, 4.8, 149.8, air);
   b.box(86, 1.2, 128, 93, 4.8, 128.2, slate);
   b.box(99, 1.2, 128, 106, 4.8, 128.2, slate);
   b.box(86, 1.2, 149.8, 106, 4.8, 150, slate);
   b.box(93, 1.2, 92, 99, 4.8, 92.2, slate);
-  for (const x of [91, 94, 97, 100]) {
-    for (const z of [131, 141]) {
-      for (let i = 0; i < 6; i++) rack(b, x, 1.2, z + i * 1.2);
-      b.box(x, 4.2, z, x + 1.2, 4.4, z + 7.2, iron);
-      b.box(x + 0.2, 4, z, x + 0.4, 4.2, z + 7.2, light);
-      for (let j = 0; j < 2; j++) b.post(x + 0.4, 4.4, z + 0.4 + j * 6, 4.8, 0.2, steel);
+  // Two server blocks share one template; each rack row keeps a 20 cm black core for collision.
+  const servers = serverRackBlockTemplate();
+  const K = SERVER_BLOCK;
+  for (const z of [128, 128 + K.sizeM[2]]) {
+    place(b, 'interior', 90.4, K.baseY, z, servers, { cullDistanceM: BASEMENT_CULL_M, shared: true });
+    for (const row of K.rowsXM)
+      b.box(90.4 + row + K.coreInsetM, K.baseY, z + K.rackZM[0] + K.coreInsetM, 90.4 + row + 1.2 - K.coreInsetM, K.baseY + K.coreHeightM, z + K.rackZM[1] - K.coreInsetM, black);
+  }
+  place(b, 'interior', 93, SERVICE_TUNNEL.baseY, 92.2, serviceTunnelTemplate(), { cullDistanceM: BASEMENT_CULL_M });
+  const steelStair = { finish: 'steel', storeys: 1, upperGuards: true } as const;
+  switchbackStairs(b, 86.8, 1.2, 130, { ...steelStair, reverse: false }, BASEMENT_CULL_M);
+  switchbackStairs(b, 102, 1.2, 142, { ...steelStair, reverse: true }, BASEMENT_CULL_M);
+  switchbackStairs(b, 94, 1.2, 94, { ...steelStair, reverse: false }, BASEMENT_CULL_M);
+  refitLinks(b);
+}
+
+// ------------------------------------------------------------------------------------- skybridges
+
+/**
+ * Replace the 20 cm studio links built by `crossings` with thin cores inside fine assemblies. Runs
+ * after `crossings`, which builds every link in the city.
+ */
+function refitLinks(b: CityBuilder) {
+  // Garden Bridge: flat deck and two planter cores under the planted template.
+  const G = GARDEN_BRIDGE;
+  b.box(93.4, G.baseY, 102, 98.6, 15.4, 122, air);
+  b.box(94, G.deckTopM - G.deckDepthM, 102, 98, G.deckTopM, 122, oak);
+  for (const side of [94, 98 - G.planterM]) b.box(side, G.deckTopM, 102, side + G.planterM, G.deckTopM + G.planterHeightM, 122, oak);
+  place(b, 'district', 94 - G.marginM, G.baseY, 102, gardenBridgeTemplate(20, 4), { turns: 3 });
+  // Glazed links from the library and to the fish hall: a 20 cm deck stepped under the smooth fine floor.
+  const glazed: Array<[SkybridgeSpecification, number, number]> = [
+    [{ lengthM: 20, widthM: 4, startTopM: 15.2, endTopM: 13.2 }, 58, 146],
+    [{ lengthM: 14, widthM: 3.2, startTopM: 13.2, endTopM: 12.2 }, 114, 150.4],
+  ];
+  for (const [spec, x, z] of glazed) {
+    const { baseY, heightM } = skybridgeExtent(spec);
+    const south = z + spec.widthM;
+    // The old link's posts and roof beams reach 0.2 m above the template.
+    b.box(x, baseY, z - 0.4, x + spec.lengthM, baseY + heightM + 0.4, south + 0.4, air);
+    for (let t = 0; t < spec.lengthM - 0.01; t += 0.2) {
+      const top = skybridgeCoarseTop(spec, t);
+      b.box(x + t, top - 0.4, z, x + t + 0.2, top, south, steel);
+      for (const side of [z, south - 0.2]) b.box(x + t, top, side, x + t + 0.2, top + SKYBRIDGE_GLASS_M, side + 0.2, smoked);
     }
+    place(b, 'district', x, baseY, z - 0.2, glassSkybridgeTemplate(spec));
   }
-  b.stairs(86.8, 1.2, 130, steel);
-  b.stairs(102, 1.2, 142, steel, true);
-  b.stairs(94, 1.2, 94, steel);
 }
 
-function conference(b: CityBuilder, x: number, y: number, z: number) {
-  for (const side of [z, z + 5.6]) {
-    b.box(x, y, side, x + 7, y + 3.4, side + 0.2, smoked);
-    for (let i = 0; i <= 6; i += 2) b.post(x + i, y, side, y + 3.6, 0.2, steel);
-    b.box(x + 2, y + 0.8, side, x + 5.6, y + 2.8, side + 0.2, air);
+// ------------------------------------------------------------------------------------- studio
+
+type Side = 'north' | 'south' | 'west' | 'east';
+
+/** Lot-relative frame of one studio face: `u` along the face from its start, `d` inward from the lot line. */
+function sideBox(b: CityBuilder, lot: Parcel, side: Side, u0: number, u1: number, d0: number, d1: number, y0: number, y1: number, m: number) {
+  const { x, z, east, south } = lot;
+  switch (side) {
+    case 'north':
+      return b.box(x + u0, y0, z + d0, x + u1, y1, z + d1, m);
+    case 'south':
+      return b.box(east - u1, y0, south - d1, east - u0, y1, south - d0, m);
+    case 'west':
+      return b.box(x + d0, y0, south - u1, x + d1, y1, south - u0, m);
+    case 'east':
+      return b.box(east - d1, y0, z + u0, east - d0, y1, z + u1, m);
   }
-  b.box(x, y, z, x + 0.4, y + 3.6, z + 5.6, oak);
-  b.box(x + 0.4, y + 1, z + 0.8, x + 0.6, y + 2.8, z + 4.8, stone);
-  b.box(x + 0.4, y + 0.8, z + 0.8, x + 0.8, y + 1, z + 4.8, iron);
-  for (const [h, length, color] of [
-    [2.4, 2, slate],
-    [2, 1, red],
-    [1.6, 1.6, mint],
-  ])
-    b.box(x + 0.6, y + h, z + 1.4, x + 0.8, y + h + 0.2, z + 1.4 + length, color);
-  for (const side of [z, z + 4]) b.box(x + 6.8, y, side, x + 7, y + 3.6, side + 1.8, smoked);
-  b.box(x, y + 3.2, z, x + 7, y + 3.6, z + 5.8, stone);
-  b.box(x + 2, y + 3, z + 2.6, x + 5, y + 3.2, z + 3, light);
-  table(b, x + 3.6, y, z + 2.8, 3.6);
 }
 
-/** Two semi-circular flights about the archive, with continuous plaster stringers.
- * Rasterize radii instead of extruding a smooth mesh. */
-function courtStair(b: CityBuilder) {
-  for (let i = -23; i < 23; i++)
-    for (let j = -23; j < 23; j++) {
-      const radius = Math.hypot(i + 0.5, j + 0.5);
-      if (radius < 13 || radius > 23) continue;
-      const angle = Math.atan2(j + 0.5, i + 0.5) + Math.PI;
-      const step = Math.floor((40 * angle) / (Math.PI * 2));
-      const top = 5.4 + step * 0.2,
-        x = 96 + i * 0.2,
-        z = 139 + j * 0.2;
-      b.box(x, top - 0.6, z, x + 0.2, top, z + 0.2, stone);
-      if (radius < 14.4 || radius > 21.6) {
-        b.box(x, top, z, x + 0.2, top + 1, z + 0.2, stone);
-        b.box(x, top + 1, z, x + 0.2, top + 1.2, z + 0.2, oak);
+const STUDIO_STOREYS = 3;
+const NORTH_SOUTH_OPENINGS: CurtainOpening[] = [
+  { storey: 0, firstBay: 8, bays: 2 },
+  { storey: 2, firstBay: 8, bays: 2 },
+];
+const EAST_WEST_OPENINGS: CurtainOpening[] = [
+  { storey: 0, firstBay: 4, bays: 9 },
+  { storey: 2, firstBay: 3, bays: 2 },
+  { storey: 2, firstBay: 14, bays: 2 },
+];
+/** Openings that are real doorways on each face; the others stay glazed behind a door frame. */
+const STUDIO_DOORS: Record<Side, CurtainOpening[]> = {
+  north: NORTH_SOUTH_OPENINGS,
+  south: [NORTH_SOUTH_OPENINGS[0]],
+  west: [EAST_WEST_OPENINGS[0], EAST_WEST_OPENINGS[1]],
+  east: [EAST_WEST_OPENINGS[0], EAST_WEST_OPENINGS[2]],
+};
+
+/** Curtain walls: fine templates over 20 cm glass cores, column cores and parapet cores. */
+function curtainWalls(b: CityBuilder, lot: Parcel) {
+  const W = CURTAIN_WALL;
+  const northSouth = curtainWallTemplate(lot.east - lot.x, W.outsideM, STUDIO_STOREYS, NORTH_SOUTH_OPENINGS);
+  const eastWest = curtainWallTemplate(lot.south - lot.z, 0, STUDIO_STOREYS, EAST_WEST_OPENINGS);
+  place(b, 'facade', lot.x - W.outsideM, W.baseY, lot.z - W.outsideM, northSouth, { shared: true });
+  place(b, 'facade', lot.x - W.outsideM, W.baseY, lot.south + W.outsideM - W.depthM, northSouth, { turns: 2, shared: true });
+  place(b, 'facade', lot.x - W.outsideM, W.baseY, lot.z, eastWest, { turns: 1, shared: true });
+  place(b, 'facade', lot.east + W.outsideM - W.depthM, W.baseY, lot.z, eastWest, { turns: 3, shared: true });
+  const roof = lot.base + STUDIO_STOREYS * W.storeyM;
+  for (const side of ['north', 'south', 'west', 'east'] as const) {
+    const alongX = side === 'north' || side === 'south';
+    const length = alongX ? lot.east - lot.x : lot.south - lot.z;
+    const openings = alongX ? NORTH_SOUTH_OPENINGS : EAST_WEST_OPENINGS;
+    // North and south cores stop short of the corners, where the west and east cores run through.
+    const first = alongX ? W.coreM * 2 : 0,
+      last = alongX ? length - W.coreM * 2 : length;
+    for (let storey = 0; storey < STUDIO_STOREYS; storey++) {
+      const y = lot.base + storey * W.storeyM;
+      for (let bay = 0; bay * W.bayM < length - 0.01; bay++) {
+        const u0 = Math.max(first, bay * W.bayM),
+          u1 = Math.min(last, (bay + 1) * W.bayM);
+        if (curtainOpeningCovers(STUDIO_DOORS[side], storey, bay)) continue;
+        sideBox(b, lot, side, u0, u1, W.coreM, W.coreM + 0.2, y, y + W.coreHeightM, bay % 3 === 0 ? glass : smoked);
+        if (curtainVisionBay(bay) && !curtainOpeningCovers(openings, storey, bay))
+          sideBox(b, lot, side, bay * W.bayM + 0.2, (bay + 1) * W.bayM - 0.2, W.coreM, W.coreM + 0.2, y + W.sillM, y + W.headM, air);
       }
+      for (const offset of curtainColumnOffsets(length, openings, storey))
+        sideBox(b, lot, side, offset, offset + 0.2, W.columnDepthM, W.columnDepthM + 0.2, y, y + W.storeyM - 0.2, stone);
     }
-  for (const [x, y] of [
-    [88, 5.2],
-    [98.6, 9.2],
-    [88, 13.2],
-  ]) {
-    const start = x,
-      end = x === 88 ? 93.4 : 104;
-    b.box(start, y - 0.4, 138, end, y, 140, stone);
-    b.box(x === 88 ? 91.4 : 98.6, y, 138.8, x === 88 ? 93.4 : 100.6, y + 1.2, 139.2, air);
+    sideBox(b, lot, side, first, last, W.coreM, W.coreM + 0.2, roof, roof + W.parapetM, stone);
   }
-  b.box(95, 5.2, 134, 97, 7.8, 144, oak);
-  for (const side of [94.8, 97])
-    for (let i = 0; i < 5; i++) {
-      b.box(side, 5.4, 134 + i * 2, side + 0.2, 7.6, 135.6 + i * 2, walnut);
-      b.box(side, 6.4, 134.6 + i * 2, side + 0.2, 6.6, 135 + i * 2, brass);
+}
+
+/** Box in a room template's frame, turned half round about the template centre when `turned`. */
+function roomBox(b: CityBuilder, ox: number, oz: number, sizeX: number, sizeZ: number, turned: boolean, box: readonly number[], y0: number, y1: number, m: number) {
+  const [x0, z0, x1, z1] = box;
+  if (turned) b.box(ox + sizeX - x1, y0, oz + sizeZ - z1, ox + sizeX - x0, y1, oz + sizeZ - z0, m);
+  else b.box(ox + x0, y0, oz + z0, ox + x1, y1, oz + z1, m);
+}
+
+/** Conference pods in the north-west and south-east corners, and lounges in the other two. */
+function studioRooms(b: CityBuilder, lot: Parcel) {
+  const P = CONFERENCE_POD;
+  const pod = conferencePodTemplate(STUDIO_STOREYS);
+  const L = STUDIO_LOUNGE;
+  const lounge = studioLoungeTemplate(STUDIO_STOREYS);
+  const baseY = CURTAIN_WALL.baseY;
+  for (const [ox, oz, turned] of [
+    [79, 124.2, false],
+    [105.4, 147.4, true],
+  ] as const) {
+    place(b, 'interior', ox, baseY, oz, pod, { turns: turned ? 2 : 0, cullDistanceM: INTERIOR_CULL_M, shared: true });
+    for (let storey = 0; storey < STUDIO_STOREYS; storey++) {
+      const y = lot.base + storey * CURTAIN_WALL.storeyM;
+      const box = (rect: readonly number[], top: number, m: number) => roomBox(b, ox, oz, P.sizeM[0], P.sizeM[2], turned, rect, y, y + top, m);
+      for (const wall of P.glassWalls) box(wall, P.coreHeightM, smoked);
+      box(P.featureWall, P.coreHeightM, oak);
+      box([P.door[0], P.glassWalls[1][1], P.door[1], P.glassWalls[1][3]], P.doorHeightM, air);
+      box(P.pedestal, P.pedestalHeightM, walnut);
     }
+  }
+  for (const [ox, oz, turned] of [
+    [104.4, 123, false],
+    [79, 147, true],
+  ] as const) {
+    place(b, 'interior', ox, baseY, oz, lounge, { turns: turned ? 2 : 0, cullDistanceM: INTERIOR_CULL_M, shared: true });
+    for (let storey = 0; storey < STUDIO_STOREYS; storey++) {
+      const y = lot.base + storey * CURTAIN_WALL.storeyM;
+      for (const [x0, z0, x1, z1, height] of L.cores) roomBox(b, ox, oz, L.sizeM[0], L.sizeM[2], turned, [x0, z0, x1, z1], y, y + height, walnut);
+    }
+  }
+}
+
+/** Light court: the plaster spiral stair over thin step cores, its landings and the slab-edge balustrades. */
+function lightCourt(b: CityBuilder) {
+  for (let x = 91.2; x < 100.8 - 0.01; x += 0.2)
+    for (let z = 134.2; z < 143.8 - 0.01; z += 0.2) {
+      const top = courtStairCoreTop(snap(x), snap(z));
+      if (top !== null) b.box(x, top - 0.4, z, x + 0.2, top, z + 0.2, stone);
+    }
+  // Landings at the first floor (east) and the second floor (west).
+  b.box(98.6, 8.8, 138, 104, 9.2, 140, stone);
+  b.box(88, 12.8, 138, 93.4, 13.2, 140, stone);
+  place(b, 'interior', 91.2, 4.6, 134.2, courtStairTemplate(), { cullDistanceM: INTERIOR_CULL_M });
+  // Balustrades: north and south share one template; west is open at the second-floor landing and
+  // east at the first-floor landing.
+  const length = 16.4,
+    y = COURT_BALUSTRADE.baseY;
+  const plain = courtBalustradeTemplate(length, []);
+  const options = { cullDistanceM: INTERIOR_CULL_M };
+  place(b, 'interior', 87.8, y, 130.8, plain, { ...options, shared: true });
+  place(b, 'interior', 87.8, y, 146.8, plain, { ...options, turns: 2, shared: true });
+  place(b, 'interior', 87.8, y, 130.8, courtBalustradeTemplate(length, [{ storey: 1, fromM: 7.2, toM: 9.2 }]), { ...options, turns: 1 });
+  place(b, 'interior', 103.8, y, 130.8, courtBalustradeTemplate(length, [{ storey: 0, fromM: 7.2, toM: 9.2 }]), { ...options, turns: 3 });
+}
+
+/**
+ * Fine skins for the sightline screens the street pass builds inside the studio after this file
+ * runs: the archive cabinet through the light-court well and the four slatted partitions. The screens
+ * themselves stay 20 cm boxes, as the sightline proof needs them.
+ */
+function sightlineScreens(b: CityBuilder) {
+  const S = COURT_STAIR;
+  const archiveX = 94.8,
+    archiveZ = 133.8;
+  const archive = screenCladdingTemplate({
+    style: 'archive',
+    sizeM: [2.4, 3.6, 10.4],
+    boxes: [[0.2, 0.2, 2.2, 10.2]],
+    topM: 2.6,
+    // The stair's solid lower flights and the well planter already wrap these cells.
+    skip: (x, y, z) => {
+      const radius = Math.hypot(archiveX + x - S.centreX, archiveZ + z - S.centreZ);
+      return (radius > S.innerM - 0.15 && radius < S.outerM + 0.15 && archiveZ + z < S.centreZ + 0.3) || (radius < 2.2 && y < 0.7);
+    },
+  });
+  place(b, 'interior', archiveX, 5.2, archiveZ, archive, { cullDistanceM: INTERIOR_CULL_M });
+  const partitions = screenCladdingTemplate({
+    style: 'slats',
+    sizeM: [1.2, 3.6, 16],
+    boxes: [
+      [0.2, 0.2, 1, 3.4],
+      [0.2, 12.6, 1, 15.8],
+    ],
+    topM: 2.6,
+  });
+  for (const x of [79.4, 111.4]) place(b, 'interior', x, 5.2, 131, partitions, { cullDistanceM: INTERIOR_CULL_M, shared: true });
 }
 
 export function studio(b: CityBuilder, lot: Parcel) {
-  const { x, z, east, south } = lot;
-  for (let floor = 0; floor <= 3; floor++) {
-    const y = 5.2 + 4 * floor;
+  for (let floor = 0; floor <= STUDIO_STOREYS; floor++) {
+    const y = lot.base + 4 * floor;
     b.floor(lot, floor, stone);
-    if (floor > 0) {
-      b.box(88, y - 0.6, 131, 104, y, 147, air);
-      if (floor < 3) {
-        for (const side of [88, 104])
-          for (const [a, c] of [
-            [131, 137.6],
-            [140.4, 147],
-          ])
-            b.railing(side, a, side, c, y, oak);
-        for (const side of [131, 147]) b.railing(88, side, 104, side, y, oak);
-        for (const start of [131, 141]) b.box(85.6, y, start, 85.8, y + 1.6, start + 4, oak);
-      }
-    }
-    if (floor === 3) break;
-    for (const parallel of [true, false]) {
-      const start = parallel ? z : x,
-        end = parallel ? south : east;
-      for (const edge of parallel ? [x, east] : [z, south]) {
-        const sign = edge === x || edge === z ? 1 : -1;
-        const strip = (a: number, c: number, d: number, h: number, top: number, m: number) => {
-          const p = edge + sign * d;
-          if (parallel) b.box(p - 0.1, y + h, a, p + 0.1, y + top, c, m);
-          else b.box(a, y + h, p - 0.1, c, y + top, p + 0.1, m);
-        };
-        for (let i = 0; start + i * 1.6 < end - 0.01; i++) {
-          const a = start + i * 1.6,
-            c = Math.min(end, a + 1.6);
-          const reveal = 0.2 + (i % 2) * 0.2;
-          strip(a, c, reveal, 0, 3.8, i % 3 === 0 ? glass : smoked);
-          strip(a, a + 0.2, reveal, 0, 4, steel);
-          strip(a, c, 0.2, 3.4, 3.8, slate);
-          strip(a, c, 0, 3.8, 4, stone);
-          strip(a, c, reveal, 1, 1.2, steel);
-          if (i % 3 === 1) strip(a + 0.2, c - 0.2, reveal, 1.2, 3.2, air);
-        }
-      }
-    }
-    for (const side of [80, 86, 106, 112])
-      for (const line of [124, 130, 148, 154]) {
-        if ((side <= 86 && line <= 130) || (side >= 106 && line >= 148)) continue;
-        b.post(side, y, line, y + 3.8, 0.6, stone);
-      }
-    for (const a of [84, 90]) for (const c of [126, 132]) b.post(a, y, c, y + 3.8, 0.6, iron);
-    conference(b, 79.2, y, 124.8);
-    conference(b, 105.8, y, 148.6);
-    lounge(b, 90, y, 149.4, floor % 2 ? slate : mint);
-    lounge(b, 96, y, 149.4, cream);
-    rug(b, 90, y, 152.2, 9, 2.6, slate);
-    for (const a of [93, 101]) table(b, a, y, 126.2, 4.8);
-    b.box(109, y, 124, 112, y + 1, 125, oak);
-    b.box(108.8, y + 1, 123.8, 112.2, y + 1.2, 125.2, stone);
-    if (floor > 0) for (const side of [80, 107]) table(b, side + 2, y, 135, 3);
+    if (floor > 0) b.box(88, y - 0.6, 131, 104, y, 147, air);
   }
-  for (let i = 0; i < 3; i++) b.stairs(80, 5.2 + 4 * i, 146, oak);
-  for (const side of [78, 114]) b.box(side - 0.8, 5.2, 130, side + 0.8, 8.6, 147, air);
-  for (const side of [122, 156]) b.box(94, 5.2, side - 0.8, 98, 8.6, side + 0.8, air);
-  b.box(94, 13.2, 121.6, 98, 16.6, 122.8, air);
-  b.box(77.6, 13.2, 146, 78.8, 16.6, 150, air);
-  b.box(113.2, 13.2, 150, 114.4, 16.6, 154, air);
-  for (const [a, c] of [
-    [90, 133.4],
-    [102, 144.6],
-  ]) {
-    b.post(a, 5.2, c, 5.8, 2, oak);
-    tree(b, a, 5.8, c, 1.3);
-  }
-  courtStair(b);
+  curtainWalls(b, lot);
+  studioRooms(b, lot);
+  lightCourt(b);
+  sightlineScreens(b);
+  // Switchback stairs between every floor up to the roof, along the east side of the court.
+  switchbackStairs(b, 109.6, lot.base, 136, { finish: 'timber', reverse: false, storeys: STUDIO_STOREYS, upperGuards: true }, INTERIOR_CULL_M);
   // Ridge rooflight with inset vents, an open middle and a planted terrace.
   for (const edge of [87.8, 103.8]) b.box(edge, 17, 131, edge + 0.4, 18.2, 147, smoked);
   for (const edge of [131, 146.8]) b.box(88, 17.2, edge, 104, 18.2, edge + 0.2, smoked);
@@ -187,42 +360,71 @@ export function studio(b: CityBuilder, lot: Parcel) {
   for (let j = 0; j < 7; j++) b.box(86, 17 + j * 0.2, 150 + j * 0.2, 90, 17.4 + j * 0.2, 150.2 + j * 0.2, iron);
 }
 
+// ------------------------------------------------------------------------------------- research library
+
+/** Masonry openings of the library walls, as seen from inside, along each bookcase. */
+const LIBRARY_WALLS: Record<'west' | 'east' | 'north' | 'south', BookcaseWall> = {
+  west: { lengthM: 25.2, windowCentresM: [1.2, 4.4, 7.8, 11, 14.2, 17.4, 20.8, 24], windowHalfM: 1, doorCentreM: 14.2 },
+  east: { lengthM: 25.2, windowCentresM: [1.2, 4.4, 7.8, 11, 14.2, 17.4, 20.8, 24], windowHalfM: 1, doorCentreM: 11 },
+  north: { lengthM: 16, windowCentresM: [0.6, 3.4, 6.6, 9.4, 12.6, 15.4], windowHalfM: 0.8, doorCentreM: 6.6 },
+  south: { lengthM: 16, windowCentresM: [0.6, 3.4, 6.6, 9.4, 12.6, 15.4], windowHalfM: 0.8, doorCentreM: 9.4 },
+};
+
+/** Stair openings through the gallery edge, survey metres (x0, z0, x1, z1). */
+const LIBRARY_STAIRS = [
+  [41, 145, 44.4, 150.8],
+  [53.6, 145.8, 57, 151.6],
+] as const;
+
 export function library(b: CityBuilder, lot: Parcel) {
   masonry(b, lot, brick, walnut);
   b.floor(lot, 0, oak);
   b.floor(lot, 1, walnut);
-  b.box(43.4, 10.6, 132, 54.6, 11.2, 150, air);
-  for (const side of [43.4, 54.6]) b.railing(side, 132, side, 150, 11.2, brass);
-  for (const side of [132, 150]) b.railing(43.4, side, 54.6, side, 11.2, brass);
-  for (const y of [7.2, 11.2]) {
-    for (const side of [40.6, 56.8]) for (const start of [132, 143, 147]) shelves(b, side, y, start, start === 132 ? 7 : 4, 4, start + side);
-    for (const a of [41, 51]) shelves(b, a, y, 129, 2.4, 4, a);
-    for (const side of [41.4, 55.4]) for (const c of [133, 137, 142]) b.box(side, y, c, side + 1.2, y + 0.8, c + 1.8, oak);
-  }
-  for (let a = 44.6; a < 54; a += 6) {
-    rug(b, a - 0.8, 7.2, 133, 4.4, 15, red);
-    for (let c = 135; c < 149; c += 5) table(b, a + 1.4, 7.4, c, 3.6, true, true);
-  }
-  b.stairs(41, 7.2, 145, oak);
-  b.box(43.2, 11.2, 145, 43.8, 12.6, 150.4, air);
-  b.box(54.6, 14.8, 145, 58, 15.2, 153, oak);
-  b.stairs(54.4, 11.2, 145.8, oak, true);
+  const G = LIBRARY_GALLERY;
+  const gx = 43,
+    gz = 131.6;
+  const [wx0, wz0, wx1, wz1] = [gx + G.opening[0], gz + G.opening[1], gx + G.opening[2], gz + G.opening[3]];
+  b.box(wx0, G.floorTopM - 0.6, wz0, wx1, G.floorTopM, wz1, air);
+  // 20 cm walnut kerb round the well under the fine balustrade, open where the stairs cross.
+  const inStair = (x: number, z: number) => LIBRARY_STAIRS.some(([x0, z0, x1, z1]) => x >= x0 && x < x1 && z >= z0 && z < z1);
+  for (let x = wx0 - 0.2; x < wx1 + 0.2 - 0.01; x += 0.2)
+    for (let z = wz0 - 0.2; z < wz1 + 0.2 - 0.01; z += 0.2) {
+      const ring = x < wx0 || x >= wx1 - 0.01 || z < wz0 || z >= wz1 - 0.01;
+      if (ring && !inStair(x + 0.1, z + 0.1)) b.box(x, G.floorTopM, z, x + 0.2, G.floorTopM + G.kerbM, z + 0.2, walnut);
+    }
+  switchbackStairs(b, 41, 7.2, 145, { finish: 'timber', reverse: false, storeys: 1, upperGuards: false }, LIBRARY_CULL_M);
+  switchbackStairs(b, 53.6, 11.2, 145.8, { finish: 'timber', reverse: true, storeys: 1, upperGuards: false }, LIBRARY_CULL_M);
+  // Upper landing from the east stair along the bookcase crown to the glazed link door.
+  b.box(53.6, 14.8, 151.6, 58, 15.2, 153, oak);
+  b.box(57, 14.8, 145.6, 58, 15.2, 153, oak);
   b.box(57.4, 15.2, 146, 58.4, 17.2, 150, air);
+  // Barrel roof shell on the smooth vault curve, with the glazed strips and an open ridge, and brick
+  // gables glazed in the lunette.
+  const V = LIBRARY_VAULT;
+  const centre = lot.x + V.centreM + 0.4;
   for (let i = 0; i < 90; i++) {
-    const x = 40 + i * 0.2,
-      t = (i - 44.5) / 45;
-    const y = snap(15.4 + 1.8 * Math.sqrt(1 - t * t));
-    const glazing = Math.abs(t) < 0.22 || Math.abs(Math.abs(t) - 0.62) < 0.12;
-    b.box(x, y - 0.4, 128, x + 0.2, y, 154, glazing ? smoked : tile);
-    for (const side of [128, 153.6]) b.box(x, 15.2, side, x + 0.2, y, side + 0.4, brick);
-    for (const c of [129, 134, 139, 144, 149, 153]) b.box(x, y - 0.8, c, x + 0.2, y, c + 0.4, walnut);
-    if (Math.abs(t) < 0.045) b.box(x, y - 0.4, 129, x + 0.2, y, 153, air);
+    const x = lot.x + i * 0.2,
+      dx = x + 0.1 - centre;
+    const y = snap(libraryVaultCurve(dx));
+    b.box(x, y - V.shellM, lot.z, x + 0.2, y, lot.south, V.glazing(dx / V.halfSpanM) ? smoked : tile);
+    if (Math.abs(dx / V.halfSpanM) < 0.045) b.box(x, y - V.shellM, lot.z + 1, x + 0.2, y, lot.south - 1, air);
+    for (let level = 15.2; level < y - 0.01; level += 0.2) {
+      const lunette = Math.hypot(dx / V.lunette.halfWidthM, (level + 0.1 - V.lunette.sillM) / V.lunette.heightM) < 1;
+      for (const side of [lot.z, lot.south - 0.4]) b.box(x, level, side, x + 0.2, level + 0.2, side + 0.4, lunette ? glass : brick);
+    }
   }
-  for (const c of [129, 134, 139, 144, 149, 153]) {
-    b.box(40, 14.8, c, 58, 15.2, c + 0.4, walnut);
-    b.beam([41, 14.8, c], [45, 16.4, c], 0.4, oak);
-    b.beam([57, 14.8, c], [53, 16.4, c], 0.4, oak);
-    b.post(49, 13.2, c, 15, 0.2, iron);
-    b.post(49, 13, c, 13.4, 1.2, light);
-  }
+  // Fine interiors: four bookcase walls, the gallery, the reading room and two vault modules.
+  const options = { cullDistanceM: LIBRARY_CULL_M };
+  const B = LIBRARY_BOOKCASE;
+  const inside = { x: lot.x + 0.4, z: lot.z + 0.4, east: lot.east - 0.4, south: lot.south - 0.4 };
+  place(b, 'interior', inside.x, B.baseY, inside.z, libraryBookcaseTemplate(LIBRARY_WALLS.west), options);
+  place(b, 'interior', inside.east - B.depthM, B.baseY, inside.z, libraryBookcaseTemplate(LIBRARY_WALLS.east), { ...options, turns: 2 });
+  place(b, 'interior', inside.x + B.depthM, B.baseY, inside.z, libraryBookcaseTemplate(LIBRARY_WALLS.north), { ...options, turns: 3 });
+  place(b, 'interior', inside.x + B.depthM, B.baseY, inside.south - B.depthM, libraryBookcaseTemplate(LIBRARY_WALLS.south), { ...options, turns: 1 });
+  const gaps = LIBRARY_STAIRS.map(([x0, z0, x1, z1]) => [x0 - gx, z0 - gz, x1 - gx, z1 - gz] as const);
+  place(b, 'interior', gx, G.baseY, gz, libraryGalleryTemplate(gaps), options);
+  place(b, 'interior', 43.6, LIBRARY_READING.baseY, 132.8, libraryReadingRoomTemplate(), options);
+  const vault = libraryVaultTemplate();
+  place(b, 'interior', inside.x, V.baseY, inside.z, vault, { ...options, shared: true });
+  place(b, 'interior', inside.x, V.baseY, inside.south - V.sizeM[2], vault, { ...options, turns: 2, shared: true });
 }
