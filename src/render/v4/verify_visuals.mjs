@@ -17,6 +17,9 @@
 //   --board <file>          contact sheet path (default artifacts/v4_voxel_proof_board.jpg)
 //   --settle <n>            override settle frame count
 //   --perf-frames <n>       frames for perf measurement (default 240; 0 skips)
+//   --live                  confirm automatic rendering before the controlled captures
+//   --impact                open a crater in the live street and follow for four seconds
+//   --record                also encode every sequence frame to silent H.264 using ffmpeg
 //   --motion                also capture a 2 s descent and Control to Golden to Control weather sweep
 //   --measure-memory        count explicitly created WebGPU buffers and textures
 //   --source-root <path>    serve an archived revision for a controlled comparison
@@ -32,6 +35,8 @@
 import { mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -60,12 +65,16 @@ function parseArgs(argv) {
     else if (a === '--quality') o.quality = next();
     else if (a === '--dynamic') o.dynamic = true;
     else if (a === '--target') o.target = Number(next());
+    else if (a === '--live') o.live = true;
+    else if (a === '--impact') o.impact = true;
+    else if (a === '--record') o.record = true;
     else if (a === '--motion') o.motion = true;
     else if (a === '--scale') o.scale = Number(next());
     else if (a === '--width') o.width = Number(next());
     else if (a === '--height') o.height = Number(next());
     else throw new Error(`unknown argument ${a}`);
   }
+  if (o.backend && !['webgpu', 'webgl2'].includes(o.backend)) throw new Error('Expected --backend webgpu or webgl2');
   return o;
 }
 
@@ -126,8 +135,13 @@ if (opts.memory) await page.addInitScript(() => {
       const format = resource.format ?? 'buffer';
       let bytes = resource.size;
       if (category === 'textures') {
-        if (!bytesPerPixel[format] || resource.mipLevelCount !== 1) throw new Error('Unhandled allocation format ' + format);
-        bytes = resource.width * resource.height * resource.depthOrArrayLayers * resource.sampleCount * bytesPerPixel[format];
+        if (!bytesPerPixel[format]) throw new Error('Unhandled allocation format ' + format);
+        bytes = 0;
+        for (let level = 0; level < resource.mipLevelCount; level++) {
+          const width = Math.max(1, resource.width >> level), height = Math.max(1, resource.height >> level);
+          const layers = resource.dimension === '3d' ? Math.max(1, resource.depthOrArrayLayers >> level) : resource.depthOrArrayLayers;
+          bytes += width * height * layers * resource.sampleCount * bytesPerPixel[format];
+        }
       }
       allocations.set(resource, { format, bytes });
       totals[category] += bytes;
@@ -158,7 +172,7 @@ page.on('pageerror', (e) => {
 });
 
 const query = new URLSearchParams({ scene: opts.scene, w: String(opts.width), h: String(opts.height) });
-query.set('profile', String(opts.profile));
+if (!opts.live) query.set('profile', String(opts.profile));
 if (opts.scale !== null) query.set('scale', String(opts.scale));
 if (opts.generate) query.set('generate', '1');
 if (opts.quality) query.set('quality', opts.quality);
@@ -178,6 +192,10 @@ if (bootError) {
   process.exit(2);
 }
 const bootMs = Date.now() - bootT0;
+if (opts.live) {
+  await page.waitForFunction(() => window.__rumbleV4.stats().framesSubmitted >= 16);
+  await page.screenshot({ path: path.join(opts.out, 'live.png') });
+}
 const meta = await page.evaluate(() => ({ backend: window.__rumbleV4.backend, shots: window.__rumbleV4.shotNames, titles: window.__rumbleV4.shotTitles, buildMs: window.__rumbleV4.buildMs, info: window.__rumbleV4.sceneInfo, stats: window.__rumbleV4.stats(), glowAudit: window.__rumbleV4.glowAudit(), albedoAudit: window.__rumbleV4.albedoAudit() }));
 log(`backend=${meta.backend} boot=${bootMs}ms sceneBuild=${meta.buildMs.toFixed(0)}ms voxels=${meta.stats.solidVoxels} chunks=${meta.stats.allocatedChunks} quads=${meta.stats.quads}`);
 const gpuInfo = await page.evaluate(async () => {
@@ -243,6 +261,46 @@ const lifecycle = opts.lifecycle ? await page.evaluate(async () => {
   if (initial.quads !== completed.quads || initial.solidVoxels !== completed.solidVoxels || completed.meshQueue?.pending) throw new Error('Edit sequence did not restore the world');
   return { sizes, edits: 12, meshQueue: completed.meshQueue };
 }) : undefined;
+const sequences = {};
+const modes = [...(opts.motion ? ['downhill', 'weather'] : []), ...(opts.impact ? ['impact'] : [])];
+for (const mode of modes) {
+  const samples = [], frames = [];
+  const duration = mode === 'impact' ? 240 : 120;
+  const movie = opts.record ? path.join(opts.out, mode + '.mp4') : undefined;
+  const encoder = movie ? spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'image2pipe',
+    '-framerate', '60', '-vcodec', 'mjpeg', '-i', 'pipe:0', '-an', '-pix_fmt', 'yuv420p',
+    '-c:v', 'libx264', '-crf', '15', '-preset', 'fast', '-movflags', '+faststart', movie],
+    { stdio: ['pipe', 'ignore', 'inherit'] }) : null;
+  const closed = encoder && once(encoder, 'close');
+  try {
+    for (let stop = 0; stop <= duration; stop += 15) {
+      const start = Math.max(0, stop - 14);
+      const batch = await page.evaluate(({ mode, start, stop, record }) =>
+        window.__rumbleV4.sequence(mode, start, stop, record), { mode, start, stop, record: !!encoder });
+      for (const { jpeg, ...frame } of batch) {
+        if (encoder && !encoder.stdin.write(Buffer.from(jpeg, 'base64'))) await once(encoder.stdin, 'drain');
+        samples.push(frame);
+      }
+      const file = path.join(opts.out, mode + '_' + String(stop).padStart(3, '0') + '.png');
+      await page.locator('#view').screenshot({ path: file });
+      frames.push(file);
+    }
+  } finally {
+    encoder?.stdin.end();
+    if (closed && (await closed)[0] !== 0) throw new Error('Failed to encode ' + mode);
+  }
+  if (mode === 'impact') {
+    const edits = samples.filter((sample) => sample.impact);
+    if (edits.length !== 1 || !edits[0].impact.railBroken || edits[0].impact.railsCut !== 2 || !edits[0].impact.removed ||
+        samples.at(-1).solidVoxels >= samples[0].solidVoxels) throw new Error('Impact left the rails or ground intact');
+    if (edits[0].impact.openColumns) throw new Error('The impact exposed the underside of the street');
+  }
+  const peakStep = Math.max(...samples.slice(1).map((sample, i) => Math.abs(sample.luma - samples[i].luma)));
+  const coolHighlights = samples.reduce((total, sample) => total + sample.neon, 0);
+  sequences[mode] = { samples, peakStep, coolHighlights, frames, movie };
+  log(mode, { peakStep, coolHighlights, movie });
+}
+
 // Deliberately outside timed frames. Compare the actual live world after edits
 // against fresh meshing and occupancy generation, including the edges of holes.
 const meshVerification = opts.verifyMesh ? await page.evaluate(async () => {
@@ -272,22 +330,6 @@ const meshVerification = opts.verifyMesh ? await page.evaluate(async () => {
   return { count, quads, errors: mismatch.length, examples: mismatch.slice(0, 10) };
 }) : undefined;
 if (meshVerification) log('mesh audit', meshVerification);
-const sequences = {};
-if (opts.motion) for (const mode of ['downhill', 'weather']) {
-  const samples = [], frames = [];
-  for (let stop = 0; stop <= 120; stop += 15) {
-    const start = Math.max(0, stop - 14);
-    samples.push(...await page.evaluate(({ mode, start, stop }) => window.__rumbleV4.sequence(mode, start, stop), { mode, start, stop }));
-    const file = path.join(opts.out, `${mode}_${String(stop).padStart(3, '0')}.png`);
-    await page.locator('#view').screenshot({ path: file });
-    frames.push(file);
-  }
-  const peakStep = Math.max(...samples.slice(1).map((sample, i) => Math.abs(sample.luma - samples[i].luma)));
-  const coolHighlights = samples.reduce((total, sample) => total + sample.neon, 0);
-  sequences[mode] = { samples, peakStep, coolHighlights, frames };
-  log(mode, { peakStep, coolHighlights });
-}
-
 // ---- contact sheet (composited in-page) ----
 // Board order follows the shot number in the name (shotN_...), not the render order: shots that
 // carve the world render last so the earlier views see the intact city.
@@ -351,51 +393,56 @@ for (const [mode, sequence] of Object.entries(sequences)) {
   writeFileSync(path.join(opts.out, mode + '.jpg'), Buffer.from(board, 'base64'));
 }
 if (opts.compare) {
-  const hero = results.find((shot) => shot.name.startsWith('shot1_'));
-  if (!hero) throw new Error('--compare requires the golden establishing shot');
-  const source = (file, format = 'png') => `data:image/${format};base64,${readFileSync(file).toString('base64')}`;
-  const images = [
-    source(path.join(opts.compare, hero.name + '.png')),
-    source(path.join(repoRoot, 'research/visdev/visdev_1_sf_establishing.jpg'), 'jpeg'),
-    source(hero.file),
+  const comparisons = [
+    ['shot1_', 'visdev_1_sf_establishing.jpg', 'comparison.jpg', 'Visdev 1', [['Facade', 0.23, 0.24], ['Street', 0.43, 0.79], ['Foreground', 0.69, 0.76]]],
+    ['shot6_', 'visdev_2_sf_fracture_collapse.jpg', 'collapse_comparison.jpg', 'Visdev 2', [['Structure', 0.28, 0.48], ['Fire', 0.44, 0.29], ['Impact', 0.52, 0.78]]],
   ];
-  const proof = await sheetPage.evaluate(async ({ images, header }) => {
-    const canvas = document.createElement('canvas');
-    canvas.width = 3 * 1344;
-    canvas.height = 92 + 756 + 44 + 396;
-    const g = canvas.getContext('2d');
-    g.imageSmoothingQuality = 'high';
-    g.fillStyle = '#141515';
-    g.fillRect(0, 0, canvas.width, canvas.height);
-    const titles = ['Original renderer', 'Visdev 1 reference', 'Live WebGPU'];
-    const notes = ['1280 × 720', 'California Street', header];
-    for (let i = 0; i < 3; i++) {
-      const x = i * 1344;
-      const image = new Image();
-      image.src = images[i];
-      await image.decode();
-      g.fillStyle = i === 2 ? '#ffcc79' : '#f5ebd9';
-      g.font = '600 36px system-ui, sans-serif';
-      g.fillText(titles[i], x + 22, 56);
-      g.fillStyle = '#b4afa5';
-      g.font = '500 23px system-ui, sans-serif';
-      g.textAlign = 'right';
-      g.fillText(notes[i], x + 1320, 54);
-      g.textAlign = 'left';
-      g.drawImage(image, x, 92, 1344, 756);
-      g.fillStyle = '#d9d2c8';
-      g.font = '500 21px system-ui, sans-serif';
-      const details = [['Facade', 0.23, 0.24], ['Street', 0.43, 0.79], ['Foreground', 0.69, 0.76]];
-      for (let j = 0; j < details.length; j++) {
-        const [name, cx, cy] = details[j];
-        const w = image.width / 5.7, h = w * 396 / 446;
-        g.fillText(name, x + 448 * j + 12, 878);
-        g.drawImage(image, image.width * cx - w * 0.5, image.height * cy - h * 0.5, w, h, x + j * 448, 892, 446, 396);
+  for (const [prefix, reference, destination, title, details] of comparisons) {
+    const hero = results.find((shot) => shot.name.startsWith(prefix));
+    if (!hero) continue;
+    const source = (file, format = 'png') => `data:image/${format};base64,${readFileSync(file).toString('base64')}`;
+    const images = [
+      source(path.join(opts.compare, hero.name + '.png')),
+      source(path.join(repoRoot, 'research/visdev', reference), 'jpeg'),
+      source(hero.file),
+    ];
+    const proof = await sheetPage.evaluate(async ({ images, header, backend, title, details }) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 3 * 1344;
+      canvas.height = 92 + 756 + 44 + 396;
+      const g = canvas.getContext('2d');
+      g.imageSmoothingQuality = 'high';
+      g.fillStyle = '#141515';
+      g.fillRect(0, 0, canvas.width, canvas.height);
+      const titles = ['Original renderer', title + ' reference', 'Live ' + backend];
+      const notes = ['1280 × 720', 'California Street', header];
+      for (let i = 0; i < 3; i++) {
+        const x = i * 1344;
+        const image = new Image();
+        image.src = images[i];
+        await image.decode();
+        g.fillStyle = i === 2 ? '#ffcc79' : '#f5ebd9';
+        g.font = '600 36px system-ui, sans-serif';
+        g.fillText(titles[i], x + 22, 56);
+        g.fillStyle = '#b4afa5';
+        g.font = '500 23px system-ui, sans-serif';
+        g.textAlign = 'right';
+        g.fillText(notes[i], x + 1320, 54);
+        g.textAlign = 'left';
+        g.drawImage(image, x, 92, 1344, 756);
+        g.fillStyle = '#d9d2c8';
+        g.font = '500 21px system-ui, sans-serif';
+        for (let j = 0; j < details.length; j++) {
+          const [name, cx, cy] = details[j];
+          const w = image.width / 5.7, h = w * 396 / 446;
+          g.fillText(name, x + 448 * j + 12, 878);
+          g.drawImage(image, image.width * cx - w * 0.5, image.height * cy - h * 0.5, w, h, x + j * 448, 892, 446, 396);
+        }
       }
-    }
-    return canvas.toDataURL('image/jpeg', 0.96).split(',')[1];
-  }, { images, header: `${hero.stats.internalSize.join(' × ')} internal   /   ${hero.stats.outputSize.join(' × ')} output` });
-  writeFileSync(path.join(opts.out, 'comparison.jpg'), Buffer.from(proof, 'base64'));
+      return canvas.toDataURL('image/jpeg', 0.96).split(',')[1];
+    }, { images, title, details, backend: meta.backend === 'webgpu' ? 'WebGPU' : 'WebGL2', header: `${hero.stats.internalSize.join(' × ')} internal   /   ${hero.stats.outputSize.join(' × ')} output` });
+    writeFileSync(path.join(opts.out, destination), Buffer.from(proof, 'base64'));
+  }
 }
 mkdirSync(path.dirname(opts.board), { recursive: true });
 writeFileSync(opts.board, Buffer.from(jpgBase64, 'base64'));

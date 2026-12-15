@@ -15,6 +15,7 @@ import { VOXEL_SIZE_M, VoxelMat, type Quat, type Vec3 } from '../../shared/v4_pr
 import type { CityStream } from '../../voxel/city_stream';
 import { buildSanFranciscoVoxelWorld } from '../../voxel/city';
 import { californiaStreetSurfaceY, type GroundPose, type VictorianHouseInfo } from '../../voxel/city_layout';
+import { RAIL_CELLS } from '../../voxel/city_ground';
 import {
   buildCableCarAsset,
   buildCrashTestDummyParts,
@@ -30,7 +31,7 @@ import { Sculptor } from '../../voxel/sculpt';
 import { VoxelWorld, WORLD_ORIGIN } from '../../voxel/world';
 import type { ProofScene } from './proof_entry';
 import type { RumbleV4Renderer } from './renderer';
-import { add, cross, normalize, quatFromAxisAngle, quatFromYawPitchRoll, quatMultiply, quatRotate, scale } from './math';
+import { add, cross, normalize, quatFromAxisAngle, quatFromYawPitchRoll, quatMultiply, quatRotate, scale, sub } from './math';
 
 const deg = (d: number): number => (d * Math.PI) / 180;
 const rx = (a: number): Quat => quatFromAxisAngle([1, 0, 0], a);
@@ -285,9 +286,9 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
     const z0 = house.min[2] + 0.1;
     const z1 = house.max[2] - 0.1;
     // Measure the actual 59 mutations as 59 GPU frames, without advancing simulated time.
-    const camZ = zc + 11.5;
-    const cam = clearCamera(world, [4.6, californiaStreetSurfaceY(camZ) + 1.75, camZ]);
-    const target: Vec3 = [facade[0] - 0.5, f1 + 2.2, zc - 2.5];
+    const camZ = zc + 13.6;
+    const cam = clearCamera(world, [6.4, californiaStreetSurfaceY(camZ) + 1.72, camZ]);
+    const target: Vec3 = [cam[0] - 16.5, cam[1] + 4.7, camZ - 20.0];
     r.setCamera(cam, target, 64);
     r.resetTemporal();
     for (let i = 0; i < 4; i++) { r.render(); await r.finish(); }
@@ -343,7 +344,7 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
     slabVoxels.forEach((v, n) => {
       if (slabIndex < 0 || v > slabVoxels[slabIndex]) slabIndex = n;
     });
-    if (slabIndex >= 0) r.setEntityMotion(slabIds[slabIndex], [4.2, 1.2, 0.6], [0.15, 0.1, -0.95]);
+    if (slabIndex >= 0) r.setEntityMotion(slabIds[slabIndex], [4.2, 1.2, 0.6], [0.15, 0.1, -0.68]);
     // Main charge in the ground-floor front room: blows the porch and bay out under the slab.
     const mainStart = performance.now();
     const main = r.blast(
@@ -360,18 +361,23 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
     const flushStart = performance.now();
     await r.finishMeshing();
     const meshFlushMs = performance.now() - flushStart;
-    r.simulate(0.62);
     r.clearExplosions();
-    r.spawnExplosion([facade[0] + 1.0, f0 + 1.9, zc - 0.4], 3.3, { seed: 5, frozenAge01: 0.1, intensity: 2.2, smoke: 0.8 });
-    r.spawnExplosion([facade[0] + 2.4, f1 + 0.6, zc + 2.6], 3.6, { seed: 12, frozenAge01: 0.5, intensity: 0.3, smoke: 1 });
-    r.spawnExplosion([facade[0] - 0.5, top - 1.5, zc - 3.6], 2.6, { seed: 23, frozenAge01: 0.62, intensity: 0.05, smoke: 1 });
-    r.spawnExplosion([-1.7, sy + 0.9, streetZ], 2.3, { seed: 19, frozenAge01: 0.58, intensity: 0.15, smoke: 1 });
-    r.spawnDust([facade[0] + 3.5, f0 + 1.2, zc + 1], 4.0, { seed: 41, density: 0.035 });
-    // Cable car thrown off the cratered rails, two dummies ragdolling through the blast.
-    r.setEntityTransform(airborneCable, [-1.0, sy + 2.6, streetZ - 12.5], quatMultiply(ry(deg(16)), quatMultiply(rx(deg(-14)), rz(deg(12)))));
+    // The collapse has three luminous lobes above the open rooms. The two
+    // ground plumes are cooler, thinner and leave the broken track in view.
+    r.spawnExplosion([facade[0] + 4.2, f1 + 5.9, zc - 2.4], 3.94, { seed: 5, intensity: 2.15, smoke: 0.60 });
+    r.spawnExplosion([facade[0] + 5.6, f1 + 8.7, zc - 3.2], 2.90, { seed: 12, intensity: 1.73, smoke: 0.82 });
+    r.spawnExplosion([facade[0] + 6.8, f1 + 5.4, zc - 4.9], 2.45, { seed: 23, intensity: 1.56, smoke: 0.76 });
+    r.spawnDust([facade[0] + 3.2, f0 + 0.5, zc + 0.6], 3.0, { seed: 41, density: 0.35, frozen: false });
+    r.spawnDust([-1.7, sy + 0.35, streetZ], 1.7, { seed: 19, density: 0.14, frozen: false });
+    // Impart a linear and rotational impulse to the cable car. The same
+    // fixed steps advance it, the detached house and every loose fragment.
+    const startZ = streetZ - 1.95;
+    r.setEntityTransform(airborneCable, [-1.7, californiaStreetSurfaceY(startZ), startZ], quatMultiply(ry(deg(12)), rx(deg(-10.2))));
+    r.setEntityMotion(airborneCable, [1.28, 4.5, 0.12], [0.35, 0.31, 0.38]);
     r.setEntityVisible(airborneCable, true);
-    poseDummy(r, flyingDummyA, dummyParts, [facade[0] + 4.0, f0 + 3.4, zc - 2.4], quatMultiply(ry(deg(70)), rz(deg(35))), RAGDOLL_FLAIL_A);
-    poseDummy(r, flyingDummyB, dummyParts, [2.2, sy + 2.6, streetZ - 2.0], quatMultiply(ry(deg(-40)), rx(deg(-55))), RAGDOLL_FLAIL_B);
+    r.simulate(0.46);
+    poseDummy(r, flyingDummyA, dummyParts, [2.65, sy + 2.5, zc - 2.2], quatMultiply(ry(deg(70)), rz(deg(35))), RAGDOLL_FLAIL_A);
+    poseDummy(r, flyingDummyB, dummyParts, [3.7, sy + 1.48, zc + 0.2], quatMultiply(ry(deg(-40)), rx(deg(-55))), RAGDOLL_FLAIL_B);
     showTraffic([cam, [facade[0], f0, zc], [-1.7, sy, streetZ]], 12);
     r.setCamera(cam, target, 64);
     const stats = r.stats();
@@ -552,8 +558,37 @@ export async function createProofScene(renderer: RumbleV4Renderer, stream?: Prom
       const firstCableCar = firstCab + layout.placements.cybercabsDriving.length;
       for (const [index, speed] of [[firstCab, -5.4], [firstCableCar + 1, 2.6]]) {
         const actor = traffic[index];
-        const z = actor.position[2] + speed * seconds;
+        const z = 33 + ((actor.position[2] + speed * seconds - 33) % 48 + 48) % 48;
         r.setEntityTransform(actor.id, [actor.position[0], californiaStreetSurfaceY(z), z], actor.rotation);
+      }
+    },
+    streetImpact(r: RumbleV4Renderer, frame: number) {
+      const time = frame / 60;
+      const ease = (t: number) => { const x = Math.min(1, Math.max(0, t)); return x * x * (3 - 2 * x); };
+      const turn = ease((time - 0.15) / 0.7);
+      const travel = ease((time - 0.95) / 2.9);
+      const z = 74 - 4.9 * travel;
+      const x = 1.6 - 1.95 * travel;
+      const y = californiaStreetSurfaceY(z) + 1.70;
+      const centre: Vec3 = [-1.7, californiaStreetSurfaceY(66.9) - 0.18, 66.9];
+      const aim = normalize(sub(centre, [x, y, z]));
+      const forward = normalize(sub(establishing.target, establishing.position));
+      r.setCamera([x, y, z], add([x, y, z], add(scale(forward, 1 - turn), scale(aim, turn))), establishing.fovDeg);
+      if (frame === 54) {
+        const [column, , row] = VoxelWorld.toVoxel(...centre);
+        const rails = RAIL_CELLS.filter((i) => Math.abs(i - column) <= 4)
+          .map((i) => ({ i, top: world.columnTop(i, row) }))
+          .filter(({ i, top }) => world.get(i, top, row) === VoxelMat.SteelRail);
+        const hit = r.blast({ kind: 'sphere', center: centre, radiusM: 1.95, strength: 1.9, seed: 502, scorchRadiusM: 2.24 },
+          { fireball: false, debrisEnergy: 7.1 });
+        r.spawnExplosion(add(centre, [0, 0.62, 0]), 2.25, { seed: 41, intensity: 1.8, smoke: 0.65, lifetime: 2.25 });
+        r.spawnDust(add(centre, [0, 0.32, 0]), 2.05, { seed: 81, density: 0.15, lifetime: 2.4, frozen: false });
+        const railsCut = rails.filter(({ i, top }) => world.get(i, top, row) === VoxelMat.Air).length;
+        let openColumns = 0;
+        for (let k = row - 12; k <= row + 12; k++) for (let i = column - 12; i <= column + 12; i++) {
+          if (world.columnTop(i, k) < 0) openColumns++;
+        }
+        return { center: centre, removed: hit.voxelsRemoved, railBroken: hit.railBroken, railsCut, openColumns, chunks: hit.dirtyChunkKeys.length };
       }
     },
     perfCamera(r: RumbleV4Renderer, t: number) {

@@ -27,15 +27,23 @@ export interface ProofScene {
   preparePerf?(renderer: RumbleV4Renderer): void;
   /** Only the visual motion audit advances traffic, leaving the timed route comparable. */
   animateTraffic?(renderer: RumbleV4Renderer, seconds: number): void;
+  streetImpact?(renderer: RumbleV4Renderer, frame: number): Record<string, unknown> | void;
   info: Record<string, unknown>;
 }
 
 const params = new URLSearchParams(location.search);
 const canvas = document.getElementById('view') as HTMLCanvasElement;
-canvas.width = Number(params.get('w') ?? 1280);
-canvas.height = Number(params.get('h') ?? 720);
-canvas.style.width = canvas.width + 'px';
-canvas.style.height = canvas.height + 'px';
+const live = !params.has('profile');
+function viewport() {
+  const density = Math.min(devicePixelRatio, 2560 / innerWidth, 1440 / innerHeight);
+  return [Math.max(1, Math.round(innerWidth * density)), Math.max(1, Math.round(innerHeight * density))] as const;
+}
+const fit = live && !params.has('w') && !params.has('h');
+const initial = fit ? viewport() : [1280, 720];
+canvas.width = Number(params.get('w') ?? initial[0]);
+canvas.height = Number(params.get('h') ?? initial[1]);
+canvas.style.width = fit ? '100vw' : canvas.width + 'px';
+canvas.style.height = fit ? '100vh' : canvas.height + 'px';
 const forceBackend = (params.get('backend') ?? undefined) as RenderBackendKind | undefined;
 const status = document.getElementById('status')!;
 
@@ -81,13 +89,14 @@ async function boot() {
   const sceneName = params.get('scene') ?? 'sf';
   const stream = sceneName === 'sf' && !params.has('generate') && typeof DecompressionStream !== 'undefined'
     ? import('../../voxel/city_stream').then((module) => module.loadSanFranciscoCity()) : undefined;
+  let playing = false;
   const timings: GpuTiming[] = [];
   const renderer = await RumbleV4Renderer.create(canvas, {
     forceBackend, historyCap: 64, scale: params.has('scale') ? Number(params.get('scale')) : undefined,
     quality: (params.get('quality') ?? undefined) as QualityPreset | undefined,
-    dynamicResolution: params.has('dynamic'),
+    dynamicResolution: params.has('dynamic') || (live && !params.has('scale')),
     targetFrameMs: params.has('target') ? Number(params.get('target')) : undefined,
-    onGpuTiming: (sample) => timings.push(sample),
+    onGpuTiming: (sample) => { if (!playing) timings.push(sample); },
   });
   const measurements = (start: number) => summarizeTimings(
     timings.filter((sample) => !sample.isolated && sample.frame >= start),
@@ -116,6 +125,7 @@ async function boot() {
     shotNames: scene.shots.map((s) => s.name),
     shotTitles: Object.fromEntries(scene.shots.map((s) => [s.name, s.title])),
     async prepareShot(name: string) {
+      playing = false;
       const shot = scene.shots.find((s) => s.name === name);
       if (!shot) throw new Error(`unknown shot ${name}`);
       timings.length = 0;
@@ -152,19 +162,25 @@ async function boot() {
       return { ...summarize(intervals), ...measurements(first + warmup), firstFrameMs, cacheUpdates, firstFrame: timings.find((sample) => sample.frame === first) };
     },
     /** Visual-only sequence. Readback is deliberately separate from the timed benchmark. */
-    async sequence(mode: 'weather' | 'downhill', start: number, stop: number) {
+    async sequence(mode: 'weather' | 'downhill' | 'impact', start: number, stop: number, record = false) {
       if (start === 0) {
-        if (mode === 'weather') await scene.shots[1].prepare(renderer);
+        if (mode === 'impact') {
+          if (!scene.streetImpact) throw new Error('Street impact requires the SF scene');
+          await scene.shots[0].prepare(renderer);
+        } else if (mode === 'weather') await scene.shots[1].prepare(renderer);
         else { scene.preparePerf?.(renderer); scene.perfCamera(renderer, 0); }
         renderer.resetTemporal();
         for (let j = 0; j < 24; j++) { renderer.render(); await renderer.finish(); }
       }
       const samples = [];
       for (let i = start; i <= stop; i++) {
+        let impact: Record<string, unknown> | void = undefined;
         if (mode === 'weather') renderer.setWeatherPhase(0.5 - 0.5 * Math.cos(Math.PI * i / 60));
+        else if (mode === 'impact') impact = scene.streetImpact?.(renderer, i);
         else { scene.perfCamera(renderer, i / 60); scene.animateTraffic?.(renderer, i / 60); }
         renderer.update(1 / 60);
         renderer.render();
+        const jpeg = record ? canvas.toDataURL('image/jpeg', 0.97).split(',')[1] : undefined;
         meterContext.drawImage(canvas, 0, 0, meter.width, meter.height);
         const data = meterContext.getImageData(0, 0, meter.width, meter.height).data;
         let luma = 0, neon = 0;
@@ -176,7 +192,8 @@ async function boot() {
         }
         await renderer.finish();
         const stats = renderer.stats();
-        samples.push({ frame: i, phase: renderer.weatherPhase, luma: luma * 4 / data.length, neon,
+        samples.push({ frame: i, phase: renderer.weatherPhase, luma: luma * 4 / data.length, neon, jpeg, impact,
+          solidVoxels: stats.solidVoxels, fragments: stats.debris, cache: stats.irradiance,
           shadowRedraws: stats.shadowRedraws, casterRedraws: stats.casterRedraws, scale: stats.resolutionScale });
       }
       await new Promise((resolve) => requestAnimationFrame(resolve));
@@ -259,6 +276,30 @@ async function boot() {
       return auditWarmEmissivePalette(VFX_GLOW_COLORS as Array<{ name: string; rgb: [number, number, number] }>);
     },
   };
+  if (live) {
+    const shot = scene.shots.find(({ name }) => name.startsWith('shot' + (params.get('shot') ?? '1') + '_')) ?? scene.shots[0];
+    await api.prepareShot(shot.name);
+    renderer.render();
+    await renderer.finish();
+    firstFrameMs = performance.now();
+    playing = true;
+    if (fit) window.addEventListener('resize', () => renderer.resize(...viewport()));
+    let last = performance.now();
+    let elapsed = 0;
+    const advance = (now: number) => {
+      if (!playing) return;
+      const step = Math.min(0.05, Math.max(0, (now - last) * 0.001));
+      last = now;
+      elapsed += step;
+      if (shot.name === scene.shots[0].name || shot.name === scene.shots[1]?.name) {
+        scene.animateTraffic?.(renderer, elapsed);
+        renderer.update(step);
+      }
+      renderer.render();
+      requestAnimationFrame(advance);
+    };
+    requestAnimationFrame(advance);
+  }
   (window as unknown as { __rumbleV4: typeof api }).__rumbleV4 = api;
   (window as unknown as { __rumbleV4Ready: boolean }).__rumbleV4Ready = true;
 }
