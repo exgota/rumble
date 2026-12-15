@@ -3,7 +3,7 @@
  * Pure types & constants shared across:
  *   - Worktree 1 (src/voxel/, src/render/v4/): True ~20 cm 3D micro-voxels + WebGPU/WebGL2 voxel raytracing GI
  *   - Worktree 2 (src/sim/): Multi-block SF hill sim, voxel carving, Apex movement, Cybercab traffic, physics-first KOs
- *   - Worktree 3 (src/ui/, src/net/): Live fly-through start overlay, RIVALS 2s 4-slot picker, Apex kinetic visor HUD
+ *   - Worktree 3 (src/ui/, src/net/): Live fly-through start overlay, two-pick loadout, Apex kinetic visor HUD
  */
 
 export const VOXEL_SIZE_M = 0.20; // 5 micro-voxels per meter (Teardown / VisDev 1-2 scale)
@@ -113,54 +113,52 @@ export interface VoxelCarveResult {
   exposedStudCount: number;
 }
 
-/** RIVALS 4-slot loadout system (all items unlocked, zero login) */
-export type LoadoutSlot = 'primary' | 'secondary' | 'melee' | 'utility';
+/** Loadout: pick any two different weapons. Right-click grapple and G C4 charges are universal. */
+export type LoadoutSlot = 'primary' | 'secondary';
 
-export type PrimaryWeaponId =
+/** The six full weapons available in every mode. */
+export type PvpWeaponId =
   | 'rocket_launcher'
+  | 'kinetic_carbine'
   | 'thermal_cutter'
-  | 'kinetic_rifle'
-  | 'frag_mortar';
-
-export type SecondaryWeaponId =
+  | 'frag_mortar'
   | 'gravity_sling'
-  | 'portal_projector'
-  | 'structural_winch';
+  | 'portal_projector';
 
-export type MeleeWeaponId = 'demo_sledge' | 'grapple_blade';
+/** Demolition toys unlocked only in the Solo Sandbox. */
+export type ToyboxWeaponId = 'deep_bore' | 'faultline' | 'winch' | 'vortex_core' | 'airstrike';
 
-export type UtilityWeaponId =
-  | 'vortex_core'
-  | 'demo_charges'
-  | 'smoke_canister'
-  | 'orbital_beacon';
-
-export type V4WeaponId =
-  | PrimaryWeaponId
-  | SecondaryWeaponId
-  | MeleeWeaponId
-  | UtilityWeaponId;
+export type V4WeaponId = PvpWeaponId | ToyboxWeaponId;
 
 export interface PlayerLoadout {
-  primary: PrimaryWeaponId;
-  secondary: SecondaryWeaponId;
-  melee: MeleeWeaponId;
-  utility: UtilityWeaponId;
+  primary: V4WeaponId;
+  secondary: V4WeaponId;
 }
+
+export const PVP_WEAPON_IDS: readonly PvpWeaponId[] = [
+  'rocket_launcher',
+  'kinetic_carbine',
+  'thermal_cutter',
+  'frag_mortar',
+  'gravity_sling',
+  'portal_projector',
+];
+
+export const TOYBOX_WEAPON_IDS: readonly ToyboxWeaponId[] = ['deep_bore', 'faultline', 'winch', 'vortex_core', 'airstrike'];
 
 export const DEFAULT_LOADOUT: PlayerLoadout = {
   primary: 'rocket_launcher',
-  secondary: 'portal_projector',
-  melee: 'demo_sledge',
-  utility: 'vortex_core',
+  secondary: 'kinetic_carbine',
 };
 
 export interface WeaponCatalogEntry {
   id: V4WeaponId;
-  slot: LoadoutSlot;
+  /** False for Solo Sandbox toys. */
+  pvp: boolean;
   name: string;
   shortName: string;
   blurb: string;
+  /** Seconds between shots (beam weapons: between damage ticks). */
   cooldownSec: number;
   clipSize?: number;
   /** VisDev 3 grounded industrial accent token (NO neon blue) */
@@ -168,128 +166,106 @@ export interface WeaponCatalogEntry {
 }
 
 export const WEAPON_CATALOG: readonly WeaponCatalogEntry[] = [
-  // Primary
   {
     id: 'rocket_launcher',
-    slot: 'primary',
+    pvp: true,
     name: 'M7 Demolition Launcher',
     shortName: 'LAUNCHER',
-    blurb: 'Carves jagged craters through Victorians and launches players.',
-    cooldownSec: 0.72,
-    clipSize: 4,
+    blurb: 'Fast straight rockets. Catch them mid-air for an instant KO; rocket-jump on your own blast.',
+    cooldownSec: 0.8,
+    clipSize: 3,
     accentHex: '#d97724',
   },
   {
-    id: 'thermal_cutter',
-    slot: 'primary',
-    name: 'Thermal Structural Cutter',
-    shortName: 'CUTTER',
-    blurb: 'Slices load-bearing columns and bay frames cleanly.',
-    cooldownSec: 0.14,
-    accentHex: '#e09132',
-  },
-  {
-    id: 'kinetic_rifle',
-    slot: 'primary',
+    id: 'kinetic_carbine',
+    pvp: true,
     name: 'K-18 Breacher Carbine',
     shortName: 'CARBINE',
-    blurb: 'Fast mid-air Apex duel rifle that chips voxels and shields.',
-    cooldownSec: 0.11,
-    clipSize: 24,
+    blurb: 'Zero-spread hip fire. Breaking a shield shoves the target.',
+    cooldownSec: 0.1,
+    clipSize: 20,
     accentHex: '#c8a15a',
   },
   {
+    id: 'thermal_cutter',
+    pvp: true,
+    name: 'Thermal Structural Cutter',
+    shortName: 'CUTTER',
+    blurb: 'Slices load-bearing frames. Watch the heat bar.',
+    cooldownSec: 0.08,
+    accentHex: '#e09132',
+  },
+  {
     id: 'frag_mortar',
-    slot: 'primary',
+    pvp: true,
     name: 'Lobbed Crater Mortar',
     shortName: 'MORTAR',
-    blurb: 'Arcs heavy shells over rooftops to cave streets and derail cars.',
-    cooldownSec: 1.05,
+    blurb: 'One bounce, one clank, then a crater. A direct hit is a KO.',
+    cooldownSec: 0.95,
     clipSize: 2,
     accentHex: '#c4512c',
   },
-  // Secondary
-  {
-    id: 'portal_projector',
-    slot: 'secondary',
-    name: 'Amber Portal Ring',
-    shortName: 'PORTALS',
-    blurb: 'Links two surfaces; rockets, cars, and players exit at 1.15x speed.',
-    cooldownSec: 0.35,
-    accentHex: '#e59a3a',
-  },
   {
     id: 'gravity_sling',
-    slot: 'secondary',
+    pvp: true,
     name: 'Gravity Sling',
     shortName: 'SLING',
-    blurb: 'Snatches Cybercabs and rubble slabs and hurls them downhill.',
+    blurb: 'Lifts rubble, slabs and Cybercabs and throws them down the hill.',
     cooldownSec: 0.45,
     accentHex: '#c97a34',
   },
   {
-    id: 'structural_winch',
-    slot: 'secondary',
-    name: 'Structural Winch',
-    shortName: 'WINCH',
-    blurb: 'Tethers two structures or vehicles together under high tension.',
-    cooldownSec: 0.4,
-    accentHex: '#b88b4a',
+    id: 'portal_projector',
+    pvp: true,
+    name: 'Amber Portal Ring',
+    shortName: 'PORTALS',
+    blurb: 'A 3 m entry and exit; flights leave 1.15x faster.',
+    cooldownSec: 0.3,
+    accentHex: '#e59a3a',
   },
-  // Melee
   {
-    id: 'demo_sledge',
-    slot: 'melee',
-    name: 'Breach Sledge',
-    shortName: 'SLEDGE',
-    blurb: 'Smashes through plaster walls and knocks foes off ledges.',
-    cooldownSec: 0.55,
+    id: 'deep_bore',
+    pvp: false,
+    name: 'Deep Bore',
+    shortName: 'BORE',
+    blurb: 'Drills three metres into a building, then detonates inside.',
+    cooldownSec: 0.9,
     accentHex: '#b8532e',
   },
   {
-    id: 'grapple_blade',
-    slot: 'melee',
-    name: 'Kinetic Pry-Blade',
-    shortName: 'BLADE',
-    blurb: 'Fast melee lunge that boosts wall-bounce and grapple momentum.',
-    cooldownSec: 0.35,
+    id: 'faultline',
+    pvp: false,
+    name: 'Faultline',
+    shortName: 'FAULT',
+    blurb: 'Three blasts spread across a facade.',
+    cooldownSec: 1.1,
     accentHex: '#d4a656',
   },
-  // Utility
+  {
+    id: 'winch',
+    pvp: false,
+    name: 'Structural Winch',
+    shortName: 'WINCH',
+    blurb: 'Click two points and the cable pulls them together.',
+    cooldownSec: 0.4,
+    accentHex: '#b88b4a',
+  },
   {
     id: 'vortex_core',
-    slot: 'utility',
+    pvp: false,
     name: 'Debris Vortex',
     shortName: 'VORTEX',
-    blurb: 'Swirls loose voxel rubble and vehicles, then slings them out.',
+    blurb: 'Gathers loose rubble and vehicles, then flings them out.',
     cooldownSec: 3.5,
     accentHex: '#d66f28',
   },
   {
-    id: 'demo_charges',
-    slot: 'utility',
-    name: 'Remote C4 Satchels',
-    shortName: 'CHARGES',
-    blurb: 'Plant on piers and press K to drop an entire block at once.',
-    cooldownSec: 1.2,
-    accentHex: '#c94a2b',
-  },
-  {
-    id: 'smoke_canister',
-    slot: 'utility',
-    name: 'Volumetric Smoke',
-    shortName: 'SMOKE',
-    blurb: 'Dense sunlit smoke cloud carvable by rockets and gunfire.',
-    cooldownSec: 4.0,
-    accentHex: '#a89f91',
-  },
-  {
-    id: 'orbital_beacon',
-    slot: 'utility',
-    name: 'Charged Orbital Rod',
-    shortName: 'ORBITAL',
-    blurb: 'Earned kinetic finisher that splits towers into the bay.',
-    cooldownSec: 18.0,
+    id: 'airstrike',
+    pvp: false,
+    name: 'Overhead Strike',
+    shortName: 'STRIKE',
+    blurb: 'Marks a point; a heavy rod drops on it a moment later.',
+    cooldownSec: 2.5,
     accentHex: '#e68422',
   },
 ] as const;
@@ -298,7 +274,7 @@ export type V4MatchMode = 'solo' | '1v1' | '2v2';
 
 export type V4MatchPhase =
   | 'flythrough_start' // Live 3D California St fly-through behind Apex start overlay
-  | 'loadout_pick' // 2-second RIVALS 4-slot picker over live spawn view
+  | 'loadout_pick' // Pick any 2 of 6 weapons over the live spawn view
   | 'countdown' // 3s shared start countdown (can look & swap)
   | 'live' // Active combat / sandbox
   | 'ko_cam' // Brief KO cam + optional [M] switch loadout
@@ -314,27 +290,41 @@ export type ApexMovementState =
   | 'airborne'
   | 'ragdoll';
 
-export type KoCause =
-  | 'rocket'
-  | 'debris_crush'
-  | 'vehicle_crush'
-  | 'wall_slam'
-  | 'bay_ringout'
-  | 'portal_fling'
-  | 'carbine'
-  | 'melee'
-  | 'orbital';
+/**
+ * Why a player was knocked out. Physics causes (wall slam, crush, cable car, bay) and airshots go
+ * through any shield; ELIMINATION is ordinary health reaching zero.
+ */
+export type KoCause = 'AIRSHOT' | 'WALL_SLAM' | 'FACADE_CRUSH' | 'CYBERCAB_CRUSH' | 'CABLE_CAR' | 'BAY_DUNK' | 'ELIMINATION';
 
+export type HitmarkerKind = 'body' | 'head' | 'shield_break' | 'airshot' | 'ko';
+
+/** A damage number to lift off the target (also used for incoming-damage arcs on the victim). */
 export interface DamageFeedbackEvent {
   id: number;
   amount: number;
   cumulative: number;
   kind: 'hit' | 'structural' | 'shield_break' | 'ko';
+  /** True for head hits. */
+  critical: boolean;
   /** Screen-space or world target anchor */
   worldPos?: Vec3;
   /** Incoming angle in radians relative to player forward (for red directional arcs) */
   incomingAngleRad?: number;
+  tick: number;
   timestampMs: number;
+}
+
+/** The KO this player should currently be shown (their own death, or their latest KO). */
+export interface V4KoEvent {
+  id: number;
+  tick: number;
+  cause: KoCause;
+  killerIndex: number;
+  victimIndex: number;
+  killer: string;
+  victim: string;
+  /** Impact speed for wall slams and crushes (m/s), else 0. */
+  impactSpeedMps: number;
 }
 
 export interface V4KillFeedEntry {
@@ -343,6 +333,24 @@ export interface V4KillFeedEntry {
   victim: string;
   cause: KoCause;
   timestampMs: number;
+}
+
+/** A detached facade or slab is creaking and will drop when `secondsLeft` reaches zero. */
+export interface V4CollapseWarning {
+  id: number;
+  position: Vec3;
+  secondsLeft: number;
+}
+
+export type V4C4EventKind = 'thrown' | 'stuck' | 'armed' | 'detonated' | 'defused' | 'recharged';
+
+export interface V4C4Event {
+  id: number;
+  kind: V4C4EventKind;
+  chargeId: number;
+  owner: number;
+  position: Vec3;
+  tick: number;
 }
 
 export interface V4KineticVisorSignals {
@@ -374,11 +382,35 @@ export interface V4HudState {
   speedMps: number;
   loadout: PlayerLoadout;
   activeSlot: LoadoutSlot;
-  slotCooldownFrac: Record<LoadoutSlot, number>; // 0 = ready, 1 = full cooldown
+  activeWeapon: V4WeaponId;
+  slotCooldownFrac: Record<LoadoutSlot, number>; // 0 = ready, 1 = full cooldown or reload
   slotAmmo: Partial<Record<LoadoutSlot, { current: number; max: number }>>;
-  grappleReadyFrac: number; // 0 = ready, 1 = cooling
-  grappleActive: boolean;
-  orbitalChargeFrac: number; // 0..1
+  /** Thermal Cutter heat, 0 = cold, 1 = overheated. */
+  cutterHeatFrac: number;
+  cutterOverheated: boolean;
+  /** Gravity Sling hold distance, lift progress and whether something is held. */
+  slingHoldDistanceM: number;
+  slingLiftFrac: number;
+  slingHolding: boolean;
+  /** Which portal end the next click places (0 entry, 1 exit). */
+  portalNextEnd: 0 | 1;
+  /** Left-arm grapple (right mouse). Always ready: misses cost nothing and there is no cooldown. */
+  leftArmGrappleActive: boolean;
+  grappleAnchor: Vec3 | null;
+  /** C4 charges ready to throw (unlimited in Solo Sandbox). */
+  c4ChargesAvailable: number;
+  /** Seconds until each of the two charges returns; 0 when ready or still deployed. */
+  c4Cooldowns: number[];
+  /** Positions of this player's armed, deployed charges. */
+  c4ArmedPositions: Vec3[];
+  /** Radial ring fill while G is held, 0..1; the charges detonate at 1. */
+  c4DetonateHoldProgress: number;
+  c4Events: V4C4Event[];
+  damageNumbers: DamageFeedbackEvent[];
+  /** Strongest hit landed in the last few ticks, or null. */
+  hitmarkerKind: HitmarkerKind | null;
+  koEvent: V4KoEvent | null;
+  collapseWarning06s: V4CollapseWarning[];
   canQuickSwapLoadout: boolean; // true during respawn/countdown for [M] Switch Loadout
   scoreSelf: number;
   scoreEnemy: number;
@@ -395,7 +427,6 @@ export interface V4HudState {
   fps: number;
   frameMs: number;
   backend: 'webgpu' | 'webgl2';
-  damageEvents: DamageFeedbackEvent[];
   killFeed: V4KillFeedEntry[];
   visor: V4KineticVisorSignals;
 }
