@@ -1,6 +1,6 @@
 /**
  * Sculpted micro-voxel hero entity volumes: Cybercab, SF cable car, articulated crash-test dummy,
- * the six 1.5 cm PvP weapons, the 2.5 cm structural winch and the 1.5 cm ordnance (visdev_3).
+ * the six 1 cm hero PvP weapons, the 2.5 cm structural winch and the 1.5 cm ordnance (visdev_3).
  *
  * Local axes for every asset: +X right, +Y up, +Z forward (vehicle nose / weapon muzzle).
  * `pivot` is expressed in local voxel units (voxel-corner coordinates, may be fractional):
@@ -76,7 +76,7 @@ export function buildCrashTestDummyParts(): CrashDummyPart[] {
   return buildCrashTestDummyPartList();
 }
 
-/** A weapon in its rest pose as one volume (1.5 cm PvP weapons, 2.5 cm winch), pivot at the grip. */
+/** A weapon in its rest pose as one volume (1 cm hero PvP weapons, 2.5 cm winch), pivot at the grip. */
 export function buildWeaponViewmodelAsset(id: ViewmodelWeaponId): HeroVoxelAsset {
   const built = buildWeaponViewmodelVolume(id);
   return { name: id, volume: built.volume, pivot: built.pivot };

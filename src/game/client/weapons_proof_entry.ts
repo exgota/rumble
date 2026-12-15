@@ -1,11 +1,13 @@
 /**
- * Proof page for the six 1.5 cm weapons and their ordnance, served by qa/verify_v5_weapons_ammo.mjs
- * through Vite: weapons_proof.html?backend=webgpu|webgl2.
+ * Proof page for the six 1 cm hero weapons and their ordnance, served by
+ * qa/verify_v5_weapons_ammo.mjs through Vite: weapons_proof.html?backend=webgpu|webgl2.
  *
  * It streams the real San Francisco city into the real renderer and poses everything with the
  * game's own code: ViewmodelAnimator and composeViewmodelParts for the hand-free viewmodels, and
  * the Ordnance class (fed synthetic snapshots) for rockets, shells, C4, portals, tracers, beams,
- * slag and grasp filaments. `window.__weaponsProof` lists the shots and takes them one at a time.
+ * slag and grasp filaments. Hero shots hold each weapon at rest, three-quarter on, filling the
+ * frame against the sky, with the held-weapon shading the game uses. `window.__weaponsProof`
+ * lists the shots and takes them one at a time, and times the GPU with each weapon held.
  */
 import { RumbleV4Renderer } from '../../render/v4/renderer';
 import type { RenderBackendKind } from '../../render/v4/backend';
@@ -23,7 +25,7 @@ import { openings, point } from '../../voxel/city_survey';
 import { composeViewmodelParts } from './first_person';
 import { lookRotation, Ordnance } from './ordnance';
 import { SceneMeshes } from './scene_meshes';
-import { READY_WEAPON, STILL_MOTION, ViewmodelAnimator, type ViewmodelWeaponState } from './viewmodel_animator';
+import { axisAngle, multiplyQuat, READY_WEAPON, STILL_MOTION, ViewmodelAnimator, type ViewmodelWeaponState } from './viewmodel_animator';
 
 const params = new URLSearchParams(location.search);
 const canvas = document.getElementById('view') as HTMLCanvasElement;
@@ -180,6 +182,8 @@ async function main() {
     cab?: { position: Vec3; rotation: Quat } | null;
     settleFrames?: number;
     info?: Record<string, unknown>;
+    /** A fixed camera-space pose for the whole weapon, in place of the animator's. */
+    pose?: { offset: Vec3; rotation: Quat };
   }
 
   /** Build the stage for one weapon shot: idle, fire or its reload-like third frame. */
@@ -268,6 +272,43 @@ async function main() {
         break;
     }
     return staged;
+  }
+
+  /**
+   * A studio view of one weapon at rest: three-quarter on from the seen flank and above, the
+   * composite centred and filling the frame, the sky behind it.
+   */
+  function heroShot(id: PvpWeaponId): Staged {
+    const animator = new ViewmodelAnimator(id);
+    animator.equip(id, true);
+    run(animator, 1.2, loaded(id));
+    const forward = normalize(sub(street.target, street.position));
+    const camera: Camera = { position: street.position, target: add(add(street.position, forward, 40), [0, 1, 0], 14), fov: 18 };
+    const { volume, pivot } = buildWeaponViewmodelRig(id).composite;
+    const size = volume.voxelSizeM;
+    const turn = multiplyQuat(multiplyQuat(axisAngle([0, 1, 0], 0.78), axisAngle([1, 0, 0], 0.3)), axisAngle([0, 1, 0], Math.PI));
+    // Fit the turned bounding box to the frame: project its eight corners and solve for the offset that centres
+    // them and fills 88% of the tighter frame axis, so tall rigs and long rigs frame alike.
+    const corners: Vec3[] = [];
+    for (const x of [0, volume.sx]) for (const y of [0, volume.sy]) for (const z of [0, volume.sz])
+      corners.push(rotateByQuat(turn, [(x - pivot[0]) * size, (y - pivot[1]) * size, (z - pivot[2]) * size]));
+    const tanY = Math.tan((camera.fov * Math.PI) / 360);
+    const tanX = tanY * (canvas.width / canvas.height);
+    const offset: Vec3 = [0, 0, -2];
+    for (let step = 0; step < 40; step++) {
+      let [uMin, uMax, vMin, vMax, depth] = [Infinity, -Infinity, Infinity, -Infinity, 0];
+      for (const corner of corners) {
+        const z = -(corner[2] + offset[2]);
+        const u = (corner[0] + offset[0]) / z;
+        const v = (corner[1] + offset[1]) / z;
+        [uMin, uMax, vMin, vMax, depth] = [Math.min(uMin, u), Math.max(uMax, u), Math.min(vMin, v), Math.max(vMax, v), depth + z / 8];
+      }
+      offset[0] -= ((uMin + uMax) / 2) * depth;
+      offset[1] -= ((vMin + vMax) / 2) * depth;
+      const scale = Math.max((uMax - uMin) / (1.76 * tanX), (vMax - vMin) / (1.76 * tanY));
+      offset[2] -= depth * (scale - 1) * 0.7;
+    }
+    return { camera, viewmodel: id, animator, snapshot: emptySnapshot(), pose: { offset, rotation: turn } };
   }
 
   /** Close views of the ordnance itself. */
@@ -360,13 +401,16 @@ async function main() {
   const shots = [
     ...PVP_WEAPON_IDS.flatMap((id) => (['idle', 'fire', 'reload'] as const).map((phase) => `${id}:${phase}`)),
     ...['rocket', 'mortar', 'c4', 'portal', 'carbine', 'cutter'].map((name) => `ammo:${name}`),
+    ...PVP_WEAPON_IDS.map((id) => `hero:${id}`),
   ];
 
   async function take(name: string) {
     const [kind, phase] = name.split(':');
-    const staged = kind === 'ammo' ? ammoShot(phase) : weaponShot(kind as PvpWeaponId, phase as 'idle' | 'fire' | 'reload');
+    const staged = kind === 'ammo' ? ammoShot(phase) : kind === 'hero' ? heroShot(phase as PvpWeaponId) : weaponShot(kind as PvpWeaponId, phase as 'idle' | 'fire' | 'reload');
     renderer.setCamera(staged.camera.position, staged.camera.target, staged.camera.fov);
-    showViewmodel(staged.viewmodel, staged.animator);
+    showViewmodel(staged.viewmodel, staged.pose ? undefined : staged.animator);
+    if (staged.viewmodel && staged.pose && staged.animator)
+      renderer.setViewmodelPartPoses(composeViewmodelParts(staged.pose, staged.animator.partPoses(buildWeaponViewmodelRig(staged.viewmodel))));
     renderer.setEntityVisible(cabId, Boolean(staged.cab));
     if (staged.cab) renderer.setEntityTransform(cabId, staged.cab.position, staged.cab.rotation);
     const frames = staged.settleFrames ?? 48;
@@ -420,9 +464,18 @@ async function main() {
     const rigs = PVP_WEAPON_IDS.map((id) => buildWeaponViewmodelRig(id));
     const partNames = rigs.flatMap((rig) => rig.parts.map((part) => `${rig.id}.${part.name}`));
     const handParts = partNames.filter((name) => /\b(hand|arm|finger|thumb|palm|glove)\d*\b/i.test(name.split('.')[1]));
+    const rigStats = rigs.map((rig) => ({
+      id: rig.id,
+      voxelSizeM: rig.voxelSizeM,
+      parts: rig.parts.length,
+      partVoxelSizes: [...new Set(rig.parts.map((part) => part.volume.voxelSizeM))],
+      solidVoxels: rig.parts.reduce((sum, part) => sum + part.volume.solidCount, 0),
+      compositeSolidVoxels: rig.composite.volume.solidCount,
+      compositeMetres: [rig.composite.volume.sx, rig.composite.volume.sy, rig.composite.volume.sz].map((d) => d * rig.voxelSizeM),
+    }));
     return {
       sizes, table: ORDNANCE_DIMENSIONS, collisionRadius: PROJECTILE_COLLISION_RADIUS_M, warmPaletteOffenders: auditWarmEmissivePalette(),
-      rigs: rigs.length, partCount: partNames.length, partNames, handParts,
+      rigs: rigs.length, partCount: partNames.length, partNames, handParts, rigStats,
     };
   }
 
@@ -440,7 +493,35 @@ async function main() {
     return { facadeEye, facade, facadeNormal, solidM, detailM };
   }
 
-  Object.assign(window, { __weaponsProof: { shots, take, audit, probeFacade, backend: renderer.backendKind } });
+  /**
+   * GPU frame time on the Bell Exchange street with one weapon held at rest (or none): the median
+   * and 90th percentile of `frames` timed frames after a short warm-up.
+   */
+  async function timing(id: PvpWeaponId | null, frames = 90) {
+    renderer.setCamera(street.position, street.target, street.fov);
+    renderer.setEntityVisible(cabId, false);
+    const animator = new ViewmodelAnimator(id ?? 'rocket_launcher');
+    if (id) {
+      animator.equip(id, true);
+      run(animator, 1.2, loaded(id));
+    }
+    showViewmodel(id, id ? animator : undefined);
+    const readings: number[] = [];
+    for (let frame = 0; frame < frames + 20; frame++) {
+      meshes.begin();
+      meshes.commit();
+      renderer.update(1 / 60);
+      renderer.render();
+      await renderer.finish();
+      const ms = renderer.stats().gpuFrameMs;
+      if (frame >= 20 && ms !== null) readings.push(ms);
+    }
+    readings.sort((a, b) => a - b);
+    const at = (q: number) => readings[Math.min(readings.length - 1, Math.floor(q * readings.length))] ?? null;
+    return { weapon: id, frames: readings.length, medianMs: at(0.5), p90Ms: at(0.9) };
+  }
+
+  Object.assign(window, { __weaponsProof: { shots, take, audit, probeFacade, timing, backend: renderer.backendKind } });
 }
 
 const ready = main();
