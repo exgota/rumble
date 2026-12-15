@@ -502,7 +502,7 @@ export class WebGl2Backend implements RenderBackend {
       this.texture2d(half, outputWidth, outputHeight, gl.LINEAR),
     ];
     const depth = this.texture2d(gl.DEPTH_COMPONENT32F, w, h, gl.NEAREST);
-    const sunVis = this.texture2d(gl.R8, w, h, gl.NEAREST);
+    const sunVis = this.texture2d(gl.RGBA8, w, h, gl.NEAREST);
     const gi: [WebGLTexture, WebGLTexture] = [this.texture2d(half, hw, hh, gl.NEAREST), this.texture2d(half, hw, hh, gl.NEAREST)];
     const refl: [WebGLTexture, WebGLTexture] = [this.texture2d(half, hw, hh, gl.NEAREST), this.texture2d(half, hw, hh, gl.NEAREST)];
     const dist: [WebGLTexture, WebGLTexture] = [this.texture2d(distFormat, hw, hh, gl.NEAREST), this.texture2d(distFormat, hw, hh, gl.NEAREST)];

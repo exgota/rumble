@@ -909,7 +909,25 @@ ${COMMON_FN}
 ${TRACE_FN}
 @group(2) @binding(0) var depthTex: texture_depth_2d;
 @group(2) @binding(1) var normalTex: texture_2d<f32>;
-@group(2) @binding(2) var sunVisOut: texture_storage_2d<r32float, write>;
+@group(2) @binding(2) var sunVisOut: texture_storage_2d<rgba8unorm, write>;
+@group(2) @binding(3) var materialTex: texture_2d<f32>;
+
+// The front surface of a window reflects the street. Its transmitted ray
+// starts beyond one pane and intersects the actual editable interior.
+fn windowLight(wp: vec3<f32>, n: vec3<f32>, warm: bool) -> vec3<f32> {
+  let rd = normalize(wp - frame.camPos.xyz);
+  let start = wp + rd * (VOXEL + 0.005) / max(0.12, -dot(n, rd));
+  let hit = traceGrid(start, rd, 9.5, 40, false);
+  if (!hit.hit) { return frame.skyHorizon.rgb * 0.13; }
+  let tint = select(vec3<f32>(0.22, 0.24, 0.26), vec3<f32>(0.54, 0.37, 0.22), warm);
+  let facing = clamp(0.52 + 0.22 * hit.normal.y - 0.27 * dot(hit.normal, rd), 0.18, 1.0);
+  let p = start + rd * hit.t;
+  let side = max(0.0, dot(hit.normal, frame.sunDir.xyz));
+  let lit = secondaryVisibility(p, hit.normal);
+  let ambient = tint * facing / (1.0 + hit.t * 0.27);
+  let direct = frame.sunColor.rgb * (lit * side * frame.sunDir.w * 0.45);
+  return hit.albedo * (ambient + direct) + tint * 0.015;
+}
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -921,6 +939,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let nw = textureLoad(normalTex, p, 0);
   let wp = reconstructWorld(vec2<f32>(gid.xy) + 0.5, d);
   let entity = nw.w >= 16.0;
+  let material = u32(textureLoad(materialTex, p, 0).r * 255.0 + 0.5);
+  if (!entity && (material == 17u || material == 18u)) {
+    let transmitted = windowLight(wp, nw.xyz, material == 18u);
+    textureStore(sunVisOut, p, vec4<f32>(0.0, sqrt(transmitted)));
+    return;
+  }
   if (frame.quality.x > 0.5) {
     let projected = frame.sunViewProj * vec4<f32>(wp + nw.xyz * select(0.14, 0.05, entity), 1.0);
     let uv = projected.xy * vec2<f32>(0.5, -0.5) + 0.5;
@@ -1368,7 +1392,8 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let wet = gm.a;
     let V = -rd;
     let L = frame.sunDir.xyz;
-    let sunVis = textureLoad(sunVisTex, p, 0).r;
+    let visibility = textureLoad(sunVisTex, p, 0);
+    let sunVis = visibility.r;
     let openShade = mix(frame.ambient.rgb, frame.skyZenith.rgb, n.y * 0.5 + 0.5);
     let gi = mix(upsampleGi(p, depth, n), openShade, 0.18) * frame.fogParams.z;
     let ndl = max(dot(n, L), 0.0);
@@ -1379,6 +1404,9 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let kd = (1.0 - metal) * (1.0 - F * 0.5);
     let aoTerm = mix(0.55, 1.0, ao);
     var c = albedo * kd * (sunE * ndl * sunVis + gi * aoTerm);
+    if (flags < 16.0 && (mat == 17u || mat == 18u)) {
+      c = c * 0.12 + visibility.gba * visibility.gba * (1.0 - F) * aoTerm;
+    }
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
     if (rough < 0.35 || wet > 0.25) {
       let refl = decodeLight(textureLoad(reflTex, p, 0).rgb);

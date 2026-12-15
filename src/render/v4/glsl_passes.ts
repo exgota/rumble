@@ -495,6 +495,7 @@ export function sunVisibilityShader(o: GlslOptions): string {
   return /* glsl */ `${glslHeader(o)}${GLSL_FRAME}${GLSL_COMMON}${GLSL_TRACE}
 uniform highp sampler2D uDepth;
 uniform highp sampler2D uNormal;
+uniform highp sampler2D uMaterial;
 out vec4 oVisibility;
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
@@ -506,6 +507,27 @@ void main() {
   vec4 nw = texelFetch(uNormal, p, 0);
   vec3 wp = reconstructNdc(gl_FragCoord.xy, depthToNdc(d));
   bool entity = nw.w >= 16.0;
+  int material = int(texelFetch(uMaterial, p, 0).r * 255.0 + 0.5);
+  if (!entity && (material == 17 || material == 18)) {
+    vec3 rd = normalize(wp - frame.camPos.xyz);
+    vec3 start = wp + rd * (VOXEL + 0.005) / max(0.12, -dot(nw.xyz, rd));
+    TraceHit hit = traceGrid(start, rd, 9.5, 32);
+    vec3 transmitted = frame.skyHorizon.rgb * 0.13;
+    if (hit.hit) {
+      vec3 tint = material == 18 ? vec3(0.54, 0.37, 0.22) : vec3(0.22, 0.24, 0.26);
+      float facing = clamp(0.52 + 0.22 * hit.normal.y - 0.27 * dot(hit.normal, rd), 0.18, 1.0);
+      vec4 light = frame.sunViewProj * vec4(start + rd * hit.t + hit.normal * 0.10, 1.0);
+      float reference = light.z - 0.00010;
+#if !DEPTH_ZERO_TO_ONE
+      reference = reference * 0.5 + 0.5;
+#endif
+      float sun = textureLod(uShadowMap, vec3(light.xy * 0.5 + 0.5, reference), 0.0);
+      vec3 direct = frame.sunColor.rgb * (sun * max(0.0, dot(hit.normal, frame.sunDir.xyz)) * frame.sunDir.w * 0.45);
+      transmitted = hit.albedo * (tint * facing / (1.0 + hit.t * 0.27) + direct) + tint * 0.015;
+    }
+    oVisibility = vec4(0.0, sqrt(transmitted));
+    return;
+  }
   vec4 c = frame.sunViewProj * vec4(wp + nw.xyz * (entity ? 0.05 : 0.14), 1.0);
   float ref = c.z - 0.00010;
 #if !DEPTH_ZERO_TO_ONE
@@ -900,7 +922,8 @@ void main() {
     float wet = gm.a;
     vec3 V = -rd;
     vec3 L = frame.sunDir.xyz;
-    float sunVis = texelFetch(uSunVis, p, 0).r;
+    vec4 visibility = texelFetch(uSunVis, p, 0);
+    float sunVis = visibility.r;
     vec3 openShade = mix(frame.ambient.rgb, frame.skyZenith.rgb, n.y * 0.5 + 0.5);
     vec3 gi = mix(upsample(uGi, p, ndcZ, n, true), openShade, 0.18) * frame.fogParams.z;
     float ndl = max(dot(n, L), 0.0);
@@ -911,6 +934,9 @@ void main() {
     vec3 kd = (1.0 - metal) * (1.0 - F * 0.5);
     float aoTerm = mix(0.55, 1.0, ao);
     vec3 c = albedo * kd * (sunE * ndl * sunVis + gi * aoTerm);
+    if (flags < 16.0 && (mat == 17 || mat == 18)) {
+      c = c * 0.12 + visibility.gba * visibility.gba * (1.0 - F) * aoTerm;
+    }
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
     if (rough < 0.35 || wet > 0.25) {
       vec3 refl = upsample(uRefl, p, ndcZ, n, false);

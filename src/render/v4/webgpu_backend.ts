@@ -245,7 +245,7 @@ export class WebGpuBackend implements RenderBackend {
       visibility: GPUShaderStage.COMPUTE,
       storageTexture: { access: 'write-only', format },
     });
-    this.bgl.direct = d.createBindGroupLayout({ entries: [tex(0, 'depth'), tex(1), store(2, 'r32float'), tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }] });
+    this.bgl.direct = d.createBindGroupLayout({ entries: [tex(0, 'depth'), tex(1), store(2, 'rgba8unorm'), tex(3), tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }] });
     this.bgl.indirect = d.createBindGroupLayout({
       entries: [tex(0, 'depth'), tex(1), tex(4), tex(6), store(7, 'rgba16float'), store(9, 'r32float'),
         tex(10, 'depth'), { binding: 11, visibility: FC, sampler: { type: 'comparison' } }],
@@ -476,7 +476,7 @@ export class WebGpuBackend implements RenderBackend {
       normal: mk([w, h], 'rgba16float', RA),
       material: mk([w, h], 'rgba8unorm', RA),
       depth: mk([w, h], 'depth32float', RA),
-      sunVis: mk([w, h], 'r32float', ST),
+      sunVis: mk([w, h], 'rgba8unorm', ST),
       gi: [mk([hw, hh], 'rgba16float', ST), mk([hw, hh], 'rgba16float', ST)],
       refl: [mk([w, h], 'rgba8unorm', ST), mk([w, h], 'rgba8unorm', ST)],
       reflectionTiles: mk([Math.ceil(w / 8), Math.ceil(h / 8)], 'r32uint', ST),
@@ -497,6 +497,7 @@ export class WebGpuBackend implements RenderBackend {
         { binding: 0, resource: v(t.depth) },
         { binding: 1, resource: v(t.normal) },
         { binding: 2, resource: v(t.sunVis) },
+        { binding: 3, resource: v(t.material) },
         { binding: 10, resource: v(this.shadowMap) },
         { binding: 11, resource: this.shadowSampler },
       ],
