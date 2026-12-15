@@ -2,8 +2,14 @@
  * Rumble PvP client adapter for the Cloudflare Durable Object room server (worker/).
  *
  * - Optional: solo offline mode is the default. `RumblePvpClient.fromLocation()` returns
- *   null unless the page URL carries `?room=<id>` (and optionally `?server=wss://...`), so a
- *   static pages.dev build boots with zero server dependency.
+ *   null unless the page URL carries `?room=<id>` (and optionally `?server=https://...`), so a
+ *   static pages.dev build boots with zero server dependency and makes no network calls.
+ * - Zero-login quick match: `requestMatchmake()` asks the worker's `POST /matchmake` for a
+ *   seat (room id + team) and `RumblePvpClient.joinMatchmade()` connects to it. The worker
+ *   allows any https://*.pages.dev origin, so a free Pages site can call it directly.
+ * - Deathmatch state: `match` (clock, team scores, winner), `scoreboard` (team, kills,
+ *   deaths, HP per player), `localPlayer`, and a bounded knockout feed (`koFeed`,
+ *   `drainKnockouts()`).
  * - Client-side prediction: the local sim moves the player immediately; every input is kept
  *   in an unacknowledged buffer until the server's `ackSeq` covers it.
  * - Server reconciliation: on each snapshot the client compares the authoritative position
@@ -17,6 +23,8 @@
 
 import type {
   ClientNetMessage,
+  MatchMode,
+  MatchmakeResponse,
   PlayerInputState,
   Quat,
   ServerNetMessage,
@@ -28,6 +36,41 @@ export type SnapshotMessage = Extract<ServerNetMessage, { type: 'snapshot' }>;
 export type WelcomeMessage = Extract<ServerNetMessage, { type: 'welcome' }>;
 export type NetEvent = SnapshotMessage['events'][number];
 export type PvpConnectionStatus = 'offline' | 'connecting' | 'online' | 'closed';
+export type MatchState = NonNullable<SnapshotMessage['match']>;
+export type SnapshotPlayer = SnapshotMessage['players'][number];
+
+/** One row of the deathmatch scoreboard. */
+export interface ScoreboardEntry {
+  id: string;
+  name: string;
+  team: 0 | 1;
+  kills: number;
+  deaths: number;
+  hp: number;
+  isLocal: boolean;
+}
+
+/** A knockout, resolved to player names for a kill feed. */
+export interface KnockoutEntry {
+  tick: number;
+  victimId: string;
+  victimName: string;
+  /** Absent when the victim fell on their own. */
+  actorId?: string;
+  actorName?: string;
+  cause: 'blast' | 'debris' | 'fall';
+  pos: Vec3;
+}
+
+declare global {
+  interface ImportMetaEnv {
+    /** Build-time default room server, e.g. https://rumble-pvp.<account>.workers.dev */
+    readonly VITE_RUMBLE_PVP_SERVER?: string;
+  }
+  interface ImportMeta {
+    readonly env: ImportMetaEnv;
+  }
+}
 
 export const SERVER_TICK_MS = 50; // worker TICK_HZ = 20
 export const DEFAULT_INTERPOLATION_DELAY_MS = 75;
@@ -36,12 +79,17 @@ const RECONCILE_THRESHOLD_M = 0.25;
 const MAX_PENDING_INPUTS = 256;
 const MAX_BUFFERED_SNAPSHOTS = 32;
 const MAX_EXTRAPOLATION_MS = 100;
+const MAX_KO_FEED = 8;
+const KO_CAUSES: KnockoutEntry['cause'][] = ['blast', 'debris', 'fall'];
 
 export interface PvpClientOptions {
   /** Full WebSocket URL, e.g. wss://rumble-pvp.example.workers.dev/room/abc */
   url: string;
   roomId: string;
   playerName: string;
+  /** Matchmade rule set and seat; omitted for private code rooms. */
+  mode?: MatchMode;
+  team?: 0 | 1;
   interpolationDelayMs?: number;
   /** Test hook: alternative WebSocket constructor. */
   webSocketFactory?: (url: string) => WebSocket;
@@ -62,6 +110,9 @@ export interface RemotePlayerView {
   pitch: number;
   ragdollSec: number;
   knockbackVel: Vec3;
+  /** Matchmade rooms only. */
+  team?: 0 | 1;
+  hp?: number;
 }
 
 export interface KeyBodyView {
@@ -97,24 +148,92 @@ interface TimedSample<T> {
 // ---------------------------------------------------------------------------
 
 const ROOM_ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
+const SERVER_URL_PATTERN = /^(https?|wss?):\/\/[^\s/?#]+(\/[^\s?#]*)?$/i;
+/** `wrangler dev` default port, used when the page itself is served from localhost. */
+export const LOCAL_WORKER_PORT = 8787;
+const MATCH_MODES: readonly MatchMode[] = ['deathmatch_1v1', 'deathmatch_2v2', 'open_chaos'];
+
+type LocationLike = Pick<Location, 'search' | 'protocol' | 'host'> & { hostname?: string };
+
+function buildTimeServer(): string {
+  try {
+    return import.meta.env?.VITE_RUMBLE_PVP_SERVER ?? '';
+  } catch {
+    return '';
+  }
+}
 
 /**
- * Reads `?room=<id>` and optional `?server=<ws(s)://host>` from a location. Returns null
- * (solo offline mode) when no valid room is requested. Without `server`, the room server is
- * assumed to be same-origin under `/room/<id>`.
+ * The room server's HTTP(S) base URL, no trailing slash. In order: `?server=` on the page
+ * URL (http(s) or ws(s) accepted), the build-time `VITE_RUMBLE_PVP_SERVER`, the local
+ * `wrangler dev` port when the page runs on localhost, else the page's own origin.
  */
-export function resolvePvpLocation(location: Pick<Location, 'search' | 'protocol' | 'host'>): PvpLocationConfig | null {
+export function resolvePvpServerBaseUrl(location: LocationLike, fallback: string = buildTimeServer()): string {
+  const requested = new URLSearchParams(location.search).get('server');
+  const configured = requested && SERVER_URL_PATTERN.test(requested) ? requested : fallback;
+  if (configured && SERVER_URL_PATTERN.test(configured)) return toHttpBase(configured);
+  const hostname = location.hostname ?? location.host.replace(/:\d+$/, '');
+  if (hostname === 'localhost' || hostname === '127.0.0.1') return `http://${hostname}:${LOCAL_WORKER_PORT}`;
+  return `${location.protocol === 'https:' ? 'https' : 'http'}://${location.host}`;
+}
+
+/** ws(s) -> http(s); strips trailing slashes. */
+export function toHttpBase(url: string): string {
+  return url.replace(/^ws(s?):/i, 'http$1:').replace(/\/+$/, '');
+}
+
+/** http(s) -> ws(s); strips trailing slashes. */
+export function toWebSocketBase(url: string): string {
+  return url.replace(/^http(s?):/i, 'ws$1:').replace(/\/+$/, '');
+}
+
+/**
+ * Reads `?room=<id>` and optional `?server=<url>` from a location. Returns null (solo
+ * offline mode) when no valid room is requested. Without `server`, see
+ * `resolvePvpServerBaseUrl` for the default.
+ */
+export function resolvePvpLocation(location: LocationLike): PvpLocationConfig | null {
   const params = new URLSearchParams(location.search);
   const roomId = params.get('room');
   if (!roomId || !ROOM_ID_PATTERN.test(roomId)) return null;
-  const server = params.get('server');
-  let base: string;
-  if (server && /^wss?:\/\/[^\s]+$/i.test(server)) {
-    base = server.replace(/\/+$/, '');
-  } else {
-    base = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`;
-  }
+  const base = toWebSocketBase(resolvePvpServerBaseUrl(location));
   return { url: `${base}/room/${encodeURIComponent(roomId)}`, roomId };
+}
+
+function isMatchmakeResponse(value: unknown): value is MatchmakeResponse {
+  if (!value || typeof value !== 'object') return false;
+  const ticket = value as Partial<MatchmakeResponse>;
+  return (
+    typeof ticket.roomId === 'string' &&
+    ROOM_ID_PATTERN.test(ticket.roomId) &&
+    MATCH_MODES.includes(ticket.mode as MatchMode) &&
+    (ticket.team === 0 || ticket.team === 1) &&
+    typeof ticket.maxPlayers === 'number' &&
+    typeof ticket.wsPath === 'string' &&
+    ticket.wsPath.startsWith('/room/')
+  );
+}
+
+/**
+ * Asks the room server for a seat. No login, no body: `POST <base>/matchmake?mode=<mode>`.
+ * The worker fills the oldest open room of the mode or mints a new one. Throws on network
+ * failure, a non-2xx answer, or a malformed ticket.
+ */
+export async function requestMatchmake(
+  serverBaseUrl: string,
+  mode: MatchMode,
+  fetchImplementation: typeof fetch = (input, init) => fetch(input, init),
+): Promise<MatchmakeResponse> {
+  const base = toHttpBase(serverBaseUrl);
+  const response = await fetchImplementation(`${base}/matchmake?mode=${encodeURIComponent(mode)}`, {
+    method: 'POST',
+    mode: 'cors',
+    credentials: 'omit',
+  });
+  if (!response.ok) throw new Error(`Matchmaking failed (${response.status})`);
+  const ticket: unknown = await response.json();
+  if (!isMatchmakeResponse(ticket)) throw new Error('Matchmaking returned an invalid ticket');
+  return ticket;
 }
 
 export function generateRoomId(): string {
@@ -193,6 +312,16 @@ export class RumblePvpClient {
   latestServerTick = 0;
   /** Smoothed round-trip estimate from input send time to its ack, in milliseconds. */
   roundTripMs = 0;
+  /** Matchmade rule set (from the ticket, confirmed by the welcome); null in code rooms. */
+  mode: MatchMode | null;
+  /** Local player's team, as the server assigned it. */
+  team: 0 | 1 | null;
+  /** Latest authoritative match clock and score; null outside deathmatch rooms. */
+  match: MatchState | null = null;
+  /** Latest per-player team, kills, deaths and HP, sorted by team then kills. */
+  scoreboard: ScoreboardEntry[] = [];
+  /** Most recent knockouts, newest last (bounded). */
+  readonly koFeed: KnockoutEntry[] = [];
 
   private readonly playerName: string;
   private readonly interpolationDelayMs: number;
@@ -212,11 +341,15 @@ export class RumblePvpClient {
   private welcomeResolvers: Array<(welcome: WelcomeMessage) => void> = [];
   private welcomeRejectors: Array<(error: Error) => void> = [];
   private listeners = new Set<(snapshot: SnapshotMessage) => void>();
+  private pendingKnockouts: KnockoutEntry[] = [];
+  private namesById = new Map<string, string>();
 
   constructor(options: PvpClientOptions) {
     this.url = options.url;
     this.roomId = options.roomId;
     this.playerName = options.playerName;
+    this.mode = options.mode ?? null;
+    this.team = options.team ?? null;
     this.interpolationDelayMs = options.interpolationDelayMs ?? DEFAULT_INTERPOLATION_DELAY_MS;
     this.webSocketFactory = options.webSocketFactory ?? ((url) => new WebSocket(url));
     this.now = options.now ?? (() => performance.now());
@@ -229,6 +362,48 @@ export class RumblePvpClient {
   ): RumblePvpClient | null {
     const config = resolvePvpLocation(location);
     return config ? new RumblePvpClient({ ...config, playerName }) : null;
+  }
+
+  /**
+   * Zero-login quick match: gets a seat from `POST /matchmake`, opens the room socket, and
+   * resolves once the server's welcome arrives. Rejects if matchmaking or the connection
+   * fails (the caller stays in solo mode).
+   */
+  static async joinMatchmade(
+    serverBaseUrl: string,
+    mode: MatchMode,
+    playerName: string,
+    options: Partial<Omit<PvpClientOptions, 'url' | 'roomId' | 'playerName' | 'mode' | 'team'>> & {
+      fetchImplementation?: typeof fetch;
+    } = {},
+  ): Promise<RumblePvpClient> {
+    const { fetchImplementation, ...clientOptions } = options;
+    const ticket = await requestMatchmake(serverBaseUrl, mode, fetchImplementation);
+    const client = RumblePvpClient.fromTicket(serverBaseUrl, ticket, playerName, clientOptions);
+    await client.connect();
+    return client;
+  }
+
+  /** Builds (does not connect) a client for a matchmaking ticket. */
+  static fromTicket(
+    serverBaseUrl: string,
+    ticket: MatchmakeResponse,
+    playerName: string,
+    options: Partial<Omit<PvpClientOptions, 'url' | 'roomId' | 'playerName' | 'mode' | 'team'>> = {},
+  ): RumblePvpClient {
+    return new RumblePvpClient({
+      ...options,
+      url: `${toWebSocketBase(serverBaseUrl)}${ticket.wsPath}`,
+      roomId: ticket.roomId,
+      playerName,
+      mode: ticket.mode,
+      team: ticket.team,
+    });
+  }
+
+  /** The local player's scoreboard row (HP, kills, deaths), once a snapshot has arrived. */
+  get localPlayer(): ScoreboardEntry | null {
+    return this.scoreboard.find((entry) => entry.isLocal) ?? null;
   }
 
   get isOnline(): boolean {
@@ -246,7 +421,13 @@ export class RumblePvpClient {
     const socket = this.webSocketFactory(this.url);
     this.socket = socket;
     socket.addEventListener('open', () => {
-      this.send({ type: 'join', roomId: this.roomId, playerName: this.playerName });
+      this.send({
+        type: 'join',
+        roomId: this.roomId,
+        playerName: this.playerName,
+        ...(this.mode ? { mode: this.mode } : {}),
+        ...(this.team !== null ? { team: this.team } : {}),
+      });
     });
     socket.addEventListener('message', (event: MessageEvent) => {
       if (typeof event.data === 'string') this.receive(event.data);
@@ -341,6 +522,8 @@ export class RumblePvpClient {
         pitch: lerp(pair.a.pitch, pair.b.pitch, Math.min(t, 1)),
         ragdollSec: pair.b.ragdollSec,
         knockbackVel: pair.b.knockbackVel,
+        ...(pair.b.team !== undefined ? { team: pair.b.team } : {}),
+        ...(pair.b.hp !== undefined ? { hp: pair.b.hp } : {}),
       });
     }
     return out;
@@ -369,11 +552,18 @@ export class RumblePvpClient {
     return this.brokenChunks;
   }
 
-  /** Explosion / knockback / winch / reset events received since the last drain. */
+  /** Explosion / knockback / winch / reset / ko / portal events received since the last drain. */
   drainEvents(): NetEvent[] {
     const events = this.events;
     this.events = [];
     return events;
+  }
+
+  /** Knockouts received since the last drain (for kill-feed toasts and audio stingers). */
+  drainKnockouts(): KnockoutEntry[] {
+    const knockouts = this.pendingKnockouts;
+    this.pendingKnockouts = [];
+    return knockouts;
   }
 
   // ----- internals ----------------------------------------------------------
@@ -399,6 +589,8 @@ export class RumblePvpClient {
       this.playerId = message.playerId;
       this.seed = message.seed;
       this.latestServerTick = message.tick;
+      if (message.mode) this.mode = message.mode;
+      if (message.team === 0 || message.team === 1) this.team = message.team;
       this.status = 'online';
       for (const resolve of this.welcomeResolvers) resolve(message);
       this.welcomeResolvers = [];
@@ -423,6 +615,11 @@ export class RumblePvpClient {
     }
     for (const id of snapshot.brokenChunkIds) this.brokenChunks.add(id);
     if (this.events.length < 256) this.events.push(...snapshot.events);
+    this.match = snapshot.match ?? null;
+    this.updateScoreboard(snapshot);
+    for (const event of snapshot.events) {
+      if (event.kind === 'ko' && event.victimId) this.recordKnockout(event, snapshot.tick);
+    }
 
     const seen = new Set<string>();
     for (const player of snapshot.players) {
@@ -441,6 +638,8 @@ export class RumblePvpClient {
           pitch: player.pitch,
           ragdollSec: player.ragdollSec,
           knockbackVel: player.knockbackVel,
+          ...(player.team !== undefined ? { team: player.team } : {}),
+          ...(player.hp !== undefined ? { hp: player.hp } : {}),
         },
       });
     }
@@ -451,6 +650,40 @@ export class RumblePvpClient {
       pushSample(this.keyBodySamples, body.id, { serverTimeMs, value: body });
     }
     for (const listener of this.listeners) listener(snapshot);
+  }
+
+  private updateScoreboard(snapshot: SnapshotMessage): void {
+    const rows: ScoreboardEntry[] = [];
+    for (const player of snapshot.players) {
+      this.namesById.set(player.id, player.name);
+      if (player.team === undefined) continue; // code rooms carry no match stats
+      rows.push({
+        id: player.id,
+        name: player.name,
+        team: player.team,
+        kills: player.kills ?? 0,
+        deaths: player.deaths ?? 0,
+        hp: player.hp ?? 0,
+        isLocal: player.id === this.playerId,
+      });
+    }
+    rows.sort((a, b) => a.team - b.team || b.kills - a.kills || a.deaths - b.deaths);
+    this.scoreboard = rows;
+  }
+
+  private recordKnockout(event: NetEvent, tick: number): void {
+    const victimId = event.victimId as string;
+    const entry: KnockoutEntry = {
+      tick,
+      victimId,
+      victimName: this.namesById.get(victimId) ?? 'Player',
+      cause: KO_CAUSES[event.force] ?? 'blast',
+      pos: event.pos,
+      ...(event.actorId ? { actorId: event.actorId, actorName: this.namesById.get(event.actorId) ?? 'Player' } : {}),
+    };
+    this.koFeed.push(entry);
+    if (this.koFeed.length > MAX_KO_FEED) this.koFeed.splice(0, this.koFeed.length - MAX_KO_FEED);
+    if (this.pendingKnockouts.length < MAX_KO_FEED * 4) this.pendingKnockouts.push(entry);
   }
 
   private reconcile(
@@ -543,7 +776,8 @@ export interface ReplayLog {
 }
 
 const REPLAY_VERSION = 'r1';
-const REPLAY_TOOLS: ToolId[] = ['rocket', 'cutter', 'winch', 'vortex', 'sling', 'strike'];
+// Append-only: indices are stored in replay hashes, so new entries go at the end.
+const REPLAY_TOOLS: ToolId[] = ['rocket', 'cutter', 'winch', 'vortex', 'sling', 'strike', 'portal'];
 const ANGLE_SCALE = 32767 / Math.PI;
 const BUTTON_KEYS = [
   'jump',
@@ -555,6 +789,7 @@ const BUTTON_KEYS = [
   'triggerDemolition',
   'triggerTrain',
   'triggerReset',
+  'grappleDown', // appended: older hashes decode it as false
 ] as const;
 
 function wrapAngle(angle: number): number {

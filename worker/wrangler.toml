@@ -3,6 +3,11 @@
 # with Hibernatable WebSockets: a room only accrues duration while players are actively
 # sending input; empty or idle rooms stop ticking and hibernate.
 #
+# Scaling: every match is its own RumbleRoomDO (idFromName(<minted room id>)), so load
+# spreads across as many objects as there are matches. MatchmakerDO only hands out seats
+# (one small request per player per match), one object per mode, optionally sharded with
+# MATCHMAKER_SHARDS.
+#
 # Local:   npx wrangler dev --config worker/wrangler.toml
 # Deploy:  requires explicit owner approval (see GOAL.md hard rules).
 
@@ -15,11 +20,23 @@ workers_dev = true
 name = "RUMBLE_ROOM"
 class_name = "RumbleRoomDO"
 
+[[durable_objects.bindings]]
+name = "MATCHMAKER"
+class_name = "MatchmakerDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RumbleRoomDO"]
 
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["MatchmakerDO"]
+
 [vars]
-# Comma-separated list of allowed browser origins for the WebSocket upgrade.
-# Empty means any origin (fine for a tech demo; tighten before a public launch).
+# Browser origins always allowed: https://*.pages.dev and http(s)://localhost / 127.0.0.1
+# on any port. Add more as a comma-separated list (e.g. a custom domain), or "*" for any.
 ALLOWED_ORIGINS = ""
+# Matchmaker objects per mode. 1 serves ~10,000 concurrent players (about one request per
+# player per 3-minute match). Raise only if a single matchmaker shows queueing; more
+# shards split the waiting pool, so pairing at low population gets slower.
+MATCHMAKER_SHARDS = "1"
