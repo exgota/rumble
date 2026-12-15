@@ -7,7 +7,7 @@
  *   indirect     half-res 1-ray voxel GI (+ secondary sun ray) and glossy reflections, temporally
  *                accumulated with reprojection
  *   composite    shading, sky + far field, volumetric shafts, blackbody fireballs, haze
- *   bloom/post   warm bloom chain + ACES tonemap + grade + vignette + gamma
+ *   bloom/post   bloom, scene-linear grade and hue-preserving display mapping
  *
  * Every function body mirrors its WGSL counterpart in wgsl.ts; differences are limited to GL window
  * coordinates (bottom-left origin) and the depth convention described in glsl_common.ts.
@@ -616,7 +616,7 @@ vec3 blackbody(float tempK) {
   float t = clamp(tempK, 900.0, 3200.0) / 100.0;
   float r = 1.0;
   float g = clamp(0.39 * log(t) - 0.634, 0.0, 1.0);
-  float b = clamp(0.543 * log(t - 10.0) - 1.196, 0.0, 1.0) * 0.6;
+  float b = clamp(0.543 * log(max(t - 10.0, 0.001)) - 1.196, 0.0, 1.0) * 0.6;
   vec3 c = srgbToLinear(vec3(r, g, min(b, g * 0.8)));
   float lum = pow(t / 32.0, 4.0);
   return c * lum;
@@ -740,14 +740,15 @@ void main() {
     vec3 V = -rd;
     vec3 L = frame.sunDir.xyz;
     float sunVis = texelFetch(uSunVis, p, 0).r;
-    vec3 gi = upsample(uGi, p, ndcZ, n, true) * frame.fogParams.z;
+    vec3 openShade = mix(frame.ambient.rgb, frame.skyZenith.rgb, n.y * 0.5 + 0.5);
+    vec3 gi = mix(upsample(uGi, p, ndcZ, n, true), openShade, 0.18) * frame.fogParams.z;
     float ndl = max(dot(n, L), 0.0);
     vec3 sunE = frame.sunColor.rgb * frame.sunDir.w;
     vec3 f0 = mix(vec3(0.04 + wet * 0.02), albedo, metal);
     float ndv = max(dot(n, V), 0.0);
     vec3 F = fresnelSchlick(ndv, f0, rough);
     vec3 kd = (1.0 - metal) * (1.0 - F * 0.5);
-    float aoTerm = mix(0.42, 1.0, ao);
+    float aoTerm = mix(0.60, 1.0, ao);
     vec3 c = albedo * kd * (sunE * ndl * sunVis + gi * aoTerm);
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
     if (rough < 0.55 || metal > 0.5 || wet > 0.25) {
@@ -870,13 +871,15 @@ void main() {
 `;
     case 'post':
       return /* glsl */ `${head}
-vec3 aces(vec3 x) {
-  float a = 2.51;
-  float b = 0.03;
-  float c = 2.43;
-  float d = 0.59;
-  float e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3(0.0), vec3(1.0));
+vec3 displayMap(vec3 hdr) {
+  vec3 balanced = max(hdr * (vec3(1.0) + frame.grade.z * vec3(0.095, 0.0, -0.095)), vec3(0.0));
+  float y = max(1e-6, dot(balanced, vec3(0.2126, 0.7152, 0.0722)));
+  vec3 rgb = mix(vec3(y), balanced, frame.grade.y) * exp2(log2(y / 0.18) * (frame.grade.x - 1.0));
+  float peak = max(max(rgb.r, rgb.g), max(rgb.b, 1e-6));
+  float mapped = 1.0 - exp2(-1.40 * peak / (1.0 + 0.16 * peak));
+  vec3 display = rgb * (mapped / peak);
+  vec3 c = mix(display, vec3(mapped), 0.9 * smoothstep(0.72, 1.0, mapped));
+  return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, 12.92 * c, lessThanEqual(c, vec3(0.0031308)));
 }
 void main() {
   vec2 fc = gl_FragCoord.xy;
@@ -885,17 +888,8 @@ void main() {
   vec2 uv = fc / res;
   vec3 c = texelFetch(uSource, p, 0).rgb * frame.sunColor.w;
   vec3 bloom = textureLod(uBloom, uv, 0.0).rgb;
-  c += bloom * 0.11;
-  // warm grade: contrast / saturation / warmth (grade = contrast, saturation, warmth, vignette)
-  c = aces(c);
-  float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-  c = mix(vec3(lum), c, frame.grade.y);
-  c = clamp((c - 0.5) * frame.grade.x + 0.5, vec3(0.0), vec3(1.0));
-  c *= vec3(1.0 + frame.grade.z * 0.06, 1.0 + frame.grade.z * 0.015, 1.0 - frame.grade.z * 0.07);
   float vd = length((uv - 0.5) * vec2(res.x / res.y, 1.0));
-  c *= 1.0 - frame.grade.w * smoothstep(0.45, 1.25, vd);
-  // gamma (default framebuffer is non-sRGB) + blue-noise-ish dither
-  c = pow(clamp(c, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2));
+  c = displayMap((c + bloom * 0.045) * (1.0 - frame.grade.w * smoothstep(0.45, 1.25, vd)));
   float dither = (fract(52.9829189 * fract(dot(fc, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
   oColor = vec4(c + dither, 1.0);
 }

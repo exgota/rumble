@@ -7,7 +7,7 @@
  *   indirect     half-res 1-bounce voxel GI (with secondary sun rays at hits = 2nd bounce sky term)
  *                + ray-traced glossy reflections, temporally accumulated with reprojection
  *   composite    PBR-ish shading, sky + far field, volumetric shafts, blackbody fireballs, haze
- *   bloom/post   warm bloom chain + ACES tonemap + grade
+ *   bloom/post   bloom, scene-linear grade and hue-preserving display mapping
  */
 import { SHADER_CONSTANTS as C, f } from './shader_constants';
 
@@ -125,6 +125,7 @@ fn skyRadiance(dir: vec3<f32>, withSun: bool) -> vec3<f32> {
     col = mix(col, frame.fogColor.rgb * 0.9, clamp(-dir.y * 6.0, 0.0, 1.0));
   }
   if (withSun) {
+    col *= 2.6;
     let disk = smoothstep(0.99985, 0.99993, mu);
     col += frame.sunColor.rgb * frame.sunDir.w * disk * 40.0;
   }
@@ -935,7 +936,7 @@ fn blackbody(tempK: f32) -> vec3<f32> {
   let t = clamp(tempK, 900.0, 3200.0) / 100.0;
   let r = 1.0;
   let g = clamp(0.39 * log(t) - 0.634, 0.0, 1.0);
-  let b = clamp(0.543 * log(t - 10.0) - 1.196, 0.0, 1.0) * 0.6;
+  let b = clamp(0.543 * log(max(t - 10.0, 0.001)) - 1.196, 0.0, 1.0) * 0.6;
   let c = srgbToLinear(vec3<f32>(r, g, min(b, g * 0.8)));
   let lum = pow(t / 32.0, 4.0);
   return c * lum;
@@ -1058,14 +1059,15 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     let V = -rd;
     let L = frame.sunDir.xyz;
     let sunVis = textureLoad(sunVisTex, p, 0).r;
-    let gi = upsample(giTex, p, depth, n, true) * frame.fogParams.z;
+    let openShade = mix(frame.ambient.rgb, frame.skyZenith.rgb, n.y * 0.5 + 0.5);
+    let gi = mix(upsample(giTex, p, depth, n, true), openShade, 0.18) * frame.fogParams.z;
     let ndl = max(dot(n, L), 0.0);
     let sunE = frame.sunColor.rgb * frame.sunDir.w;
     let f0 = mix(vec3<f32>(0.04 + wet * 0.02), albedo, metal);
     let ndv = max(dot(n, V), 0.0);
     let F = fresnelSchlick(ndv, f0, rough);
     let kd = (1.0 - metal) * (1.0 - F * 0.5);
-    let aoTerm = mix(0.42, 1.0, ao);
+    let aoTerm = mix(0.60, 1.0, ao);
     var c = albedo * kd * (sunE * ndl * sunVis + gi * aoTerm);
     c += sunE * ggxSpec(n, V, L, max(rough, 0.04)) * ndl * sunVis * F;
     if (rough < 0.55 || metal > 0.5 || wet > 0.25) {
@@ -1145,9 +1147,17 @@ ${FULLSCREEN_VS}
 @group(2) @binding(1) var bloomTex: texture_2d<f32>;
 @group(2) @binding(2) var linearSampler: sampler;
 
-fn aces(x: vec3<f32>) -> vec3<f32> {
-  let a = 2.51; let b = 0.03; let c = 2.43; let d = 0.59; let e = 0.14;
-  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+// White balance and log contrast in scene-linear light. One shoulder for the
+// entire RGB vector preserves hue. Only very bright highlights approach white.
+fn displayMap(hdr: vec3<f32>) -> vec3<f32> {
+  let balanced = max(hdr * (vec3<f32>(1.0) + frame.grade.z * vec3<f32>(0.095, 0.0, -0.095)), vec3<f32>(0.0));
+  let y = max(1e-6, dot(balanced, vec3<f32>(0.2126, 0.7152, 0.0722)));
+  let rgb = mix(vec3<f32>(y), balanced, frame.grade.y) * exp2(log2(y / 0.18) * (frame.grade.x - 1.0));
+  let peak = max(max(rgb.r, rgb.g), max(rgb.b, 1e-6));
+  let mapped = 1.0 - exp2(-1.40 * peak / (1.0 + 0.16 * peak));
+  let display = rgb * (mapped / peak);
+  let c = mix(display, vec3<f32>(mapped), 0.9 * smoothstep(0.72, 1.0, mapped));
+  return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055, 12.92 * c, c <= vec3<f32>(0.0031308));
 }
 
 @fragment
@@ -1193,17 +1203,8 @@ fn fsPost(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
   let uv = fc.xy / res;
   var c = textureLoad(hdrTex, p, 0).rgb * frame.sunColor.w;
   let bloom = textureSampleLevel(bloomTex, linearSampler, uv, 0.0).rgb;
-  c += bloom * 0.11;
-  // warm grade: contrast / saturation / warmth (grade = contrast, saturation, warmth, vignette)
-  c = aces(c);
-  let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-  c = mix(vec3<f32>(lum), c, frame.grade.y);
-  c = clamp((c - 0.5) * frame.grade.x + 0.5, vec3<f32>(0.0), vec3<f32>(1.0));
-  c *= vec3<f32>(1.0 + frame.grade.z * 0.06, 1.0 + frame.grade.z * 0.015, 1.0 - frame.grade.z * 0.07);
   let vd = length((uv - 0.5) * vec2<f32>(res.x / res.y, 1.0));
-  c *= 1.0 - frame.grade.w * smoothstep(0.45, 1.25, vd);
-  // gamma (swapchain is non-sRGB) + blue-noise-ish dither
-  c = pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+  c = displayMap((c + bloom * 0.045) * (1.0 - frame.grade.w * smoothstep(0.45, 1.25, vd)));
   let dither = (fract(52.9829189 * fract(dot(fc.xy, vec2<f32>(0.06711056, 0.00583715)))) - 0.5) / 255.0;
   return vec4<f32>(c + dither, 1.0);
 }

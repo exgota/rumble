@@ -161,6 +161,7 @@ vec3 skyRadiance(vec3 dir, bool withSun) {
     col = mix(col, frame.fogColor.rgb * 0.9, clamp(-dir.y * 6.0, 0.0, 1.0));
   }
   if (withSun) {
+    col *= 2.6;
     float disk = smoothstep(0.99985, 0.99993, mu);
     col += frame.sunColor.rgb * frame.sunDir.w * disk * 40.0;
   }
