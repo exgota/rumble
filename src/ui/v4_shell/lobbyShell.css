@@ -1,0 +1,235 @@
+.rumble-lobby {
+  --ink: #16181d;
+  --accent: #ffda19;
+  --paper: #fffef3;
+  --scale: min(0.078125vw, 0.138889vh);
+  color: var(--paper);
+  font:
+    900 24px 'Avenir Next Condensed',
+    'Arial Black',
+    sans-serif;
+  position: absolute;
+  inset: 0;
+  user-select: none;
+  pointer-events: none;
+  overflow: hidden;
+}
+.rumble-lobby [hidden] {
+  display: none !important;
+}
+.rumble-lobby :is(header, section, aside, output, .hint) {
+  position: absolute;
+}
+.rumble-lobby :is(button, output) {
+  pointer-events: auto;
+}
+.rumble-lobby header {
+  left: 3.75%;
+  top: 6.25%;
+  width: calc(253 * var(--scale));
+  transform: rotate(-6deg);
+}
+.rumble-lobby .logo {
+  display: block;
+  width: 100%;
+  overflow: visible;
+}
+.rumble-lobby section {
+  left: 4.297%;
+  bottom: 8.75%;
+  width: calc(329 * var(--scale));
+  transform: skewY(-6deg);
+  container-type: inline-size;
+}
+.rumble-lobby button {
+  color: inherit;
+  background: none;
+  border: none;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+}
+.rumble-lobby :focus-visible {
+  outline: 4px solid white;
+  outline-offset: 4px;
+}
+.rumble-lobby nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 0 2% 4.26% 0.3%;
+}
+.rumble-lobby :is(nav button, .fallback, .hint, output) {
+  paint-order: stroke fill;
+  -webkit-text-stroke: 5px var(--ink);
+  transform: skewX(-10deg);
+}
+.rumble-lobby nav button {
+  font-size: 9.12cqw;
+  letter-spacing: -0.033em;
+  padding: 0 2.7%;
+  position: relative;
+  transition: translate 90ms;
+}
+.rumble-lobby nav i {
+  width: 1.82cqw;
+  height: 1.82cqw;
+  transform: skewX(-12deg);
+  background: var(--paper);
+  outline: 2px solid var(--ink);
+}
+.rumble-lobby nav button[aria-pressed='true'] {
+  color: var(--accent);
+  translate: 0 -4px;
+}
+.rumble-lobby nav button[aria-pressed='true']::after {
+  content: '';
+  position: absolute;
+  bottom: -4px;
+  height: 1.52cqw;
+  left: 6px;
+  right: 6px;
+  background: currentColor;
+  outline: 2px solid var(--ink);
+}
+.rumble-lobby nav button:hover {
+  translate: 0 -4px;
+}
+.rumble-lobby :is(.play, .matching) {
+  position: relative;
+  width: 100%;
+  height: 28.57cqw;
+  color: var(--ink);
+  font-size: 23.71cqw;
+  line-height: 1;
+  letter-spacing: -0.038em;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5.77cqw;
+  padding-right: 5.47cqw;
+  box-sizing: border-box;
+  isolation: isolate;
+  transition: translate 90ms;
+}
+.rumble-lobby :is(.play, .matching)::before,
+.rumble-lobby :is(.play, .matching)::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--accent);
+  clip-path: polygon(0 0, 100% 0, 93% 100%, 0 100%);
+  z-index: -1;
+}
+.rumble-lobby :is(.play, .matching)::before {
+  background: #ac7010;
+  top: 6px;
+  bottom: -6px;
+}
+.rumble-lobby section span {
+  transform: skewX(-10deg);
+}
+.rumble-lobby .play svg {
+  width: 0.39em;
+}
+.rumble-lobby .play:hover {
+  translate: 0 -3px;
+  --accent: #ffe75a;
+}
+.rumble-lobby .play:active {
+  translate: 0 2px;
+}
+.rumble-lobby .play:active::before {
+  bottom: -2px;
+}
+.rumble-lobby .matching {
+  font-size: 7.5cqw;
+  letter-spacing: -0.02em;
+  gap: 2cqw;
+  font-variant-numeric: tabular-nums;
+}
+.rumble-lobby .matching button {
+  font-size: 13cqw;
+  width: 14cqw;
+  height: 100%;
+}
+.rumble-lobby .fallback {
+  font-size: 10cqw;
+  padding: 0 2% 3%;
+}
+.rumble-lobby aside {
+  top: 4.44%;
+  right: 3.36%;
+  display: flex;
+  gap: 7px;
+}
+.rumble-lobby aside button {
+  width: 45px;
+  height: 45px;
+  display: grid;
+  place-items: center;
+}
+.rumble-lobby :is(aside button, .fallback):hover {
+  color: var(--accent);
+}
+.rumble-lobby aside svg {
+  width: 26px;
+  overflow: visible;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.rumble-lobby .outline {
+  stroke: var(--ink);
+  stroke-width: 6;
+}
+.rumble-lobby output {
+  top: calc(4.44% + 54px);
+  right: 4%;
+  user-select: text;
+  overflow-wrap: anywhere;
+  max-width: 88%;
+  font-size: 18px;
+}
+.rumble-lobby kbd {
+  display: inline-block;
+  text-align: center;
+  width: 2.4em;
+  border: 2px solid;
+  font: inherit;
+  color: var(--accent);
+  background: var(--ink);
+}
+.rumble-lobby .hint {
+  left: 50%;
+  translate: -50%;
+  bottom: 15%;
+  font-size: 20px;
+  white-space: nowrap;
+}
+@media (max-width: 900px), (max-height: 520px) {
+  .rumble-lobby {
+    --scale: max(0.61px, min(0.078125vw, 0.138889vh));
+  }
+  .rumble-lobby aside {
+    gap: 0;
+  }
+  .rumble-lobby aside button {
+    width: 40px;
+  }
+}
+@media (max-aspect-ratio: 1/1) {
+  .rumble-lobby {
+    --scale: min(0.88px, 0.202vw);
+  }
+  .rumble-lobby header {
+    width: 44%;
+    left: 6%;
+    top: 5%;
+  }
+  .rumble-lobby section {
+    left: 7%;
+  }
+}
