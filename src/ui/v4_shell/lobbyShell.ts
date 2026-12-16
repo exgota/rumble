@@ -209,6 +209,7 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
     events.onSettings();
   };
   return {
+    selectedMode: () => mode,
     tick,
     cancel,
     /** Leave the menu for a match without a click, for launch parameters. */

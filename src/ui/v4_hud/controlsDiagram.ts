@@ -11,18 +11,35 @@ const action = (label: string, verb: string, width?: number): Key => ({ label, v
 const move = (label: string): Key => ({ label, kind: 'move' });
 const blank = (label: string, width?: number): Key => ({ label, width });
 
-const rows: Key[][] = [
-  [action('ESC', 'MENU'), blank('', 14), action('1', 'SWAP'), action('2', 'SWAP'), blank('3'), blank('4'), blank('5'), blank('6')],
-  [blank('TAB', 76), blank('Q'), move('W'), blank('E'), action('R', 'RELOAD'), blank('T'), blank('Y')],
-  [blank('CAPS', 90), move('A'), move('S'), move('D'), blank('F'), action('G', 'C4'), blank('H')],
-  [blank('SHIFT', 118), blank('Z'), blank('X'), action('C', 'SLIDE'), blank('V'), blank('B'), blank('N'), action('M', 'LOADOUT')],
-  [blank('CTRL', 76), blank('ALT', 66), action('SPACE', 'JUMP · WALL-BOUNCE', 320)],
-];
+export const bindings = (solo: boolean) => ({
+  slots: solo ? 6 : 2,
+  r: solo ? 'RESET' : 'RELOAD',
+  sprint: 'SPRINT',
+  slide: 'SLIDE',
+});
 
-const unit = 58;
-const gap = 7;
+function keyboard(solo: boolean) {
+  const keys = bindings(solo);
+  const rows: Key[][] = [
+    [action('ESC', 'MENU'), blank('', 14), ...[1, 2, 3, 4, 5, 6].map((i) => (i <= keys.slots ? action(String(i), 'SWAP') : blank(String(i))))],
+    [blank('TAB', 76), action('Q', 'SWAP'), move('W'), blank('E'), action('R', keys.r), blank('T'), blank('Y')],
+    [blank('CAPS', 90), move('A'), move('S'), move('D'), blank('F'), action('G', 'C4'), blank('H')],
+    [
+      action('SHIFT', keys.sprint, 118),
+      blank('Z'),
+      blank('X'),
+      action('C', keys.slide),
+      blank('V'),
+      blank('B'),
+      blank('N'),
+      action('M', 'LOADOUT'),
+    ],
+    [action('CTRL', keys.slide, 76), blank('ALT', 66), action('SPACE', 'JUMP · WALL-BOUNCE', 320)],
+  ];
 
-function keyboard() {
+  const unit = 58;
+  const gap = 7;
+
   return rows
     .map((row, line) => {
       let x = 2;
@@ -41,9 +58,9 @@ function keyboard() {
     .join('');
 }
 
-export function controlsDiagram() {
+export function controlsDiagram(solo = false) {
   return `<svg class="diagram" viewBox="-6 -6 640 560" role="img" aria-label="Keyboard and mouse controls">
-    ${keyboard()}
+    ${keyboard(solo)}
     <g transform="translate(236 338)">
       <path class="mouse" d="M14 70C14 20 46 4 82 4S150 20 150 70V138C150 182 122 206 82 206S14 182 14 138Z"/>
       <path class="hot" d="M17 80C16 32 38 9 79 7V80Z"/>

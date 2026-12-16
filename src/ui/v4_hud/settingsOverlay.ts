@@ -62,7 +62,7 @@ export type DrawerTab = 'controls' | 'settings';
 /** `?` shows the controls silhouette, ESC the quick settings. One drawer, two tabs. */
 export function settingsOverlay(
   host: HTMLElement,
-  events: { onChange: (settings: GameSettings) => void; onClose?: () => void; onLeave?: () => void },
+  events: { solo?: () => boolean; onChange: (settings: GameSettings) => void; onClose?: () => void; onLeave?: () => void },
 ) {
   const settings = loadSettings();
   const { root, find } = layer(
@@ -74,7 +74,7 @@ export function settingsOverlay(
         <button class="tab" role="tab" data-tab="settings">SETTINGS</button>
         <button class="close" aria-label="Close">×</button>
       </nav>
-      <div data-panel="controls">${controlsDiagram()}</div>
+      <div data-panel="controls"></div>
       <div data-panel="settings">
         <div class="sliders">
           ${sliders
@@ -146,6 +146,7 @@ export function settingsOverlay(
 
   let current: DrawerTab = 'controls';
   function select(tab: DrawerTab) {
+    if (tab === 'controls') find('[data-panel="controls"]').innerHTML = controlsDiagram(events.solo?.());
     current = tab;
     root.querySelectorAll<HTMLElement>('[data-tab]').forEach((button) => button.setAttribute('aria-selected', String(button.dataset.tab === tab)));
     root.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => (panel.hidden = panel.dataset.panel !== tab));

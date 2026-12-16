@@ -1,3 +1,4 @@
+import { bindings } from './controlsDiagram';
 import { layer, write } from './layer';
 import type { V4WeaponId } from '../../shared/v4_protocol';
 import { grappleGlyph, weaponGlyph } from './weaponCatalog';
@@ -67,7 +68,7 @@ export function combatHud(host: HTMLElement) {
     host,
     'rumble-combat',
     `<div class="score"><span class="pips you"></span><b class="you-score"></b><b class="clock"></b><b class="rival-score"></b><span class="pips rival"></span></div>
-    <div class="reset edged"><kbd>R</kbd> RESET</div>
+    <div class="reset edged"><kbd>R</kbd> ${bindings(true).r}</div>
     <div class="vitals">
       <i class="plus edged">+</i><b class="health edged"></b>
       <div class="bars"><span class="shield">${'<i></i>'.repeat(4)}</span><span class="body">${'<i></i>'.repeat(5)}</span></div>
@@ -110,8 +111,9 @@ export function combatHud(host: HTMLElement) {
   let entries: { element: HTMLElement; age: number }[] = [];
 
   function buildSlots(state: CombatHudState) {
+    const keys = bindings(state.mode === 'sandbox');
     slots.innerHTML =
-      state.weapons
+      state.weapons.slice(0, keys.slots)
         .map((id, index) => `<span class="slot" data-weapon="${id}">${index + 1}${weaponGlyph(id)}</span>`)
         .join('') +
       `<span class="slot hook">RMB${grappleGlyph}</span>

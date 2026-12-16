@@ -258,6 +258,7 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
   }
 
   const drawer = settingsOverlay(host, {
+    solo: () => stage === 'menu' ? shell.selectedMode() === 'SOLO' : simulation?.mode === 'solo',
     onChange: applySettings,
     onClose: () => {
       if (stage === 'play' && !endShown) controls.capture();
