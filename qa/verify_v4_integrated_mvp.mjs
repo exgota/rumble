@@ -120,8 +120,8 @@ async function verifySolo(page) {
   const lobby = await state(page);
   check('WebGPU backend boots into the lobby', lobby.backend === 'webgpu' && lobby.stage === 'menu', `${lobby.backend}, ${lobby.stage}`);
   check(
-    'Fresh sessions and settings agree on clear daylight',
-    await page.evaluate(() => window.rumble.renderer.weatherPhase === 0 && document.querySelector('#rumble-weather').value === '0')
+    'Fresh sessions and settings agree on golden-hour default',
+    await page.evaluate(() => window.rumble.renderer.weatherPhase === 0.72 && document.querySelector('#rumble-weather').value === '0.72')
   );
   await capture(page, '02_lobby', 'Nob Hill • live lobby, limp Hybrid III and Cybercab');
 

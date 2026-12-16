@@ -12,7 +12,7 @@ import { startLocalMatchServer } from '../worker/local_server.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const directory = join(root, 'artifacts/v8_boot_lighting_lobby');
 mkdirSync(directory, { recursive: true });
-const reference = '5194b3ae35d5d22d3c9c68d86d48a4994d50e924';
+const reference = '4e36cbed5c94f340f3bc63db5db0e593e3d17c9f';
 const viewport = { width: 1280, height: 720 };
 const results = [];
 const errors = [];
