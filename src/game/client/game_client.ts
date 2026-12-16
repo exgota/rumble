@@ -4,6 +4,7 @@
  */
 import * as THREE from 'three';
 import { GameSound } from './sound';
+import { CameraFeel } from './camera_feel';
 import { createControls } from './controls';
 import { createFirstPerson } from './first_person';
 import { CityPresenter } from './city_presenter';
@@ -100,16 +101,18 @@ export async function startGameClient(host: HTMLElement) {
   /** This client's simulation index: its room seat online, 0 offline. */
   const self = () => seatedIn?.seat ?? 0;
   const presenter = new CityPresenter(renderer, city.assets, (x, z) => simulation?.groundHeightAt(x, z) ?? SAN_FRANCISCO_TERRAIN.elevationAt(x, z));
-  const effects = new WorldEffects(renderer, simulationCity.store, presenter);
+  const sound = new GameSound(simulationCity.store);
+  const feel = new CameraFeel(host);
+  const effects = new WorldEffects(renderer, simulationCity.store, presenter, sound);
   const ordnance = new Ordnance(renderer);
   const meshes = new SceneMeshes(renderer);
-  const sound = new GameSound();
 
   async function createSimulation(mode: V4MatchMode, network: NetworkMatch | null = null) {
     simulation?.dispose();
     simulation = null;
     seatedIn = network;
     effects.clear();
+    feel.reset();
     simulation = network
       ? await V4Simulation.create({ seed: network.seed, mode, city: simulationCity, roster: network.simulationRoster(), botsEnabled: false })
       : await V4Simulation.create({ seed: seed++, mode, city: simulationCity });
@@ -166,8 +169,17 @@ export async function startGameClient(host: HTMLElement) {
   let frames = 0;
   let frameMs = 16;
 
+  const loadoutTile = '.rumble-picker .tile:enabled, .rumble-death .tile:enabled';
+  host.addEventListener('pointerover', event => {
+    const tile = (event.target as Element).closest(loadoutTile);
+    if (tile && !(event.relatedTarget instanceof Node && tile.contains(event.relatedTarget))) sound.play('hover');
+  });
+  host.addEventListener('click', event => {
+    if ((event.target as Element).closest(loadoutTile)) sound.play('pick');
+  });
   const picker = loadoutPicker(host, {
     onLock: (picks) => {
+      sound.play('lock');
       if (net) equipOnline(picks, true);
       controls.capture();
     },
@@ -395,7 +407,8 @@ export async function startGameClient(host: HTMLElement) {
     const sim = simulation!;
     const me = self();
     effects.handle(event);
-    sound.handle(event, me);
+    sound.handle(event, me, sim);
+    feel.handle(event, me);
     switch (event.kind) {
       case 'collapse_warning':
         renderer.spawnDust(event.position, 3, { seed: event.tick + event.memberId, density: 0.38, lifetime: event.secondsUntilDrop });
@@ -462,6 +475,10 @@ export async function startGameClient(host: HTMLElement) {
           if (at) hud.damageNumber(at.x, at.y, event.amount, kind, victim.name);
           hud.hitMarker(victim.hp <= 0);
         }
+        if (event.victim === me) {
+          const incoming = victim.damageEvents.find(hit => hit.tick === event.tick && hit.incomingAngleRad !== undefined);
+          feel.damage(incoming?.incomingAngleRad ?? 0);
+        }
         if (event.victim === me && event.attacker >= 0 && event.attacker !== me) {
           const own = sim.players[me].mover.position;
           const source = sim.players[event.attacker].mover.position;
@@ -481,7 +498,6 @@ export async function startGameClient(host: HTMLElement) {
         }
         return;
       case 'phase_change':
-        if (event.phase === 'live' && event.previous === 'countdown') sound.play('cableBell');
         if (event.previous === 'match_end') closeEndScreen();
     }
   }
@@ -606,6 +622,7 @@ export async function startGameClient(host: HTMLElement) {
     }
     if (input.resetCity) {
       sound.reset();
+      feel.reset();
       controls.look(sim.layout.soloSpawn.yaw, 0);
     }
     if (net) {
@@ -772,7 +789,7 @@ export async function startGameClient(host: HTMLElement) {
     return best;
   }
 
-  function placeCamera(state: V4HudState | null) {
+  function placeCamera(state: V4HudState | null, seconds: number) {
     if (stage === 'menu' || (stage === 'drop' && !lobby.atDestination)) {
       camera.position.copy(lobbyCamera.position).applyMatrix4(lobbyFrame);
       camera.quaternion.copy(lobbyOrientation).multiply(lobbyCamera.quaternion);
@@ -793,6 +810,8 @@ export async function startGameClient(host: HTMLElement) {
       camera.rotation.set(controls.pitch, controls.yaw, 0, 'YXZ');
       camera.fov = gameFieldOfView + (settings.reducedMotion ? 0 : (state?.visor.fovBoostDeg ?? 0));
     }
+    if (stage === 'play' && !death && !endShown) feel.apply(camera, seconds, Math.hypot(...simulation!.players[self()].mover.velocity), settings.reducedMotion);
+    else feel.reset();
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld();
   }
@@ -820,7 +839,7 @@ export async function startGameClient(host: HTMLElement) {
       if (stage === 'picking') updatePicking(seconds);
     }
     shell.hints(stage === 'play' && !drawer.isOpen && !death && !endShown);
-    placeCamera(state);
+    placeCamera(state, seconds);
 
     const snapshot = net ? net.decorate(sim.snapshot()) : sim.snapshot();
     const inMenu = stage === 'menu' || (stage === 'drop' && !lobby.atDestination);
@@ -877,7 +896,8 @@ export async function startGameClient(host: HTMLElement) {
     else if (!inMenu) firstPerson.show(true);
 
     const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-    sound.listen(camera.position.toArray(), right.toArray() as Vec3, seconds);
+    sound.listen(camera.position.toArray(), right.toArray() as Vec3);
+    if (state) sound.update(sim, snapshot, state, self(), seconds, drawer.isOpen && !net);
     drawStreetEvents(sim);
     effects.update(seconds);
     if (inspectionCamera) renderer.setCamera(inspectionCamera.from, inspectionCamera.to, inspectionCamera.fov);
@@ -949,7 +969,7 @@ export async function startGameClient(host: HTMLElement) {
     draw(seconds);
     meshes.commit();
     renderer.update(seconds);
-    renderer.render();
+    if (!feel.holdFrame()) renderer.render();
     frames++;
   }
 
@@ -1006,6 +1026,7 @@ export async function startGameClient(host: HTMLElement) {
           craters: simulation?.craters.craterCount ?? 0,
           solidVoxels: city.world.solidVoxelCount,
           sounds: { ...sound.played },
+          feel: { ...feel.inspect(), fov: camera.fov },
           grappleVisible: firstPerson.grappleVisible,
           arcVisible: firstPerson.arcVisible,
           death: death !== null,

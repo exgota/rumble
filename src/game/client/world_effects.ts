@@ -7,6 +7,8 @@ import type { V4SimEvent } from '../../sim/v4';
 import type { Quat, Vec3 } from '../../shared/v4_protocol';
 import type { FragmentPose } from '../../voxel/structural_damage';
 import type { SharedVoxelStore } from '../city/shared_voxel_store';
+import { materialCue } from './audio/surfaces';
+import type { GameSound } from './sound';
 import type { CityPresenter } from './city_presenter';
 
 const RUBBLE_PIECES_PER_FRAME = 260;
@@ -24,7 +26,8 @@ export class WorldEffects {
   constructor(
     private readonly renderer: RumbleV4Renderer,
     private readonly store: SharedVoxelStore,
-    private readonly presenter: CityPresenter
+    private readonly presenter: CityPresenter,
+    private readonly sound: GameSound
   ) {}
 
   handle(event: V4SimEvent) {
@@ -78,8 +81,11 @@ export class WorldEffects {
     if (samples.length) {
       const stride = Math.max(1, samples.length / RUBBLE_PIECES_PER_FRAME);
       const fragments: FragmentPose[] = [];
+      const heard = new Set<number>();
       for (let index = 0; index < samples.length; index += stride) {
         const { position, material } = samples[Math.floor(index)];
+        if (!heard.has(material)) this.sound.play(materialCue(material), position, 0.81);
+        heard.add(material);
         fragments.push(this.fragment(position, material));
       }
       this.renderer.spawnFragments(fragments);
