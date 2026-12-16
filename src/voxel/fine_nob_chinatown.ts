@@ -920,17 +920,41 @@ function drawVictorianRoof(c: FineCarver, depth: number): void {
       if (edge) c.set(x, P, z, trim);
       if (parapet(x, z)) c.set(x, P + 1, z, trim);
     }
-  // ---- The false front behind the pediment: slate flashing over its back, its stepped core filled
-  // to the pediment's rake, and a slate cap level with the pediment's own.
+  // ---- The false front behind the pediment: a finished gable wall on the roof deck side. The
+  // 6.67 cm tympanum is cream weatherboard with a moulded trim rake coping, a walnut shadow fillet,
+  // a dentil course under the rake and a louvred attic roundel; the cornice returns one cell over
+  // the deck as a drip. No bare slate slab and no 20 cm step in sight from the roof.
   const front = Z(depth);
   for (let u = 0; u < 114; u++) {
     const x = X(0) + u;
     const rise = pedimentRiseCells(u);
     for (let z = front - 4; z < front; z++) {
-      for (let y = 0; y <= rise; y++) c.set(x, y, z, tile);
-      c.set(x, rise + 1, z, tile);
+      for (let y = 0; y <= rise; y++) {
+        let m = cream;
+        if (y >= rise - 1) m = trim;
+        else if (y === rise - 2) m = walnut;
+        else if (z === front - 4 && y === rise - 4 && u % 3 === 0 && rise >= 10) m = trim;
+        else if (z === front - 4 && y % 3 === 0) m = trim;
+        c.set(x, y, z, m);
+      }
+    }
+    if (rise >= 3) {
+      c.set(x, rise, front - 5, tile);
+      c.set(x, rise - 1, front - 5, trim);
+      c.set(x, rise - 2, front - 5, trim);
+      c.set(x, rise - 3, front - 5, walnut);
     }
   }
+  // Louvered attic roundel on the gable face, centred on the 114-cell front.
+  const rx = X(0) + 56;
+  const ry = 9;
+  for (let dy = -5; dy <= 5; dy++)
+    for (let dx = -5; dx <= 5; dx++) {
+      const r = Math.hypot(dx, dy);
+      if (r > 4.8) continue;
+      const m = r >= 3.6 ? trim : r > 3.1 ? walnut : (dy & 1) === 0 ? walnut : black;
+      c.set(rx + dx, ry + dy, front - 5, m);
+    }
   // ---- Stair bulkhead: slate cap and fascia over the slab, a dentilled cornice, corner boards,
   // door casings and a sill, and inside a plaster ceiling with a lamp.
   const bx0 = X(B.west), bx1 = X(B.east), bz0 = Z(B.north), bz1 = Z(B.south);

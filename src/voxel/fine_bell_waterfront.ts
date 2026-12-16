@@ -828,29 +828,42 @@ export function fineStairs(b: CityBuilder, x: number, y: number, z: number, fini
   place(b, t, 'interior', [x, z], { elevation: y, shared: true, cullDistanceM });
 }
 
+/** Depth of the enclosed landing beyond the arrival end of a roof stair house, metres. */
+const STAIR_HOUSE_LANDING = 1.2;
+
 /**
  * A roof stair house over the 3.4 x 5.8 m opening at (x, roof, z): 6.67 cm walls on the roof slab, a
- * flat lid with a drip edge, and a doorway over the arriving flight (lane B, u 1.8..3.4) at the start end.
+ * flat lid with a drip edge, and an enclosed landing 1.2 m deep beyond the arrival end with its door
+ * in the side wall. Keeping the doorway off the arrival wall means no line from the stairwell below
+ * or from the flight itself looks out at the sky: the shaft is roofed, walled and turned before the
+ * door.
  */
 function stairHouseTemplate(wall: number, lid: number, reverse: boolean) {
-  const t = Template.span(-0.2667, 3.6667, 0, 2.8667, -0.2667, 6.0667);
+  const L = STAIR_HOUSE_LANDING;
+  const t = reverse
+    ? Template.span(-0.2667, 3.6667, 0, 2.8667, -0.2667, 5.8 + L + 0.2667)
+    : Template.span(-0.2667, 3.6667, 0, 2.8667, -L - 0.2667, 6.0667);
   const height = 2.5333;
+  const door0 = -1.0;
+  const door1 = -0.2;
   for (let k = 0; k < t.sz; k++) {
     const d = reverse ? 5.8 - t.d(k) : t.d(k);
     for (let i = 0; i < t.sx; i++) {
       const u = t.u(i);
-      const shell = u < 0 || u > 3.4 || d < 0 || d > 5.8;
+      const shell = u < 0 || u > 3.4 || d < -L || d > 5.8;
       for (let j = 0; j < t.sy; j++) {
         const y = t.y(j);
         let m = 0;
-        if (y >= height) m = y < height + 0.1333 ? lid : u < -0.2 || u > 3.6 || d < -0.2 || d > 6.0 ? lid : 0;
-        else if (shell) {
-          const door = d < 0 && u > 1.8 && u < 3.4 && y < 2.2;
-          if (!door) m = y < 0.1333 || (y > 2.2667 && y < 2.4) ? concrete : wall;
-          if (door && u > 1.8 && u < 3.4 && y < 0.0667) m = concrete;
-          // Door casing.
-          if (d < 0 && (Math.abs(u - 1.7667) < 0.034 || Math.abs(u - 3.4333) < 0.034) && y < 2.2667) m = trim;
-          if (d < 0 && u > 1.7333 && u < 3.4667 && y >= 2.2 && y < 2.2667) m = trim;
+        if (y >= height) {
+          m = y < height + 0.1333 ? lid : u < -0.2 || u > 3.6 || d < -L - 0.2 || d > 6.0 ? lid : 0;
+        } else if (shell) {
+          const east = u > 3.4;
+          const door = east && d > door0 && d < door1 && y < 2.2;
+          const jamb = east && ((d > door0 - 0.0667 && d <= door0) || (d >= door1 && d < door1 + 0.0667)) && y < 2.2667;
+          const lintel = east && d > door0 - 0.0667 && d < door1 + 0.0667 && y >= 2.2 && y < 2.2667;
+          if (door) m = y < 0.0667 ? concrete : 0;
+          else if (jamb || lintel) m = trim;
+          else m = y < 0.1333 || (y > 2.2667 && y < 2.4) ? concrete : wall;
         }
         if (m) t.set(i, j, k, m);
       }
@@ -2116,16 +2129,21 @@ export function serviceBridge(b: CityBuilder, x: number, z: number, length: numb
 
 // ------------------------------------------------------------------------ SoMa and waterfront lots
 
+/** Depth of an entry flight out from the wall, metres: slim enough that a 4 m SoMa alley keeps
+ * 3.2 m clear past a flight on one side. */
+export const ENTRY_FLIGHT_DEPTH_M = 0.8;
+
 /**
  * Stone treads, cheek and rail of an entry flight that runs along a facade: a landing in front of the
- * door at the floor, then `steps - 1` steps of 0.2 m down to the street, 1.2 m out from the wall. The
+ * door at the floor, then `steps - 1` steps of 0.2 m down to the street, 0.8 m out from the wall. The
  * 20 cm core under it stops 20 cm short of each tread top; three fine rows make the top, so the derived
  * occupancy is the same staircase. Drawn with u along the wall in the direction of descent (or against
  * it when mirrored), d out from the wall face and y from the floor.
  */
 function entryFlightTemplate(steps: number, mirror: boolean) {
+  const D = ENTRY_FLIGHT_DEPTH_M;
   const end = 1.2 + 0.4 * (steps - 1);
-  const t = mirror ? Template.span(-end - 0.0667, 1.2667, -0.2 * steps - 0.4, 1.1333, 0, 1.2667) : Template.span(-1.2667, end + 0.0667, -0.2 * steps - 0.4, 1.1333, 0, 1.2667);
+  const t = mirror ? Template.span(-end - 0.0667, 1.2667, -0.2 * steps - 0.4, 1.1333, 0, D + 0.0667) : Template.span(-1.2667, end + 0.0667, -0.2 * steps - 0.4, 1.1333, 0, D + 0.0667);
   const topAt = (u: number) => (u < 1.2 ? 0 : -0.2 * Math.min(steps - 1, Math.floor((u - 1.2) / 0.4) + 1));
   const railed = steps > 2;
   for (let i = 0; i < t.sx; i++) {
@@ -2140,8 +2158,8 @@ function entryFlightTemplate(steps: number, mirror: boolean) {
       for (let j = 0; j < t.sy; j++) {
         const y = t.y(j);
         let m = 0;
-        const cheek = d > 1.2 || u < -1.2;
-        if (!cheek && u < end && y < top && y >= top - 0.2) m = front || landingEdge || d > 1.1333 ? concrete : stone;
+        const cheek = d > D || u < -1.2;
+        if (!cheek && u < end && y < top && y >= top - 0.2) m = front || landingEdge || d > D - 0.0667 ? concrete : stone;
         else if (cheek && y < top) m = Math.floor((y + 4) * CELLS) % 6 === 0 ? concrete : stone;
         else if (cheek && railed && y >= top && y < railY + 0.0667) {
           const along = d > 1.2 ? u : d;

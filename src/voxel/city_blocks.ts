@@ -22,7 +22,7 @@ import {
   warm,
 } from './city_construction';
 import { lounge, rug, table } from './city_furniture';
-import { entryFlight, fineStairs, gateCourtFurniture, gateWindowLattices, industrialInterior, industrialStair } from './fine_bell_waterfront';
+import { ENTRY_FLIGHT_DEPTH_M, entryFlight, fineStairs, gateCourtFurniture, gateWindowLattices, industrialInterior, industrialStair } from './fine_bell_waterfront';
 import { snap, street, type Parcel } from './city_survey';
 import {
   COMMERCIAL_BULKHEAD,
@@ -76,14 +76,14 @@ export function masonry(b: CityBuilder, lot: Parcel, wall: number, finish: numbe
             const steps = Math.round(5 * (base - street(outer)));
             if (parallel && steps > 0) {
               // On the east and west faces the street is level along the wall: a landing at the door
-              // and a flight along the facade, 1.2 m deep, so no stair reaches across an alley. The
-              // fine treads are the top 20 cm of each step (`entryFlight`).
-              const ground = snap(Math.min(street(edge), street(edge + side * 1.4))) - 0.2;
+              // and a slim flight along the facade, 0.8 m deep, so the 4 m SoMa alleys keep 3.2 m
+              // clear past a flight. The fine treads are the top 20 cm of each step (`entryFlight`).
+              const ground = snap(Math.min(street(edge), street(edge + side * (ENTRY_FLIGHT_DEPTH_M + 0.2)))) - 0.2;
               const dir = center - 1.2 - 0.4 * (steps - 1) >= start + 0.4 ? -1 : 1;
-              face(center - 1.2, ground, 0, center + 1.2, y - 0.2, 1.2, stone);
+              face(center - 1.2, ground, 0, center + 1.2, y - 0.2, ENTRY_FLIGHT_DEPTH_M, stone);
               for (let k = 1; k < steps; k++) {
                 const a = dir < 0 ? center - 1.2 - 0.4 * k : center + 1.2 + 0.4 * (k - 1);
-                face(a, ground, 0, a + 0.4, y - 0.2 * k - 0.2, 1.2, stone);
+                face(a, ground, 0, a + 0.4, y - 0.2 * k - 0.2, ENTRY_FLIGHT_DEPTH_M, stone);
               }
               entryFlight(b, edge, center, y, steps, side as 1 | -1, dir);
             } else
@@ -265,9 +265,11 @@ export function block(b: CityBuilder, lot: Parcel) {
     }
   }
   if (purpose === 'fish' || purpose === 'sail') {
-    for (let line = x; line < east; line += 1.6) b.box(line, roof, z, line + 1.4, roof + 0.2, south, mint);
+    // Closed mint deck under raised standing-seam battens: no open gaps between slats.
+    for (let line = x; line < east; line += 1.6) b.box(line, roof, z, Math.min(east, line + 1.6), roof + 0.2, south, mint);
+    for (let line = x; line < east - 0.01; line += 1.6) b.box(line, roof + 0.2, z, Math.min(east, line + 0.2), roof + 0.4, south, mint);
     // The seams stop around the roof stair house.
-    if (deep) b.box(x + 0.4, roof, z + 0.4, x + 4.6, roof + 0.2, z + 8, air);
+    if (deep) b.box(x + 0.4, roof, z + 0.4, x + 4.6, roof + 0.4, z + 8, air);
   }
   if (fine) {
     // The flight from the top storey arrives in an enclosed bulkhead with a door onto the roof,
