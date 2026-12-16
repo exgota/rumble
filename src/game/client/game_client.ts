@@ -22,7 +22,7 @@ import type { ViewmodelMotion, ViewmodelWeaponState } from './viewmodel_animator
 import type { PvpWeaponId, V4HudState, V4MatchMode, V4WeaponId, Vec3 } from '../../shared/v4_protocol';
 import { jetVolume } from '../city/exchange_scenery';
 import { VoxelMat } from '../../shared/v4_protocol';
-import { point } from '../../voxel/city_survey';
+import { CIRCUIT_RADIUS, CREST_SIDING, TRAM_PLAN, point, street } from '../../voxel/city_survey';
 import { installCity, yieldBoot } from './boot_scheduler';
 import { type bootLoader, buildingPhase, shaderPhase } from '../../ui/v4_shell/bootLoader';
 import { lobbyShell, type Match } from '../../ui/v4_shell/lobbyShell';
@@ -31,9 +31,7 @@ import {
   MATCH_CUT_SECONDS,
   lobbyCabPosition,
   lobbyCabYaw,
-  lobbyCableCarZ,
   menuFieldOfView,
-  trackCenter,
 } from '../../ui/v4_shell/lobbyChoreography';
 import { combatHud } from '../../ui/v4_hud/combatHud';
 import { loadoutPicker } from '../../ui/v4_hud/loadoutPicker';
@@ -133,7 +131,12 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
   // ---------------------------------------------------------------- views
   const camera = new THREE.PerspectiveCamera(68, innerWidth / innerHeight, 0.05, 400);
   const lobbyCamera = new THREE.PerspectiveCamera(menuFieldOfView(innerWidth / innerHeight), innerWidth / innerHeight, 0.05, 400);
-  const lobby = new LobbyChoreography(lobbyCamera);
+  const lobby = new LobbyChoreography(lobbyCamera, {
+    onGhostPass() {
+      sound.play('cableBell', undefined, 0.55);
+      sound.play('railClatter', undefined, 0.5);
+    },
+  });
   await nextFrame();
   // The cast shares the exact voxel volumes, pivots and lighting used by live traffic.
   const lobbyVolumes = [
@@ -396,8 +399,6 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
   function resetLobbyProps() {
     lobby.cab.position.copy(lobbyCabPosition);
     lobby.cab.rotation.set(0, lobbyCabYaw, 0);
-    lobby.cableCar.position.set(trackCenter, 0, lobbyCableCarZ);
-    lobby.cableCar.rotation.set(0, 0, 0);
     lobby.cableCar.visible = false;
     lobby.cab.visible = lobby.prop.visible = true;
   }
@@ -880,7 +881,7 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
       const clear = (vehicle: { position: Vec3 }) =>
         Math.hypot(vehicle.position[0] - LOBBY_ANCHOR[0], vehicle.position[2] - LOBBY_ANCHOR[2]) > LOBBY_CLEARING_M;
       snapshot.cybercabs = snapshot.cybercabs.filter(clear);
-      snapshot.cableCars = snapshot.cableCars.filter(clear);
+      snapshot.cableCars = [];
     }
     // In first person you never see your own body; the death camera shows it fallen.
     const hidden = new Set<number>(inMenu || !death ? [self()] : []);
@@ -898,11 +899,28 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
     const transform = lobbyFrame;
     if (inMenu) meshes.add(lobby.actor.body.root, { transform });
     lobby.cab.visible = lobby.prop.visible = inMenu;
-    lobby.ghost.visible = false;
+    lobby.cableCar.visible = inMenu;
+    if (!inMenu) lobby.ghost.visible = false;
     for (const [object, entity] of lobbyVolumes) {
       renderer.setEntityVisible(entity, object.visible);
       if (object.visible) {
         if (object === lobby.ghost) renderer.setEntityOpacity(entity, lobby.ghostOpacity);
+        if (object === lobby.ghost || object === lobby.cableCar) {
+          // One car waits on the loop's west bend. The other follows the crest siding into the straight.
+          const merge = TRAM_PLAN.left + CIRCUIT_RADIUS;
+          const moving = object === lobby.ghost;
+          const radius = moving ? CREST_SIDING.radius : CIRCUIT_RADIUS;
+          const distance = moving ? -object.position.z - (merge - 7) : -radius * 0.87;
+          const angle = THREE.MathUtils.clamp(-distance / radius, 0, moving ? CREST_SIDING.heading : Math.PI / 2);
+          const tangent = distance + radius * angle;
+          const x = merge - radius * Math.sin(angle) + tangent * Math.cos(angle);
+          const z = TRAM_PLAN.top + (moving ? -1 : 1) * (radius * (1 - Math.cos(angle)) - tangent * Math.sin(angle));
+          const yaw = -Math.PI / 2 + (moving ? -angle : angle);
+          const pitch = Math.atan(street(x + Math.cos(angle)) - street(x));
+          const rotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
+          renderer.setEntityTransform(entity, point(x, street(x), z), rotation.toArray());
+          continue;
+        }
         const position = worldPosition.copy(object.position).applyMatrix4(transform);
         renderer.setEntityTransform(entity, position.toArray(), lobbyOrientation.clone().multiply(object.quaternion).toArray());
       }
