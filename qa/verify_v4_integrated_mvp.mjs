@@ -130,7 +130,7 @@ async function verifySolo(page) {
   await capture(page, '03_drop_in', 'Match found • shudder and fender cut');
   check('drop-in lands in first person', await reached(page, () => window.rumble.state().stage === 'play', 10000));
   await page.waitForTimeout(900);
-  await capture(page, '04_solo_spawn', 'Solo Sandbox: 6 weapons, 5 toys, unlimited C4');
+  await capture(page, '04_solo_spawn', 'Solo Sandbox: 6 weapons, unlimited C4');
   const pristine = await state(page);
   checkCut(pristine, 'solo');
   check('42 building parcels loaded', pristine.buildings === 42);
@@ -215,7 +215,7 @@ async function verifySolo(page) {
   );
   await capture(page, '11_city_reset', '[R]: the city is whole again');
 
-  // All eleven sandbox weapons hot-swap and fire.
+  // The six sandbox weapons hot-swap and fire on 1 to 6; the old toy keys 7, 8, 9, 0 and minus do nothing.
   const weapons = [
     ['Digit1', 'rocket_launcher'],
     ['Digit2', 'kinetic_carbine'],
@@ -223,11 +223,6 @@ async function verifySolo(page) {
     ['Digit4', 'frag_mortar'],
     ['Digit5', 'gravity_sling'],
     ['Digit6', 'portal_projector'],
-    ['Digit7', 'deep_bore'],
-    ['Digit8', 'faultline'],
-    ['Digit9', 'winch'],
-    ['Digit0', 'vortex_core'],
-    ['Minus', 'airstrike'],
   ];
   const wrong = [];
   for (const [index, [key, id]] of weapons.entries()) {
@@ -235,15 +230,23 @@ async function verifySolo(page) {
     await page.waitForTimeout(500);
     const active = (await hudState(page)).activeWeapon;
     if (active !== id) wrong.push(`${key} gave ${active}, wanted ${id}`);
-    await aim(page, -0.9 + index * 0.17, 0.08);
+    await aim(page, -0.9 + index * 0.3, 0.08);
     await page.waitForTimeout(120);
     await click(page, 'left', 350);
     await page.waitForTimeout(350);
-    if (id === 'vortex_core') await capture(page, '12_sandbox_toys', 'Sandbox bonus toys: Vortex');
   }
-  check('all 6 weapons and 5 toys equip', wrong.length === 0, wrong.join('; '));
+  for (const key of ['Digit7', 'Digit8', 'Digit9', 'Digit0', 'Minus']) {
+    await page.keyboard.press(key);
+    await page.waitForTimeout(200);
+    const active = (await hudState(page)).activeWeapon;
+    if (active !== 'portal_projector') wrong.push(`${key} changed the weapon to ${active}`);
+  }
+  const hotbar = await page.evaluate(() => [...document.querySelectorAll('.slots .slot')].map((slot) => slot.textContent.trim()));
+  if (hotbar.join('|') !== '1|2|3|4|5|6|RMB') wrong.push(`hotbar shows ${hotbar.join(' ')}`);
+  check('the 6 weapons equip on 1-6 and the hotbar holds only 1-6, RMB and G', wrong.length === 0, wrong.join('; '));
+  await capture(page, '12_sandbox_hotbar', 'Sandbox hotbar: six weapons on 1-6, RMB grapple, G charges');
   await page.waitForTimeout(2500);
-  await capture(page, '13_sandbox_destruction', 'Sandbox after firing all eleven');
+  await capture(page, '13_sandbox_destruction', 'Sandbox after firing all six weapons');
 
   // ESC opens the drawer; leave from there.
   await page.keyboard.press('Escape');

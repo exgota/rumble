@@ -112,7 +112,7 @@ export function combatHud(host: HTMLElement) {
   function buildSlots(state: CombatHudState) {
     slots.innerHTML =
       state.weapons
-        .map((id, index) => `<span class="slot" data-weapon="${id}">${'1234567890-'[index]}${weaponGlyph(id)}</span>`)
+        .map((id, index) => `<span class="slot" data-weapon="${id}">${index + 1}${weaponGlyph(id)}</span>`)
         .join('') +
       `<span class="slot hook">RMB${grappleGlyph}</span>
       <span class="charges"><svg viewBox="0 0 64 64">

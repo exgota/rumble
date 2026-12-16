@@ -41,7 +41,9 @@ import {
   MAX_DEBRIS,
   MAX_ENTITIES,
   MAX_EXPLOSIONS,
+  MAX_PORTALS,
   MAX_SMOKE_CARVES,
+  PORTAL_VECTORS,
   SHADOW_MAP_HALF_EXTENT_M,
   SHADOW_MAP_SIZE,
 } from './shader_constants';
@@ -89,6 +91,27 @@ export interface RumbleV4RendererOptions {
   targetFrameMs?: number;
   /** Optional, called once for each completed (non-disjoint) query set. */
   onGpuTiming?: (sample: GpuTiming) => void;
+}
+
+/**
+ * One portal end as the composite pass draws it. With `partner` set and `open` at 1, the opening
+ * is see-through: a camera ray crossing it continues from the partner, turned half a turn about
+ * its up axis, through the live world. Otherwise it shows a swirling amber film.
+ */
+export interface PortalView {
+  center: Vec3;
+  normal: Vec3;
+  /** In-plane axes: `right` across the opening, `up` along its tall axis. */
+  right: Vec3;
+  up: Vec3;
+  halfWidth: number;
+  halfHeight: number;
+  /** 0 is the entry end (amber gold), 1 the exit end (burnt copper). */
+  end: 0 | 1;
+  /** Opening progress, 0 closed to 1 fully open. */
+  open: number;
+  /** Index of the linked end in the same list, or -1 when unlinked. */
+  partner: number;
 }
 
 export interface VoxelEntityOptions {
@@ -296,6 +319,7 @@ export class RumbleV4Renderer {
   private readonly explosions: ExplosionInstance[] = [];
   private readonly smokeCarves: Array<{ a: Vec3; b: Vec3; radius: number; strength: number }> = [];
   private readonly frame = new Float32Array(FRAME_FLOATS);
+  private portals: PortalView[] = [];
   private readonly bins = new EntityBins();
   private readonly entityTable = new ArrayBuffer(MAX_ENTITIES * ENTITY_FLOATS * 4);
   private readonly debrisData = new Float32Array(MAX_DEBRIS * DEBRIS_FLOATS);
@@ -814,6 +838,46 @@ export class RumbleV4Renderer {
     return id;
   }
 
+  /**
+   * Edit an entity's cells (a dented or holed vehicle). The first edit gives the entity its own copy
+   * of a shared volume; later edits rewrite only the bricks they reach. Temporal history is kept.
+   */
+  editEntityVolume(id: number, edit: (volume: VoxelVolume) => void): void {
+    const e = this.entities.get(id);
+    if (!e) return;
+    if (!e.geometry.mirror) {
+      const source = e.volume;
+      const copy = new VoxelVolume(source.sx, source.sy, source.sz, source.voxelSizeM);
+      copy.data.set(source.data);
+      edit(copy);
+      if (--e.geometry.references === 0) {
+        for (const batch of e.geometry.batches) this.backend.deleteEntityMesh(batch.meshId);
+        this.geometry.delete(source);
+      }
+      const bricked = copy.data.length >= BRICKED_PROP_CELLS && this.backend.kind === 'webgpu';
+      const batches: MeshBatch[] = bricked
+        ? partitionIntoBricks(copy).map((cells) => ({ meshId: this.nextMeshId++, quads: 0, cells }))
+        : [{ meshId: this.nextMeshId++, quads: 0 }];
+      const geometry = this.createGeometry(copy, batches);
+      geometry.mirror = copy.data.slice();
+      geometry.references = 1;
+      for (const batch of batches) this.uploadBatch(batch, batch.cells ? meshVolumeBrick(copy, batch.cells) : meshVolume(copy));
+      e.volume = copy;
+      e.geometry = geometry;
+      return;
+    }
+    edit(e.volume);
+    const geometry = e.geometry;
+    const change = findVolumeChange(e.volume, geometry.mirror!);
+    if (!change) return;
+    geometry.mirror!.set(e.volume.data.subarray(change.first, change.end), change.first);
+    this.writeBricks(e.volume, geometry, change.box);
+    for (const batch of geometry.batches) {
+      if (!batch.cells) this.uploadBatch(batch, meshVolume(e.volume));
+      else if (reachesBrick(change.box, batch.cells)) this.uploadBatch(batch, meshVolumeBrick(e.volume, batch.cells));
+    }
+  }
+
   /** Add a detached island (pivot = grid centre, matching DynamicVoxelIslandDesc.position). */
   addIsland(desc: DynamicVoxelIslandDesc, options: VoxelEntityOptions = {}): number {
     const volume = VoxelVolume.fromIslandDesc(desc);
@@ -1137,6 +1201,11 @@ export class RumbleV4Renderer {
   }
 
   /** Carvable smoke hook: a projectile / beam capsule that tunnels through fireball and dust volumes. */
+  /** Portal ends to draw this frame (at most MAX_PORTALS; extra ends are ignored). */
+  setPortals(portals: readonly PortalView[]): void {
+    this.portals = portals.slice(0, MAX_PORTALS).map((portal) => ({ ...portal, partner: portal.partner < MAX_PORTALS ? portal.partner : -1 }));
+  }
+
   carveSmoke(a: Vec3, b: Vec3, radius: number, strength = 1): void {
     if (this.smokeCarves.length >= MAX_SMOKE_CARVES) this.smokeCarves.shift();
     this.smokeCarves.push({ a, b, radius, strength });
@@ -1381,6 +1450,10 @@ export class RumbleV4Renderer {
     F[FRAME.tracks + 3] = 0.034;
     F.fill(0, FRAME.smokeCarves, FRAME.smokeCarves + MAX_SMOKE_CARVES * 8);
     this.smokeCarves.forEach((c, i) => F.set([...c.a, c.radius, ...c.b, c.strength], FRAME.smokeCarves + i * 8));
+    F.fill(0, FRAME.portals, FRAME.portals + MAX_PORTALS * PORTAL_VECTORS * 4);
+    this.portals.forEach((p, i) =>
+      F.set([...p.center, p.halfWidth, ...p.normal, p.halfHeight, ...p.right, 0, ...p.up, 0, p.end, p.open, p.partner, 1], FRAME.portals + i * PORTAL_VECTORS * 4)
+    );
     F.set([this.frameIndex, 0, n, 0], FRAME.frameInfo);
     return { viewProj };
   }
@@ -1620,6 +1693,7 @@ export class RumbleV4Renderer {
       drawWires: this.wiresUploaded,
       // The off-map financial district belongs to the California Street slice, whose road has no fitted planes.
       drawDistrict: !!this.world?.road && !this.world.road.planes,
+      drawPortals: this.portals.some((portal) => portal.open >= 0.02),
       canopy: this.canopy.select(this.camPos, this.camTarget, this.fovDeg, this.outputWidth / this.outputHeight, this.settings.leaves),
       leafCubes: this.canopy.count,
       meshDraws,

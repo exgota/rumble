@@ -22,7 +22,7 @@ import {
   CYBERCAB_BODY_SECTION, CYBERCAB_FRONT_AXLE_Z_M, CYBERCAB_LENGTH_M, CYBERCAB_PROFILE_SPACING_M, CYBERCAB_REAR_AXLE_Z_M,
   CYBERCAB_SHADING_PROFILE, CYBERCAB_WHEEL_RADIUS_M, CYBERCAB_WIDTH_M,
 } from '../../voxel/assets_cybercab';
-import { GLSL_COMMON, GLSL_ENTITY_MASK, GLSL_FRAME, GLSL_TRACE, glslHeader, type GlslOptions } from './glsl_common';
+import { GLSL_COMMON, GLSL_FRAME, GLSL_TRACE, glslHeader, type GlslOptions } from './glsl_common';
 import { farFieldSource } from './bay_bridge';
 import { STREET, streetFieldSource } from './street_markings';
 
@@ -1146,8 +1146,10 @@ void main() {
 `;
 }
 
-export function compositeShader(o: GlslOptions): string {
-  return /* glsl */ `${glslHeader(o)}${GLSL_FRAME}${GLSL_COMMON}
+/** `portals` compiles in the view through open portals; frames without one use the lighter variant. */
+export function compositeShader(o: GlslOptions, portals: boolean): string {
+  return /* glsl */ `${glslHeader(o)}#define PORTALS ${portals ? 1 : 0}
+${GLSL_FRAME}${GLSL_COMMON}${GLSL_TRACE}
 ${CANOPY_LIGHT_GLSL}
 uniform highp sampler2D uDepth;
 uniform highp sampler2D uNormal;
@@ -1156,13 +1158,10 @@ uniform highp sampler2D uAlbedo;
 uniform highp sampler2D uSunVis;
 uniform highp sampler2D uGi;
 uniform highp sampler2D uRefl;
-uniform highp sampler2DShadow uShadowMap;
 uniform highp sampler3D uTurbulence;
 out vec4 oColor;
 
 // Same local-space tire and floor contacts as WebGPU. The bin excludes distant traffic.
-uniform highp usampler2D uEntityBins;
-${GLSL_ENTITY_MASK}
 float vehicleContact(vec3 p) {
   ivec3 region = ivec3(floor((p - ORIGIN) / ${f(C.regionSize)}));
   ivec3 dimensions = ivec3(${C.regionsX}, ${C.regionsY}, ${C.regionsZ});
@@ -1284,6 +1283,122 @@ vec3 bayWater(vec3 ro, vec3 wp, vec3 rd, float dist) {
   float glitter = mix(smoothstep(0.66, 0.90, ripple), 0.14, smoothstep(120.0, 420.0, dist));
   water += frame.sunColor.rgb * pow(toward, 30.0) * glitter * golden * 1.1;
   return water;
+}
+
+// ---- see-through portals (as the WebGPU composite) ----
+const int PORTAL_STRIDE = ${C.portalVectors};
+const vec3 PORTAL_AMBER = vec3(1.0, 0.62, 0.18);
+const vec3 PORTAL_COPPER = vec3(0.95, 0.36, 0.10);
+
+struct PortalCrossing { int index; float t; vec2 local; };
+
+vec4 portalVector(int index, int row) { return frame.portals[index * PORTAL_STRIDE + row]; }
+
+PortalCrossing portalCrossing(vec3 ro, vec3 rd, float tMax) {
+  PortalCrossing best = PortalCrossing(-1, tMax, vec2(0.0));
+  for (int i = 0; i < ${C.maxPortals}; i++) {
+    vec4 state = portalVector(i, 4);
+    if (state.w < 0.5 || state.y < 0.02) continue;
+    vec4 center = portalVector(i, 0);
+    vec4 normal = portalVector(i, 1);
+    float facing = dot(rd, normal.xyz);
+    if (facing > -1e-4) continue;
+    float t = dot(center.xyz - ro, normal.xyz) / facing;
+    if (t <= 0.0 || t >= best.t) continue;
+    vec3 q = ro + rd * t - center.xyz;
+    vec2 local = vec2(dot(q, portalVector(i, 2).xyz) / (center.w * state.y), dot(q, portalVector(i, 3).xyz) / (normal.w * state.y));
+    if (dot(local, local) > 1.0) continue;
+    best = PortalCrossing(i, t, local);
+  }
+  return best;
+}
+
+vec3 portalColor(int index) { return portalVector(index, 4).x > 0.5 ? PORTAL_COPPER : PORTAL_AMBER; }
+
+vec3 portalFilm(int index, vec2 local) {
+  float time = frame.camPos.w;
+  float r = length(local);
+  float angle = atan(local.y, local.x) + r * 3.4 - time * 1.7;
+  vec2 swirl = vec2(cos(angle), sin(angle)) * (0.6 + r * 2.6);
+  float seed = float(index) * 7.31;
+  float coarse = valueNoise3(vec3(swirl * 1.6, time * 0.45 + seed));
+  float fine = valueNoise3(vec3(swirl.yx * 4.3 + vec2(0.0, time * 0.8), seed - time * 0.3));
+  float glow = 0.12 + 1.15 * coarse + 0.3 * fine;
+  vec3 warm = mix(portalColor(index), vec3(1.0, 0.70, 0.28), smoothstep(0.6, 1.0, coarse * fine * 1.8));
+  return warm * glow * (0.5 + 0.8 * r * r) * 1.15;
+}
+
+// Sun visibility at a surface seen through a portal: the sun shadow map inside its frustum,
+// a traced shadow ray outside it.
+float portalSunVisibility(vec3 p, vec3 normal) {
+  vec4 c = frame.sunViewProj * vec4(p + normal * 0.10, 1.0);
+  if (any(greaterThan(abs(c.xy), vec2(0.999))) || c.z < 0.0 || c.z > 1.0) {
+    TraceHit s = traceScene(p + normal * 0.06, frame.sunDir.xyz, 200.0, 256, RAY_SHADOW);
+    return s.hit ? 0.0 : 1.0;
+  }
+  float ref = c.z - 0.00010;
+#if !DEPTH_ZERO_TO_ONE
+  ref = ref * 0.5 + 0.5;
+#endif
+  return textureLod(uShadowMap, vec3(c.xy * 0.5 + 0.5, ref), 0.0);
+}
+
+vec3 portalSurface(TraceHit h, vec3 ro, vec3 rd) {
+  vec3 p = ro + rd * h.t;
+  vec3 L = frame.sunDir.xyz;
+  float ndl = max(dot(h.normal, L), 0.0);
+  vec3 direct = vec3(0.0);
+  if (ndl > 0.0) direct = frame.sunColor.rgb * frame.sunDir.w * ndl * portalSunVisibility(p, h.normal);
+  vec3 openShade = mix(frame.ambient.rgb, frame.skyZenith.rgb, h.normal.y * 0.5 + 0.5);
+  vec3 skyAmbient = mix(frame.ambient.rgb, skyRadiance(vec3(0.0, 1.0, 0.0), false), 0.5 + 0.5 * h.normal.y);
+  vec3 ambient = mix(skyAmbient, openShade, 0.4) * frame.fogParams.z * 0.9;
+  return h.albedo * (direct + ambient) + h.albedo * h.emissive * 2.2;
+}
+
+vec4 portalView(vec3 ro, vec3 rd, PortalCrossing entry) {
+  PortalCrossing crossing = entry;
+  vec3 origin = ro + rd * entry.t;
+  vec3 direction = rd;
+  float travelled = entry.t;
+  vec3 color = portalFilm(entry.index, entry.local);
+  for (int bounce = 0; bounce < 3; bounce++) {
+    int a = crossing.index;
+    vec4 stateA = portalVector(a, 4);
+    int b = int(stateA.z);
+    if (b < 0 || stateA.y < 0.999 || portalVector(b, 4).w < 0.5 || portalVector(b, 4).y < 0.999) {
+      color = portalFilm(a, crossing.local);
+      break;
+    }
+    vec3 rightA = portalVector(a, 2).xyz, upA = portalVector(a, 3).xyz, normalA = portalVector(a, 1).xyz;
+    vec3 rightB = portalVector(b, 2).xyz, upB = portalVector(b, 3).xyz, normalB = portalVector(b, 1).xyz;
+    vec3 q = origin - portalVector(a, 0).xyz;
+    vec3 o = portalVector(b, 0).xyz - dot(q, rightA) * rightB + dot(q, upA) * upB + normalB * 0.02;
+    vec3 d = normalize(-dot(direction, rightA) * rightB + dot(direction, upA) * upB - dot(direction, normalA) * normalB);
+    TraceHit h = traceScene(o, d, 600.0, 512, RAY_SECONDARY);
+    PortalCrossing next = portalCrossing(o, d, h.t);
+    if (next.index >= 0 && bounce < 2) {
+      crossing = next;
+      origin = o + d * next.t;
+      direction = d;
+      travelled += next.t + 0.02;
+      continue;
+    }
+    if (next.index >= 0) {
+      color = portalFilm(next.index, next.local);
+      travelled += next.t;
+    } else if (h.hit) {
+      travelled += h.t;
+      // The composite's aerial perspective, applied after this, hazes it by the full distance.
+      color = portalSurface(h, o, d);
+    } else {
+      color = farField(o, d, visibleSky(d));
+      travelled = 2000.0;
+    }
+    break;
+  }
+  float rim = smoothstep(0.86, 1.0, length(entry.local));
+  color = mix(color, portalColor(entry.index) * 3.2, rim * 0.85);
+  return vec4(color, travelled);
 }
 
 // Blackbody (Planck locus approximation, warm range only: 900-3200 K) -> linear RGB.
@@ -1537,6 +1652,19 @@ void main() {
     }
     color = c;
   }
+  // A portal aperture in front of the visible surface replaces it with the view through it.
+  bool throughPortal = false;
+#if PORTALS
+  PortalCrossing crossing = portalCrossing(cam, rd, sky ? 4000.0 : dist);
+  if (crossing.index >= 0) {
+    vec4 view = portalView(cam, rd, crossing);
+    color = view.rgb;
+    dist = view.a;
+    sky = view.a >= 2000.0;
+    airWeight = sky ? 0.12 : 1.0;
+    throughPortal = true;
+  }
+#endif
 
   // ---- aerial perspective: the WebGPU froxel integral, marched per pixel ----
   float marchLen = min(dist, 254.0);
@@ -1565,7 +1693,9 @@ void main() {
   // ---- blackbody fireballs, soot and dust ----
   vec4 ex = explosions(cam, rd, sky ? 4000.0 : dist, ign);
   color = color * ex.a + ex.rgb;
-  oColor = vec4(color, mix(smoothstep(1.7, 6.0, dot(color, vec3(0.2126, 0.7152, 0.0722))) * 0.75, 0.15, 1.0 - ex.a));
+  // The view through a portal moves unlike the wall behind it, so it barely keeps history.
+  float reactive = mix(smoothstep(1.7, 6.0, dot(color, vec3(0.2126, 0.7152, 0.0722))) * 0.75, 0.15, 1.0 - ex.a);
+  oColor = vec4(color, throughPortal ? 0.85 : reactive);
 }
 `;
 }

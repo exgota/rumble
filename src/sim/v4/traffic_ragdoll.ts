@@ -567,12 +567,22 @@ export class TrafficSystem {
     }
   }
 
-  /** Turn a driving cab into a dynamic wreck, keeping its momentum, plus an extra delta-v. */
-  wreckCab(cab: Cybercab, deltaV: Vec3, cause: 'blast' | 'sling' | 'crater' | 'vortex' | 'impact', env: { tick: number; emit(event: TrafficEvent): void }) {
+  /**
+   * Turn a driving cab into a dynamic wreck, keeping its momentum, plus an extra delta-v and spin
+   * (rad/s). A wreck already loose takes both on top of its motion.
+   */
+  wreckCab(
+    cab: Cybercab,
+    deltaV: Vec3,
+    cause: 'blast' | 'sling' | 'crater' | 'vortex' | 'impact',
+    env: { tick: number; emit(event: TrafficEvent): void },
+    spin: Vec3 = [0, 0, 0]
+  ) {
     if (cab.mode === 'driving') {
       cab.mode = 'wrecked';
       cab.body.setBodyType(R.RigidBodyType.Dynamic, true);
       cab.body.setLinvel({ x: cab.velocity[0] + deltaV[0], y: cab.velocity[1] + deltaV[1], z: cab.velocity[2] + deltaV[2] }, true);
+      cab.body.setAngvel({ x: spin[0], y: spin[1], z: spin[2] }, true);
       cab.body.setLinearDamping(0.05);
       cab.body.setAngularDamping(0.3);
       this.cabsWrecked++;
@@ -580,6 +590,8 @@ export class TrafficSystem {
     } else {
       const mass = CYBERCAB_DIMENSIONS.massKg;
       cab.body.applyImpulse({ x: deltaV[0] * mass, y: deltaV[1] * mass, z: deltaV[2] * mass }, true);
+      const turning = cab.body.angvel();
+      cab.body.setAngvel({ x: turning.x + spin[0], y: turning.y + spin[1], z: turning.z + spin[2] }, true);
     }
   }
 

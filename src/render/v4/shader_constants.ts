@@ -41,6 +41,8 @@ export const SHADER_CONSTANTS = {
   regionSize: BIN_SIZE,
   maxExplosions: MAX_EXPLOSIONS,
   maxSmokeCarves: 4,
+  maxPortals: 4,
+  portalVectors: 5,
 } as const;
 
 /** f32 literal formatting for shader source. */
@@ -50,6 +52,9 @@ export const f = (v: number): string => {
 };
 
 export const MAX_SMOKE_CARVES = 4;
+/** Portal ends drawn as see-through openings, and the vec4s that describe each (see FRAME.portals). */
+export const MAX_PORTALS = 4;
+export const PORTAL_VECTORS = 5;
 /** Triangle-mesh instances cast into their own tight sun map, so contact shadows stay sharp. */
 export const MESH_SHADOW_MAP_SIZE = 2048;
 /** Model, previous model and normal matrices, then colour and surface vectors. */
@@ -92,5 +97,8 @@ export const FRAME = {
   smokeCarves: 148 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
   meshShadowViewProj: 148 + MAX_EXPLOSIONS * 8 + MAX_SMOKE_CARVES * 8,
   meshShadowInfo: 164 + MAX_EXPLOSIONS * 8 + MAX_SMOKE_CARVES * 8, // x: a mesh casts this frame
+  // MAX_PORTALS * PORTAL_VECTORS vec4: (centre xyz, half width), (normal xyz, half height), (right xyz, 0),
+  // (up xyz, 0), (end, open 0..1, linked portal index or -1, 1 when present)
+  portals: 168 + MAX_EXPLOSIONS * 8 + MAX_SMOKE_CARVES * 8,
 } as const;
-export const FRAME_FLOATS = FRAME.meshShadowInfo + 4;
+export const FRAME_FLOATS = FRAME.portals + MAX_PORTALS * PORTAL_VECTORS * 4;

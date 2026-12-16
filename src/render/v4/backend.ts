@@ -51,6 +51,8 @@ export interface FrameSubmission {
   /** Wire ribbon vertex count currently uploaded. */
   drawWires: boolean;
   drawDistrict: boolean;
+  /** An open portal is on screen: composite with the variant that traces the view through it. */
+  drawPortals: boolean;
   canopy?: Float32Array;
   leafCubes: number;
   meshDraws: MeshDraw[];

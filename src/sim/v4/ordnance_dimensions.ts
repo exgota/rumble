@@ -37,7 +37,15 @@ export const ORDNANCE_DIMENSIONS = {
     surfaceStandoffM: 0.0675,
     hitRadiusM: 0.25,
   },
-  /** The spinning ring a Portal Ring shot throws before it opens into the 3 m frame. */
+  /**
+   * The see-through opening of a placed portal: an upright ellipse 1.3 m wide and 2.2 m tall, a
+   * door a player walks through. The oval rim sculpt is drawn just outside it.
+   */
+  portalAperture: {
+    halfWidthM: 0.65,
+    halfHeightM: 1.1,
+  },
+  /** The spinning ring a Portal Ring shot throws before it opens into the oval rim. */
   portalDisc: {
     diameterM: 0.285, // 19 voxels
     thicknessM: 0.045, // 3 voxels

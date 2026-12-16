@@ -73,10 +73,11 @@ export type ButtonField = (typeof BUTTON_FIELDS)[number];
 export interface PortalEnd {
   center: Vec3;
   normal: Vec3;
-  /** In-plane axes of the 3 x 3 m opening. */
+  /** In-plane axes of the elliptical opening: `right` across it, `up` along its tall axis. */
   right: Vec3;
   up: Vec3;
-  halfExtent: number;
+  halfWidth: number;
+  halfHeight: number;
   /** Point just inside the mounting surface; the end closes when it is destroyed. */
   probe: Vec3;
   placedTick: number;
@@ -160,7 +161,8 @@ export interface V4PlayerRuntime {
   cooldownTotalTicks: Record<LoadoutSlot, number>;
   ammo: Partial<Record<LoadoutSlot, { current: number; max: number }>>;
   reloadTicks: Record<LoadoutSlot, number>;
-  cutter: { heatSec: number; lockTicks: number; contactSec: number };
+  /** `lastCut` is the previous pulse's surface point and normal, so a sweep cuts a continuous kerf. */
+  cutter: { heatSec: number; lockTicks: number; contactSec: number; lastCut: { point: Vec3; normal: Vec3 } | null };
   sling: SlingState | null;
   slingDistanceM: number;
   slingRecoverTicks: number;
@@ -236,7 +238,7 @@ export interface V4RenderSnapshot {
   cableCars: (V4BodySnapshot & { mode: 'running' | 'dwell' | 'derailed'; speed: number })[];
   dummies: { index: number; mode: 'standing' | 'ragdoll' | 'recovering'; parts: (V4BodySnapshot & { halfExtents: Vec3 })[] }[];
   projectiles: { id: number; kind: ProjectileKind; position: Vec3; velocity: Vec3 }[];
-  portals: { owner: number; end: 0 | 1; center: Vec3; normal: Vec3; up: Vec3; halfExtent: number }[];
+  portals: { owner: number; end: 0 | 1; center: Vec3; normal: Vec3; up: Vec3; halfWidth: number; halfHeight: number }[];
   winchCables: { id: number; a: Vec3; b: Vec3; tensionN: number }[];
   vortices: { id: number; center: Vec3; radius: number; stage: 'pull' | 'fling'; ageSec: number }[];
   charges: { id: number; owner: number; position: Vec3; stuck: boolean; armed: boolean }[];
@@ -254,6 +256,10 @@ export type CombatEvent =
   | { kind: 'explosion'; position: Vec3; radius: number; strength: number; owner: number; source: V4WeaponId | 'c4' | 'impact'; tick: number }
   | { kind: 'mortar_bounce'; projectileId: number; position: Vec3; tick: number }
   | { kind: 'portal_placed'; player: number; end: 0 | 1; center: Vec3; normal: Vec3; tick: number }
+  /** A Portal Ring shot found no flat, solid surface for the whole opening and fizzled. */
+  | { kind: 'portal_rejected'; player: number; end: 0 | 1; position: Vec3; normal: Vec3; tick: number }
+  /** A shot, cut or blast struck a vehicle: `point` is on its body, `radius` the damaged span. */
+  | { kind: 'vehicle_hit'; vehicle: 'cybercab' | 'cable_car'; id: number; point: Vec3; direction: Vec3; radius: number; cause: 'bullet' | 'cutter' | 'blast'; tick: number }
   | { kind: 'portal_closed'; player: number; end: 0 | 1; reason: 'mount_destroyed' | 'expired'; tick: number }
   | { kind: 'portal_traversal'; entity: 'player' | 'projectile' | 'body'; id: number; owner: number; speedIn: number; speedOut: number; tick: number }
   | { kind: 'sling_grab' | 'sling_throw' | 'sling_drop'; player: number; target: SlingTarget; tick: number }

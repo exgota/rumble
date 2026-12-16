@@ -407,13 +407,16 @@ export class WebGpuBackend implements RenderBackend {
       const module = d.createShaderModule({ label: name, code });
       this.computes[name] = d.createComputePipeline({ label: name, layout: layout(this.bgl.g0, this.bgl.g1, this.bgl[name]), compute: { module, entryPoint: 'main' } });
     }
-    this.pipelines.composite = d.createRenderPipeline({
-      label: 'composite',
-      layout: layout(this.bgl.g0, this.bgl.g1, this.bgl.composite),
-      vertex: { module: composite, entryPoint: 'vsFull' },
-      fragment: { module: composite, entryPoint: 'fsComposite', targets: [{ format: 'rgba16float' }] },
-      primitive: { topology: 'triangle-list' },
-    });
+    // Two specialisations of one module: frames without an open portal skip the portal trace entirely.
+    for (const [name, portals] of [['composite', false], ['compositePortals', true]] as const) {
+      this.pipelines[name] = d.createRenderPipeline({
+        label: name,
+        layout: layout(this.bgl.g0, this.bgl.g1, this.bgl.composite),
+        vertex: { module: composite, entryPoint: 'vsFull' },
+        fragment: { module: composite, entryPoint: 'fsComposite', targets: [{ format: 'rgba16float' }], constants: { PORTALS_ENABLED: portals ? 1 : 0 } },
+        primitive: { topology: 'triangle-list' },
+      });
+    }
     this.pipelines.temporal = d.createRenderPipeline({
       label: 'temporal-resolve',
       layout: layout(this.bgl.g0, this.bgl.g1, this.bgl.temporal),
@@ -993,7 +996,7 @@ export class WebGpuBackend implements RenderBackend {
     });
     comp.setBindGroup(0, this.group0);
     comp.setBindGroup(1, this.group1);
-    comp.setPipeline(this.pipelines.composite);
+    comp.setPipeline(this.pipelines[s.drawPortals ? 'compositePortals' : 'composite']);
     comp.setBindGroup(2, this.passGroups.composite[p]);
     comp.draw(3);
     endPass(comp);

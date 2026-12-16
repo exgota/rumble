@@ -1,6 +1,6 @@
 /**
  * Ordnance in flight and in the world, sculpted on the same 1.5 cm lattice as the weapons:
- * rocket warheads, mortar shells, sticky C4 bricks, portal discs and frames, carbine tracer
+ * rocket warheads, mortar shells, sticky C4 bricks, portal discs and rims, carbine tracer
  * slugs, molten slag, slag streaks, the glowing cut, embers and the Grav Sling's grasp filaments.
  *
  * Sizes come from ORDNANCE_DIMENSIONS, the table the simulation's swept collision reads, so the
@@ -30,10 +30,14 @@ export const ORDNANCE_ASSET_NAMES = [
   'breach_charge',
   'breach_charge_lamp',
   'portal_disc',
-  'portal_frame_0',
-  'portal_frame_1',
-  'portal_frame_2',
-  'portal_frame_3',
+  'portal_rim_a_0',
+  'portal_rim_a_1',
+  'portal_rim_a_2',
+  'portal_rim_a_3',
+  'portal_rim_b_0',
+  'portal_rim_b_1',
+  'portal_rim_b_2',
+  'portal_rim_b_3',
   'carbine_tracer',
   'molten_slag',
   'slag_streak',
@@ -44,10 +48,8 @@ export const ORDNANCE_ASSET_NAMES = [
 
 export type OrdnanceAssetName = (typeof ORDNANCE_ASSET_NAMES)[number];
 
-/** Opening sizes of the portal frame as it expands, as fractions of the full frame. */
-export const PORTAL_FRAME_STAGES = [0.14, 0.34, 0.64, 1] as const;
-/** Inner half-width of the full portal frame: the 3 m by 3 m opening. */
-export const PORTAL_FRAME_HALF_EXTENT_M = 1.5;
+/** Opening sizes of the portal rim as it expands, as fractions of the full rim. */
+export const PORTAL_RIM_STAGES = [0.14, 0.34, 0.64, 1] as const;
 /** Length of one grasp-filament link, laid end to end along a Grav Sling tether arc. */
 export const GRASP_FILAMENT_LINK_M = 10 * V;
 
@@ -203,35 +205,38 @@ function portalDisc(): ImplicitVoxelModel {
 }
 
 /**
- * The portal frame in the XY plane facing +Z, its opening `scale` of the full 3 m square: an
- * octagonal band of brass and gunmetal segments, an amber inner rim and amber pads, like the
- * weapon's own rings.
+ * The portal rim in the XY plane facing +Z, its opening `scale` of the full upright oval aperture
+ * (ORDNANCE_DIMENSIONS.portalAperture): a slim elliptical band of metal segments round an amber
+ * inner lip. End A is brass and gunmetal (amber-gold); end B is burnt terracotta and gunmetal
+ * (copper). The aperture itself is drawn by the renderer as a window into the partner end.
  */
-function portalFrame(scale: number): ImplicitVoxelModel {
+function portalRim(end: 'a' | 'b', scale: number): ImplicitVoxelModel {
   const m = new ImplicitVoxelModel();
-  const inner = (PORTAL_FRAME_HALF_EXTENT_M * scale) / V;
-  const band = Math.max(3, Math.round(8 * Math.sqrt(scale)));
-  const outer = inner + band;
-  const segment = (x: number, y: number): number => ((Math.round(Math.atan2(y, x) / (Math.PI / 4)) % 8) + 8) % 8;
+  const { halfWidthM, halfHeightM } = ORDNANCE_DIMENSIONS.portalAperture;
+  const a = (halfWidthM * scale) / V;
+  const b = (halfHeightM * scale) / V;
+  const band = Math.max(2, Math.round(6 * Math.sqrt(scale)));
+  // Distance outward from the inner ellipse, in voxels, measured along the local radius.
+  const outward = (x: number, y: number): number => {
+    const u = x / V, w = y / V;
+    const e = Math.hypot(u / a, w / b);
+    return e < 1e-6 ? -Math.min(a, b) : (1 - 1 / e) * Math.hypot(u, w);
+  };
+  const body = end === 'a' ? (x: number, y: number, z: number) => BRASS_AT(x, y, z) : () => VoxelMat.BrickWarm;
+  const segment = (x: number, y: number): number => ((Math.round(Math.atan2(y / b, x / a) / (Math.PI / 6)) % 12) + 12) % 12;
+  const ox = (a + band + 1) * V, oy = (b + band + 1) * V;
   m.add(
-    shapeFromPredicate([-outer * V, -outer * V, -1.5 * V], [outer * V, outer * V, 1.5 * V], (x, y) => {
-      const a = apothem(x / V, y / V);
-      return a <= outer && a >= inner;
+    shapeFromPredicate([-ox, -oy, -1.5 * V], [ox, oy, 1.5 * V], (x, y) => {
+      const d = outward(x, y);
+      return d >= 0 && d <= band;
     }),
     (x, y, z) => {
-      const a = apothem(x / V, y / V);
-      if (a < inner + 1.2) return Math.round(z / V) === 1 ? VoxelMat.EmberAmber : VoxelMat.MetalBrass;
-      if (a > outer - 1) return VoxelMat.MetalBrass;
-      return segment(x, y) % 2 === 0 ? VoxelMat.MetalGunmetal : BRASS_AT(x, y, z);
+      const d = outward(x, y);
+      if (d < 1.2) return Math.round(z / V) === 1 ? VoxelMat.EmberAmber : VoxelMat.MetalGunmetal;
+      if (d > band - 1) return end === 'a' ? VoxelMat.MetalBrass : VoxelMat.BrickWarm;
+      return segment(x, y) % 2 === 0 ? VoxelMat.MetalGunmetal : body(x, y, z);
     },
   );
-  // Amber pads on the face of every other segment.
-  const pad = Math.max(1, Math.round(band / 4));
-  for (let n = 0; n < 8; n += 2) {
-    const angle = (n / 8) * Math.PI * 2;
-    const r = inner + band / 2;
-    m.add(prismShape('z', [Math.cos(angle) * r * V, Math.sin(angle) * r * V, 0], pad * V, 1.5 * V, 2.5 * V, { sides: 4, rotationRad: Math.PI / 4 }), VoxelMat.EmberAmber);
-  }
   return m;
 }
 
@@ -293,7 +298,7 @@ const cache = new Map<OrdnanceAssetName, HeroVoxelAsset>();
 export function buildOrdnanceAsset(name: OrdnanceAssetName): HeroVoxelAsset {
   let asset = cache.get(name);
   if (asset) return asset;
-  const frame = name.startsWith('portal_frame_') ? PORTAL_FRAME_STAGES[Number(name.slice(-1))] : 0;
+  const rim = name.startsWith('portal_rim_') ? PORTAL_RIM_STAGES[Number(name.slice(-1))] : 0;
   const model =
     name === 'rocket' || name === 'faultline_rocket' || name === 'deep_bore'
       ? rocket(name)
@@ -307,8 +312,8 @@ export function buildOrdnanceAsset(name: OrdnanceAssetName): HeroVoxelAsset {
               ? breachChargeLamp()
               : name === 'portal_disc'
                 ? portalDisc()
-                : frame > 0
-                  ? portalFrame(frame)
+                : rim > 0
+                  ? portalRim(name[11] === 'b' ? 'b' : 'a', rim)
                   : name === 'carbine_tracer'
                     ? carbineTracer()
                     : name === 'molten_slag'

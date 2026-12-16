@@ -385,7 +385,7 @@ export class V4Simulation implements CombatHost, MatchHost {
       cooldownTotalTicks: { primary: 1, secondary: 1 },
       ammo: {},
       reloadTicks: { primary: 0, secondary: 0 },
-      cutter: { heatSec: 0, lockTicks: 0, contactSec: 0 },
+      cutter: { heatSec: 0, lockTicks: 0, contactSec: 0, lastCut: null },
       sling: null,
       slingDistanceM: WEAPON_TUNING.sling.defaultDistanceM,
       slingRecoverTicks: 0,
@@ -476,7 +476,7 @@ export class V4Simulation implements CombatHost, MatchHost {
     player.portalBoostSpent = false;
     player.activeSlot = 'primary';
     player.drawTicks = 0;
-    player.cutter = { heatSec: 0, lockTicks: 0, contactSec: 0 };
+    player.cutter = { heatSec: 0, lockTicks: 0, contactSec: 0, lastCut: null };
     player.slingRecoverTicks = 0;
     for (const slot of SLOT_ORDER) this.refillSlot(player, slot);
     this.placeAtSpawn(player);
@@ -1040,7 +1040,7 @@ export class V4Simulation implements CombatHost, MatchHost {
           this.damagePlayer(player.index, KO_RULES.crushDamage, this.resolveKiller(player, volume.creditPlayer, volume.creditUntilTick), cause, volume.center, { structural: true, impactSpeedMps: closing });
         }
         // Step out of the body and match its motion along the contact normal.
-        mover.position = addScaledVec3(mover.position, normal, Math.min(depth, 0.5));
+        this.shoveOutOfBody(mover, scaleVec3(normal, Math.min(depth, 0.5)));
         const into = dotVec3(subtractVec3(mover.velocity, volume.velocity), normal);
         if (into < 0) mover.velocity = addScaledVec3(mover.velocity, normal, -into);
       }
@@ -1054,6 +1054,28 @@ export class V4Simulation implements CombatHost, MatchHost {
       if (feet[1] < SF_WORLD_BOUNDS.minY || Math.abs(feet[0]) > SF_WORLD_BOUNDS.maxX + 4 || feet[2] < SF_WORLD_BOUNDS.minZ - 4 || feet[2] > SF_WORLD_BOUNDS.maxZ + 4) this.physicsKo(player, 'BAY_DUNK');
     }
     if (this.contacts.size > 64) for (const [key, contact] of this.contacts) if (this.tick - contact.tick > ticksFor(KO_RULES.crushRepeatSec)) this.contacts.delete(key);
+  }
+
+  /**
+   * Move a player out of a physics body by `offset`, never into a voxel wall: the whole offset when
+   * the body clears, else each axis that does. A wreck pressed against a player at a wall pins them
+   * there instead of pushing them into the masonry. A player already inside solid takes the whole
+   * offset, as the movement step's own unstick handles the rest.
+   */
+  private shoveOutOfBody(mover: V4PlayerRuntime['mover'], offset: Vec3) {
+    const height = bodyHeight(mover);
+    const half = APEX_TUNING.halfWidth;
+    const clear = (p: Vec3) => !boxOverlapsSolid(this.movementEnvironment, p[0] - half, p[1], p[2] - half, p[0] + half, p[1] + height, p[2] + half);
+    const whole = addScaledVec3(mover.position, offset, 1);
+    if (clear(whole) || !clear(mover.position)) {
+      mover.position = whole;
+      return;
+    }
+    for (const axis of [1, 0, 2]) {
+      const moved = copyVec3(mover.position);
+      moved[axis] += offset[axis];
+      if (clear(moved)) mover.position = moved;
+    }
   }
 
   private regenerate() {

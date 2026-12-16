@@ -6,12 +6,12 @@ import * as THREE from 'three';
 import { ActiveRagdoll } from '../../character/v4/activeRagdoll';
 import { buildHybridIII } from '../../character/v4/hybridIII';
 import type { RumbleV4Renderer } from '../../render/v4/renderer';
-import { quatMultiply } from '../../render/v4/math';
+import { quatMultiply, quatRotate } from '../../render/v4/math';
 import type { V4RenderSnapshot } from '../../sim/v4';
 import type { DynamicVoxelIslandDesc, Quat, Vec3 } from '../../shared/v4_protocol';
 import type { HeroVoxelAsset } from '../../voxel/assets';
 import type { CityStream } from '../../voxel/city_stream';
-import { Appearance } from '../../voxel/materials';
+import { Appearance, VOXEL_FLAG_SCORCHED } from '../../voxel/materials';
 import { VoxelVolume } from '../../voxel/sculpt';
 import type { SceneMeshes } from './scene_meshes';
 
@@ -66,6 +66,8 @@ export class CityPresenter {
   private readonly cabs = new Map<number, number>();
   private readonly cableCars = new Map<number, number>();
   private readonly islands = new Map<number, number>();
+  /** The pose each vehicle entity was last drawn with, to place damage in its cells. */
+  private readonly vehiclePoses = new Map<number, { position: Vec3; rotation: Quat }>();
   private readonly dummies: ReturnType<typeof crashDummyFigure>[] = [];
   private readonly players = new Map<number, ActiveRagdoll>();
   readonly champagne: HeroVoxelAsset;
@@ -130,12 +132,45 @@ export class CityPresenter {
       }
       const rotation = turned ? quatMultiply(vehicle.rotation, HALF_TURN) : vehicle.rotation;
       this.renderer.setEntityTransform(entity, vehicle.position, rotation);
+      this.vehiclePoses.set(entity, { position: vehicle.position, rotation });
     }
     for (const [id, entity] of entities) {
       if (present.has(id)) continue;
       this.renderer.removeEntity(entity);
+      this.vehiclePoses.delete(entity);
       entities.delete(id);
     }
+  }
+
+  /**
+   * A round, cut or blast struck a vehicle at `point`: open a hole of `radiusM` in its body cells
+   * and scorch a ragged ring of cells round the hole. Each vehicle keeps its own damaged copy.
+   */
+  damageVehicle(vehicle: 'cybercab' | 'cable_car', id: number, point: Vec3, radiusM: number) {
+    const entity = (vehicle === 'cybercab' ? this.cabs : this.cableCars).get(id);
+    const pose = entity === undefined ? undefined : this.vehiclePoses.get(entity);
+    if (entity === undefined || !pose) return;
+    const asset = vehicle === 'cybercab' ? this.champagne : this.assets.cableCar;
+    const size = asset.volume.voxelSizeM;
+    const [x, y, z, w] = pose.rotation;
+    const local = quatRotate([-x, -y, -z, w], [point[0] - pose.position[0], point[1] - pose.position[1], point[2] - pose.position[2]]);
+    const centre: Vec3 = [local[0] / size + asset.pivot[0], local[1] / size + asset.pivot[1], local[2] / size + asset.pivot[2]];
+    const hole = radiusM / size;
+    const scorch = hole * 1.7;
+    this.renderer.editEntityVolume(entity, (volume) => {
+      for (let k = Math.floor(centre[2] - scorch); k <= Math.ceil(centre[2] + scorch); k++)
+        for (let j = Math.floor(centre[1] - scorch); j <= Math.ceil(centre[1] + scorch); j++)
+          for (let i = Math.floor(centre[0] - scorch); i <= Math.ceil(centre[0] + scorch); i++) {
+            const raw = volume.getVoxel(i, j, k);
+            if (!raw) continue;
+            const distance = Math.hypot(i + 0.5 - centre[0], j + 0.5 - centre[1], k + 0.5 - centre[2]);
+            if (distance <= hole) volume.setVoxel(i, j, k, 0);
+            else if (distance <= scorch && !(raw & VOXEL_FLAG_SCORCHED)) {
+              const noise = (((Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(k, 83492791)) >>> 0) % 1000) / 1000;
+              if (noise > ((distance - hole) / (scorch - hole)) ** 2) volume.setVoxel(i, j, k, raw | VOXEL_FLAG_SCORCHED);
+            }
+          }
+    });
   }
 
   private ragdollFor(index: number) {
@@ -165,6 +200,7 @@ export class CityPresenter {
       for (const entity of map.values()) this.renderer.removeEntity(entity);
       map.clear();
     }
+    this.vehiclePoses.clear();
     this.players.clear();
   }
 }

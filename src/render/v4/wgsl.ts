@@ -54,6 +54,7 @@ struct Frame {
   smokeCarves: array<vec4<f32>, ${C.maxSmokeCarves * 2}>,
   meshShadowViewProj: mat4x4<f32>,
   meshShadowInfo: vec4<f32>,
+  portals: array<vec4<f32>, ${C.maxPortals * C.portalVectors}>,
 };
 
 struct Entity {
@@ -218,7 +219,8 @@ fn visibleSky(dir: vec3<f32>) -> vec3<f32> {
 }
 `;
 
-export const TRACE_FN = /* wgsl */ `
+/** Brickmap and entity ray tracing with no pass-specific bindings, so the composite pass can use it too. */
+export const TRACE_CORE_FN = /* wgsl */ `
 struct TraceHit {
   hit: bool,
   t: f32,
@@ -450,7 +452,10 @@ fn sunVisibility(p: vec3<f32>, n: vec3<f32>, offset: f32) -> f32 {
   let h = traceScene(p + n * offset, L, 260.0, 320, RAY_SHADOW);
   return select(1.0, 0.0, h.hit);
 }
+`;
 
+export const TRACE_FN = /* wgsl */ `
+${TRACE_CORE_FN}
 @group(2) @binding(10) var hitShadowMap: texture_depth_2d;
 @group(2) @binding(11) var hitShadowSampler: sampler_comparison;
 
@@ -1670,6 +1675,7 @@ export function compositeShader(): string {
   return /* wgsl */ `
 ${FRAME_STRUCT}
 ${COMMON_FN}
+${TRACE_CORE_FN}
 ${CANOPY_LIGHT_WGSL}
 ${FULLSCREEN_VS}
 @group(2) @binding(0) var depthTex: texture_depth_2d;
@@ -1845,6 +1851,143 @@ fn bayWater(ro: vec3<f32>, wp: vec3<f32>, rd: vec3<f32>, dist: f32) -> vec3<f32>
   let glitter = mix(smoothstep(0.66, 0.90, ripple), 0.14, smoothstep(120.0, 420.0, dist));
   water += frame.sunColor.rgb * pow(toward, 30.0) * glitter * golden * 1.1;
   return water;
+}
+
+// ---- see-through portals ----
+// Each end is an upright elliptical aperture. A camera ray that crosses the front of an open,
+// linked aperture continues from the partner end, turned half a turn about the up axis, through
+// the live voxel world. An unlinked or opening end shows a swirling amber film.
+// Specialised per pipeline: frames with no open portal use the variant without the portal trace.
+override PORTALS_ENABLED: bool = true;
+const PORTAL_STRIDE: i32 = ${C.portalVectors};
+const PORTAL_AMBER = vec3<f32>(1.0, 0.62, 0.18);
+const PORTAL_COPPER = vec3<f32>(0.95, 0.36, 0.10);
+
+struct PortalCrossing {
+  index: i32,
+  t: f32,
+  local: vec2<f32>,
+};
+
+fn portalVector(index: i32, row: i32) -> vec4<f32> { return frame.portals[index * PORTAL_STRIDE + row]; }
+
+// The nearest aperture this ray enters from its front face before tMax. local is the crossing
+// point in aperture units: length 1 on the rim of the (opening-scaled) ellipse.
+fn portalCrossing(ro: vec3<f32>, rd: vec3<f32>, tMax: f32) -> PortalCrossing {
+  var best: PortalCrossing;
+  best.index = -1;
+  best.t = tMax;
+  for (var i = 0; i < ${C.maxPortals}; i++) {
+    let state = portalVector(i, 4);
+    if (state.w < 0.5 || state.y < 0.02) { continue; }
+    let center = portalVector(i, 0);
+    let normal = portalVector(i, 1);
+    let facing = dot(rd, normal.xyz);
+    if (facing > -1e-4) { continue; }
+    let t = dot(center.xyz - ro, normal.xyz) / facing;
+    if (t <= 0.0 || t >= best.t) { continue; }
+    let q = ro + rd * t - center.xyz;
+    let scale = state.y;
+    let local = vec2<f32>(dot(q, portalVector(i, 2).xyz) / (center.w * scale), dot(q, portalVector(i, 3).xyz) / (normal.w * scale));
+    if (dot(local, local) > 1.0) { continue; }
+    best.index = i;
+    best.t = t;
+    best.local = local;
+  }
+  return best;
+}
+
+fn portalColor(index: i32) -> vec3<f32> {
+  return select(PORTAL_AMBER, PORTAL_COPPER, portalVector(index, 4).x > 0.5);
+}
+
+// Opaque swirling film: two counter-rotating noise layers drawn into a vortex.
+fn portalFilm(index: i32, local: vec2<f32>) -> vec3<f32> {
+  let time = frame.camPos.w;
+  let r = length(local);
+  let angle = atan2(local.y, local.x) + r * 3.4 - time * 1.7;
+  let swirl = vec2<f32>(cos(angle), sin(angle)) * (0.6 + r * 2.6);
+  let seed = f32(index) * 7.31;
+  let coarse = valueNoise3(vec3<f32>(swirl * 1.6, time * 0.45 + seed));
+  let fine = valueNoise3(vec3<f32>(swirl.yx * 4.3 + vec2<f32>(0.0, time * 0.8), seed - time * 0.3));
+  let glow = 0.12 + 1.15 * coarse + 0.3 * fine;
+  let warm = mix(portalColor(index), vec3<f32>(1.0, 0.70, 0.28), smoothstep(0.6, 1.0, coarse * fine * 1.8));
+  return warm * glow * (0.5 + 0.8 * r * r) * 1.15;
+}
+
+// Sun visibility at a surface seen through a portal: the sun shadow map inside its frustum,
+// a traced shadow ray outside it.
+fn portalSunVisibility(p: vec3<f32>, normal: vec3<f32>) -> f32 {
+  let c = frame.sunViewProj * vec4<f32>(p + normal * 0.10, 1.0);
+  if (any(abs(c.xy) > vec2<f32>(0.999)) || c.z < 0.0 || c.z > 1.0) {
+    let h = traceScene(p + normal * 0.06, frame.sunDir.xyz, 200.0, 256, RAY_SHADOW);
+    return select(1.0, 0.0, h.hit);
+  }
+  return textureSampleCompareLevel(shadowMap, shadowSampler, c.xy * vec2<f32>(0.5, -0.5) + 0.5, c.z - 0.00010);
+}
+
+fn portalSurface(h: TraceHit, ro: vec3<f32>, rd: vec3<f32>) -> vec3<f32> {
+  let p = ro + rd * h.t;
+  let L = frame.sunDir.xyz;
+  let ndl = max(dot(h.normal, L), 0.0);
+  var direct = vec3<f32>(0.0);
+  if (ndl > 0.0) {
+    direct = frame.sunColor.rgb * frame.sunDir.w * ndl * portalSunVisibility(p, h.normal);
+  }
+  let openShade = mix(frame.ambient.rgb, frame.skyZenith.rgb, h.normal.y * 0.5 + 0.5);
+  let skyAmbient = mix(frame.ambient.rgb, skyRadiance(vec3<f32>(0.0, 1.0, 0.0), false), 0.5 + 0.5 * h.normal.y);
+  let ambient = mix(skyAmbient, openShade, 0.4) * frame.fogParams.z * 0.9;
+  return h.albedo * (direct + ambient) + h.albedo * h.emissive * 2.2;
+}
+
+// Radiance through a crossed aperture (rgb) and the total ray length to what it shows (a).
+fn portalView(ro: vec3<f32>, rd: vec3<f32>, entry: PortalCrossing) -> vec4<f32> {
+  var crossing = entry;
+  var origin = ro + rd * entry.t;
+  var direction = rd;
+  var travelled = entry.t;
+  for (var bounce = 0; bounce < 3; bounce++) {
+    let a = crossing.index;
+    let stateA = portalVector(a, 4);
+    let b = i32(stateA.z);
+    var color: vec3<f32>;
+    if (b < 0 || stateA.y < 0.999 || portalVector(b, 4).w < 0.5 || portalVector(b, 4).y < 0.999) {
+      color = portalFilm(a, crossing.local);
+    } else {
+      // Frame A to frame B, mirrored across both in-plane axes' normal: (x, y, z) -> (-x, y, -z).
+      let rightA = portalVector(a, 2).xyz; let upA = portalVector(a, 3).xyz; let normalA = portalVector(a, 1).xyz;
+      let rightB = portalVector(b, 2).xyz; let upB = portalVector(b, 3).xyz; let normalB = portalVector(b, 1).xyz;
+      let q = origin - portalVector(a, 0).xyz;
+      let o = portalVector(b, 0).xyz - dot(q, rightA) * rightB + dot(q, upA) * upB + normalB * 0.02;
+      let d = normalize(-dot(direction, rightA) * rightB + dot(direction, upA) * upB - dot(direction, normalA) * normalB);
+      let h = traceScene(o, d, 600.0, 512, RAY_SECONDARY);
+      let next = portalCrossing(o, d, h.t);
+      if (next.index >= 0 && bounce < 2) {
+        crossing = next;
+        origin = o + d * next.t;
+        direction = d;
+        travelled += next.t + 0.02;
+        continue;
+      }
+      if (next.index >= 0) {
+        color = portalFilm(next.index, next.local);
+        travelled += next.t;
+      } else if (h.hit) {
+        travelled += h.t;
+        // The composite's aerial perspective, applied after this, hazes it by the full distance.
+        color = portalSurface(h, o, d);
+      } else {
+        color = farField(o, d, visibleSky(d));
+        travelled = 2000.0;
+      }
+    }
+    // The rim glows inside the aperture edge in the end's own colour.
+    let r = length(entry.local);
+    let rim = smoothstep(0.86, 1.0, r);
+    color = mix(color, portalColor(entry.index) * 3.2, rim * 0.85);
+    return vec4<f32>(color, travelled);
+  }
+  return vec4<f32>(portalFilm(entry.index, entry.local), entry.t);
 }
 
 // Blackbody (Planck locus approximation, warm range only: 900-3200 K) -> linear RGB.
@@ -2103,6 +2246,18 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     }
     color = c * contactVisibility(p, wp, n, dist, flags, mat, ign);
   }
+  // A portal aperture in front of the visible surface replaces it with the view through it.
+  var throughPortal = false;
+  if (PORTALS_ENABLED) {
+    let crossing = portalCrossing(cam, rd, select(dist, 4000.0, depth <= 0.0));
+    if (crossing.index >= 0) {
+      let view = portalView(cam, rd, crossing);
+      color = view.rgb;
+      dist = view.a;
+      airWeight = select(1.0, 0.12, view.a >= 2000.0);
+      throughPortal = true;
+    }
+  }
 
   let slices = f32(textureDimensions(aerial).z);
   let slice = clamp(log2(1.0 + 0.5 * dist) / 7.0, 0.0, 1.0);
@@ -2112,7 +2267,9 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
   // ---- blackbody fireballs, soot and dust ----
   let ex = explosions(cam, rd, select(dist, 4000.0, depth <= 0.0), ign);
   color = color * ex.a + ex.rgb;
-  return vec4<f32>(color, mix(smoothstep(1.7, 6.0, luminance(color)) * 0.75, 0.15, 1.0 - ex.a));
+  // The view through a portal moves unlike the wall behind it, so it barely keeps history.
+  let reactive = mix(smoothstep(1.7, 6.0, luminance(color)) * 0.75, 0.15, 1.0 - ex.a);
+  return vec4<f32>(color, select(reactive, 0.85, throughPortal));
 }
 `;
 }

@@ -146,6 +146,12 @@ export class GameSound {
         return this.play('gravSling');
       case 'portal_placed':
         return this.play('portalRing', event.center, 0.7);
+      case 'portal_rejected':
+        // A short electric whine: the shot finds nothing to hold.
+        return this.play('charge', event.position, 0.6);
+      case 'vehicle_hit':
+        if (event.cause === 'bullet') return this.play('bounce', event.point, 0.45);
+        return;
     }
   }
 
