@@ -8,7 +8,8 @@ import { buildHybridIII } from '../../character/v4/hybridIII';
 import type { RumbleV4Renderer } from '../../render/v4/renderer';
 import { quatMultiply, quatRotate } from '../../render/v4/math';
 import type { V4RenderSnapshot } from '../../sim/v4';
-import type { DynamicVoxelIslandDesc, Quat, Vec3 } from '../../shared/v4_protocol';
+import { VoxelMat, type DynamicVoxelIslandDesc, type Quat, type Vec3 } from '../../shared/v4_protocol';
+import { buildBlastCanister, buildCargoLoad, buildHoist, buildLoadShadow, buildVentJet } from '../../voxel/assets_toybox';
 import type { HeroVoxelAsset } from '../../voxel/assets';
 import type { CityStream } from '../../voxel/city_stream';
 import { Appearance, VOXEL_FLAG_SCORCHED } from '../../voxel/materials';
@@ -63,6 +64,16 @@ function crashDummyFigure() {
 }
 
 export class CityPresenter {
+  private readonly canisters = new Map<number, number>();
+  private readonly equipment = new Map<string, number>();
+  private readonly cargo = new Set<number>();
+  private readonly burnt = new Set<number>();
+  private readonly cylinder = buildBlastCanister();
+  private readonly pallet = buildCargoLoad();
+  private readonly hoist = buildHoist();
+  private readonly shadow = buildLoadShadow();
+  private readonly jets = [14, 21, 17].map(buildVentJet);
+  private readonly spark = new VoxelVolume(2, 2, 2, 0.04);
   private readonly cabs = new Map<number, number>();
   private readonly cableCars = new Map<number, number>();
   private readonly islands = new Map<number, number>();
@@ -78,10 +89,13 @@ export class CityPresenter {
     private readonly groundHeightAt: (x: number, z: number) => number
   ) {
     this.champagne = champagneCybercab(assets);
+    this.spark.data.fill(VoxelMat.EmberAmber);
   }
 
   /** `hidden` lists the players who are not drawn, such as the one holding the camera. */
   present(snapshot: V4RenderSnapshot, hidden: ReadonlySet<number>, seconds: number, meshes: SceneMeshes) {
+    this.presentVehicles(this.canisters, this.cylinder, snapshot.canisters, false);
+    this.presentEquipment(snapshot);
     this.presentVehicles(this.cabs, this.champagne, snapshot.cybercabs, true);
     this.presentVehicles(this.cableCars, this.assets.cableCar, snapshot.cableCars, false);
     for (const island of snapshot.islands) {
@@ -111,6 +125,61 @@ export class CityPresenter {
         },
       });
       if (!hidden.has(player.index)) meshes.add(root);
+    }
+  }
+
+  private presentEquipment(snapshot: V4RenderSnapshot) {
+    const present = new Set<string>();
+    const draw = (key: string, asset: HeroVoxelAsset, point: Vec3, rotation: Quat = [0, 0, 0, 1]) => {
+      present.add(key);
+      let entity = this.equipment.get(key);
+      if (entity === undefined) {
+        entity = this.renderer.addVoxelEntity(asset.volume, { pivot: asset.pivot, castsShadow: asset !== this.shadow });
+        this.equipment.set(key, entity);
+      }
+      this.renderer.setEntityTransform(entity, point, rotation);
+    };
+    const ember: HeroVoxelAsset = { name: 'Spark', volume: this.spark, pivot: [1, 1, 1] };
+    const crane = snapshot.crane;
+    if (crane) {
+      const [x, y, z] = crane.position;
+      draw('cargo', this.pallet, crane.position);
+      if (!crane.falling || y >= 7.8) draw('hoist', this.hoist, [x, y + 0.6, z]);
+      if (crane.shadow) draw('shadow', this.shadow, [x, 2.81, z]);
+      if (crane.damaged && y >= 7.8) for (let i = 0; i < 5; i++) {
+        const t = ((snapshot.tick + i * 5) % 17) / 17;
+        draw('spark' + i, ember, [x + Math.cos(i * 5) * (0.35 + t), y + 1 - t * t, z + Math.sin(i * 5) * (0.35 + t)]);
+      }
+    }
+    for (const item of snapshot.canisters) {
+      if (!item.open) continue;
+      const offset = quatRotate(item.rotation, [0, 0.43 + (snapshot.tick % 6) * 0.015, 0]);
+      draw('valve' + item.id, ember, [item.position[0] + offset[0], item.position[1] + offset[1], item.position[2] + offset[2]]);
+    }
+    for (const cab of snapshot.cybercabs) {
+      if (cab.thermal === 'none') continue;
+      const mount = (offset: Vec3): Vec3 => {
+        const [x, y, z] = quatRotate(cab.rotation, offset);
+        return [x + cab.position[0], y + cab.position[1], z + cab.position[2]];
+      };
+      if (cab.thermal === 'burnt') {
+        if (!this.burnt.has(cab.id)) {
+          this.burnt.add(cab.id);
+          this.renderer.spawnExplosion(mount([0, 0.6, 0]), 1.45, { seed: cab.id, smoke: 1, lifetime: 6, intensity: 0.5 });
+        }
+        continue;
+      }
+      const frequency = 2 + 6 * Math.max(0, 1 - (cab.fuseTick - snapshot.tick) / 180);
+      for (const side of [-1, 1]) for (let i = 0; i < 3; i++) {
+        const offset = Math.sin(snapshot.tick * frequency * Math.PI / 30 + i * 2) * 0.1;
+        const orientation: Quat = side === 1 ? cab.rotation : quatMultiply(cab.rotation, HALF_TURN);
+        draw('vent' + cab.id + '/' + side + '/' + i, this.jets[i], mount([side * 0.82, 0.21 + offset, i - 1]), orientation);
+      }
+    }
+    for (const [key, entity] of this.equipment) {
+      if (present.has(key)) continue;
+      this.renderer.removeEntity(entity);
+      this.equipment.delete(key);
     }
   }
 
@@ -183,23 +252,34 @@ export class CityPresenter {
   }
 
   addIsland(island: DynamicVoxelIslandDesc) {
-    this.islands.set(island.islandId, this.renderer.addIsland(island));
+    if (island.massKg === 2400 && island.dims.join() === '8,6,12') {
+      this.cargo.add(island.islandId);
+      this.islands.set(island.islandId, this.renderer.addVoxelEntity(this.pallet.volume, { pivot: this.pallet.pivot }));
+    } else this.islands.set(island.islandId, this.renderer.addIsland(island));
   }
 
   carveIsland(id: number, voxels: Uint8Array) {
     const entity = this.islands.get(id);
-    if (entity !== undefined) this.renderer.editEntityVolume(entity, (volume) => volume.data.set(voxels));
+    if (entity !== undefined) this.renderer.editEntityVolume(entity, volume => {
+      if (!this.cargo.has(id)) return volume.data.set(voxels);
+      for (let z = 0; z < 60; z++) for (let y = 0; y < 30; y++) for (let x = 0; x < 40; x++) {
+        if (!voxels[Math.floor(x / 5) + 8 * (Math.floor(y / 5) + 6 * Math.floor(z / 5))]) volume.setVoxel(x, y, z, 0);
+      }
+    });
   }
 
   removeIsland(id: number) {
     const entity = this.islands.get(id);
     if (entity !== undefined) this.renderer.removeEntity(entity);
     this.islands.delete(id);
+    this.cargo.delete(id);
   }
 
   /** Forget everything that belongs to one simulation: before a new match or a city reset. */
   reset() {
-    for (const map of [this.cabs, this.cableCars, this.islands]) {
+    this.cargo.clear();
+    this.burnt.clear();
+    for (const map of [this.equipment, this.canisters, this.cabs, this.cableCars, this.islands]) {
       for (const entity of map.values()) this.renderer.removeEntity(entity);
       map.clear();
     }

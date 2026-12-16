@@ -168,7 +168,7 @@ const WINCH_CAPACITY: Record<StructuralMemberDef['kind'], number> = {
   pile: 1.2e5,
 };
 
-export type FractureCause = 'rocket' | 'mortar' | 'carbine' | 'cutter' | 'charge' | 'bore' | 'airstrike' | 'impact' | 'winch' | 'vortex' | 'collapse';
+export type FractureCause = 'canister' | 'cybercab' | 'crane' | 'rocket' | 'mortar' | 'carbine' | 'cutter' | 'charge' | 'bore' | 'airstrike' | 'impact' | 'winch' | 'vortex' | 'collapse';
 
 export interface VoxelIsland {
   islandId: number;
@@ -199,6 +199,8 @@ export interface VoxelIsland {
   instigatorUntilTick: number;
   /** A block ripped out of the pavement by the Gravity Sling. */
   pavingBlock: boolean;
+  /** Identifies the hoisted pallet after landing, including after it loses voxels. */
+  cargo?: boolean;
 }
 
 export type FractureEvent =
@@ -509,7 +511,7 @@ export class FractureSystem {
         }
       }
     }
-    removedCount += this.carveIslands(op);
+    if (cause !== 'crane') removedCount += this.carveIslands(op);
     this.field.voxelsRemoved += removedCount;
     this.exposedStudsTotal += studs;
 
@@ -1074,6 +1076,27 @@ export class FractureSystem {
     const center: Vec3 = [point[0], this.craters.groundHeightAt(point[0], point[2]) + half[1] + 0.05, point[2]];
     const mass = voxels.length * MATERIAL_PROPERTIES[VoxelMat.Sidewalk].density * VOXEL_VOLUME_M3;
     this.craters.carveSphere([point[0], center[1] - half[1], point[2]], 0.6, 0.6, (this.seed + this.nextIslandId * 977) | 0);
+    return this.createLooseBlock(center, dims, voxels, half, mass, true);
+  }
+
+  warnHoist(position: Vec3, secondsUntilDrop: number) {
+    this.emit({ kind: 'collapse_warning', memberId: -1, buildingId: -1, story: -1, position, secondsUntilDrop, tick: this.tick });
+  }
+
+  createCargoLoad(center: Vec3, owner: number, speed: number) {
+    const dims: Vec3 = [8, 6, 12];
+    const voxels = new Uint8Array(8 * 6 * 12).fill(VoxelMat.WoodPlank);
+    const load = this.createLooseBlock(center, dims, voxels, [0.8, 0.6, 1.2], 2400, false);
+    load.cargo = true;
+    load.previousPosition = [center[0], center[1] + speed / 60, center[2]];
+    load.linearVelocity = [0, -speed, 0];
+    load.body.setLinvel({ x: 0, y: -speed, z: 0 }, true);
+    load.creditPlayer = owner;
+    load.creditUntilTick = this.tick + 240;
+    return load;
+  }
+
+  private createLooseBlock(center: Vec3, dims: Vec3, voxels: Uint8Array, half: Vec3, mass: number, pavingBlock: boolean) {
     const body = this.world.createRigidBody(
       R.RigidBodyDesc.dynamic().setTranslation(center[0], center[1], center[2]).setLinearDamping(0.05).setAngularDamping(0.25).setCanSleep(true)
     );
@@ -1128,7 +1151,7 @@ export class FractureSystem {
       creditUntilTick: 0,
       instigator: -1,
       instigatorUntilTick: 0,
-      pavingBlock: true,
+      pavingBlock,
     };
     this.islands.push(island);
     this.islandById.set(islandId, island);
@@ -1709,6 +1732,14 @@ export class FractureSystem {
       hasher.addVec3(island.rotation);
       hasher.addBoolean(island.settled);
       hasher.addInteger(island.solidCount);
+      hasher.addBoolean(!!island.cargo);
+      if (island.cargo) {
+        hasher.addVec3(island.linearVelocity);
+        hasher.addInteger(island.creditPlayer);
+        hasher.addInteger(island.creditUntilTick);
+        hasher.addInteger(island.instigator);
+        hasher.addInteger(island.instigatorUntilTick);
+      }
     }
   }
 }

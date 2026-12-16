@@ -13,6 +13,8 @@
  *   the local director only mirrors them for the HUD.
  * - the input provider of `advance`: puppets are placed and this player's taps latched per tick.
  */
+import R from '@dimforge/rapier3d-compat';
+import { thrownKey } from '../../sim/v4/combat_weapons';
 import type { KoCause, PvpWeaponId, V4MatchPhase, Vec3, VoxelCarveOp, VoxelCarveResult } from '../../shared/v4_protocol';
 import { NEUTRAL_INPUT, V4Simulation, WEAPON_TUNING, type V4PlayerInput, type V4RenderSnapshot, type V4RosterEntry, type V4SimEvent } from '../../sim/v4';
 import { applyKnockback, bodyCenter } from '../../sim/v4/apex_movement';
@@ -30,6 +32,7 @@ import {
   type BlastCause,
   type BlastWire,
   type ChargeWire,
+  type CarryWire,
   type HitWire,
   type MatchWire,
   type NetMode,
@@ -134,6 +137,7 @@ export class NetworkMatch {
     this.roster = welcome.players;
     this.matchState = welcome.match;
     this.blastLog = [...welcome.blasts];
+    if (welcome.crane) this.inbox.push(welcome.crane);
     this.portals = [...welcome.portals];
     this.unsubscribe = connection.on((message) => this.receive(message));
   }
@@ -255,8 +259,13 @@ export class NetworkMatch {
       case 'error':
         if (message.code === 'closed') this.closed = true;
         return;
-      case 'pong':
       case 'welcome':
+        this.matchState = message.match;
+        this.matchReceivedMs = performance.now();
+        for (const blast of message.blasts) if (blast.seq > this.appliedBlasts) this.inbox.push({ t: 'blast', b: blast });
+        if (message.crane) this.inbox.push(message.crane);
+        return;
+      case 'pong':
         return;
       default:
         // Everything that touches the simulation waits for the next frame.
@@ -268,6 +277,12 @@ export class NetworkMatch {
   /** Install the hooks and bring a fresh simulation up to the room's destroyed city. */
   attach(sim: V4Simulation) {
     this.sim = sim;
+    sim.combat.localSeat = this.seat;
+    sim.combat.trafficAuthority = this.matchState.host === this.seat;
+    sim.combat.crane.onRelease = (tick, owner) => {
+      if (owner === this.seat) this.send({ t: 'object', kind: 3, id: 0, ev: 'release', tick });
+    };
+    sim.combat.reportHeat = (cab, amount, charge, impact) => this.send({ t: 'heat', id: cab.id, amount, charge, impact });
     const originalDamage: DamagePlayer = V4Simulation.prototype.damagePlayer.bind(sim);
     sim.damagePlayer = (victim, amount, attacker, cause, source, options = {}) => this.routeDamage(originalDamage, victim, amount, attacker, cause, source, options);
     const director = sim.match;
@@ -325,6 +340,15 @@ export class NetworkMatch {
    */
   private routeCarve<T extends VoxelCarveOp>(op: T, cause: FractureCause, instigator: number): T | null {
     if (this.applyingRemote || !isBlastCause(cause)) return op;
+    const obj = this.sim!.combat.activeObject;
+    if (obj) {
+      if (this.matchState.phase === 'live' && (obj[0] === 2 ? this.matchState.host === this.seat : instigator === this.seat)) {
+        const logged = quantizeOp(op);
+        if (logged.kind === 'sphere') this.send({ t: 'blast', op: logged, cause, obj, credit: instigator, fx: { p: logged.center, r: logged.radiusM, source: 'impact' } });
+      }
+      // Predict the flash and impulse, but carve only the winning log entry.
+      return null;
+    }
     if (instigator >= 0 && instigator !== this.seat) return null;
     if (instigator !== this.seat || this.matchState.phase !== 'live') return op;
     const logged = quantizeOp(op);
@@ -337,11 +361,14 @@ export class NetworkMatch {
   private routeDamage(original: DamagePlayer, victim: number, amount: number, attacker: number, cause: KoCause, source: Vec3, options: DamageOptions) {
     const sim = this.sim!;
     if (this.applyingRemote) return original(victim, amount, attacker, cause, source, options);
+    const obj = sim.combat.activeObject;
+    const hostBlast = obj?.[0] === 2 && sim.combat.trafficAuthority;
+    if (hostBlast && victim === this.seat) return original(victim, amount, attacker, cause, source, options);
     if (victim !== this.seat) {
       // A rival's health is theirs: claim the hit and show it at once.
       const target = sim.players[victim];
       const claimable = WEAPON_CAUSES.includes(cause) || !options?.structural;
-      if (attacker !== this.seat || !claimable || !target?.alive || amount <= 0 || !sim.isEnemy(attacker, victim) || sim.match.phase !== 'live' || target.spawnProtectionTicks > 0) return;
+      if ((!hostBlast && attacker !== this.seat) || !claimable || !target?.alive || amount <= 0 || (!hostBlast && !sim.isEnemy(attacker, victim)) || sim.match.phase !== 'live' || target.spawnProtectionTicks > 0) return;
       const shieldBefore = target.shield;
       const dealt = Math.min(amount, target.hp + target.shield);
       const absorbed = Math.min(target.shield, dealt);
@@ -359,7 +386,7 @@ export class NetworkMatch {
         structural: options?.structural ?? false,
         src: quantizeVec3(source),
       };
-      this.send({ t: 'hit', ...hit });
+      this.send({ t: 'hit', ...hit, obj });
       sim.players[this.seat].stats.damageDealt += dealt;
       sim.emitCombat({ kind: 'damage', victim, attacker, amount: dealt, cause, hit: kind, shieldBroken, tick: sim.tick });
       return;
@@ -403,6 +430,7 @@ export class NetworkMatch {
     const sim = this.sim!;
     this.wrapFracture();
     this.syncMatch();
+    sim.combat.trafficAuthority = this.matchState.host === this.seat;
     this.applyInbox();
     // Taps between ticks reach the first tick of the frame; later ticks see held buttons only.
     for (const field of BUTTON_FIELDS) this.latched[field] ||= input[field];
@@ -459,6 +487,17 @@ export class NetworkMatch {
           this.portals = [...this.portals.filter((entry) => entry.seat !== message.p.seat || entry.end !== message.p.end), message.p];
           this.applyPortal(message.p);
           break;
+        case 'object':
+          sim.combat.crane.release(message.tick, message.seat, true);
+          break;
+        case 'heat': {
+          const cab = sim.traffic.cabs.find(c => c.id === message.id);
+          if (!cab || !sim.combat.trafficAuthority) break;
+          if (cab.mode === 'driving') sim.traffic.wreckCab(cab, [0, 0, 0], 'impact', sim.trafficEmitter);
+          sim.traffic.heatCab(cab, message.amount, message.seat, sim.tick, message.charge);
+          if (message.impact && cab.thermal === 'venting' && sim.tick - cab.ventTick >= 60) cab.fuseTick = sim.tick;
+          break;
+        }
         case 'traffic':
           if (this.matchState.host !== this.seat) this.applyTraffic(message.traffic);
           break;
@@ -481,7 +520,13 @@ export class NetworkMatch {
       if (blast.seq <= this.appliedBlasts) continue;
       this.appliedBlasts = blast.seq;
       // This player's own carves already happened when they were made.
-      if (blast.seat === this.seat && live) continue;
+      if (blast.obj?.[0] === 1) {
+        const elapsed = Math.max(0, Math.round(this.connection.serverTick()) - blast.tick);
+        sim.combat.canisters.consume(blast.obj[1], sim.tick - elapsed);
+      } else if (blast.obj?.[0] === 2) {
+        const cab = sim.traffic.cabs.find(c => c.id === blast.obj![1]);
+        if (cab) sim.combat.burnCab(cab);
+      } else if (blast.seat === this.seat && live) continue;
       this.applyingRemote = true;
       const op = blast.op;
       if (op.kind === 'sphere') sim.fracture.carveSphere(op, blast.cause, blast.seat);
@@ -494,7 +539,7 @@ export class NetworkMatch {
         continue;
       }
       // A rival round already flying here brings its own flash and push when it lands.
-      if (blast.fx && !sim.combat.projectiles.some((projectile) => projectile.owner === blast.seat)) this.remoteExplosion(blast);
+      if (blast.seat !== this.seat && blast.fx && (blast.obj || !sim.combat.projectiles.some((projectile) => projectile.owner === blast.seat))) this.remoteExplosion(blast);
     }
   }
 
@@ -502,7 +547,7 @@ export class NetworkMatch {
     const sim = this.sim!;
     const fx = blast.fx!;
     this.synthetic.push({ kind: 'explosion', position: fx.p, radius: fx.r, strength: blast.op.strength, owner: blast.seat, source: fx.source, tick: sim.tick });
-    const tuning = BLAST_TUNING[fx.source as keyof typeof BLAST_TUNING];
+    const tuning = blast.obj?.[0] === 1 ? { blastRadius: 5, knockback: 16 } : blast.obj?.[0] === 2 ? { blastRadius: 6, knockback: 18 } : BLAST_TUNING[fx.source as keyof typeof BLAST_TUNING];
     const me = sim.players[this.seat];
     if (!tuning || !me.alive) return;
     const center = bodyCenter(me.mover);
@@ -547,9 +592,19 @@ export class NetworkMatch {
 
   private applyTraffic(traffic: TrafficWire) {
     const traffic_ = this.sim!.traffic;
-    for (const [id, distance, speed, wrecked] of traffic.cabs) {
+    for (const [id, distance, speed, wrecked, thermal, fuse] of traffic.cabs) {
       const cab = traffic_.cabs.find((candidate) => candidate.id === id);
-      if (!cab || wrecked || cab.mode !== 'driving') continue;
+      if (!cab) continue;
+      const sim = this.sim!;
+      if (wrecked && cab.mode === 'driving') traffic_.wreckCab(cab, [0, 0, 0], 'impact', sim.trafficEmitter);
+      if (thermal === 2) sim.combat.burnCab(cab);
+      if (thermal === 1 && fuse !== undefined && cab.thermal !== 'burnt') {
+        if (cab.thermal !== 'venting') cab.ventTick = sim.tick;
+        cab.thermal = 'venting';
+        cab.heat = 1;
+        cab.fuseTick = sim.tick + fuse - sim.liveTick;
+      }
+      if (wrecked || cab.mode !== 'driving') continue;
       if (Math.abs(cab.distance - distance) > TRAFFIC_TOLERANCE_M) cab.distance = distance;
       cab.speed = speed;
     }
@@ -585,6 +640,7 @@ export class NetworkMatch {
       if (player.index === this.seat) continue;
       const snapshot = this.snapshotPlayers.get(player.index);
       const sample = this.sample(player.index, renderTick);
+      this.placeCarry(player.index, sample?.cn);
       if (sample) {
         const mover = player.mover;
         const teleported = this.lastTeleport.get(player.index) !== sample.tp;
@@ -629,8 +685,15 @@ export class NetworkMatch {
     // Portal exits and respawns snap: never streak a body across the city.
     if (a.s.tp !== b.s.tp) return a.s;
     const t = (renderTick - a.rt) / Math.max(1, b.rt - a.rt);
+    let cn = b.s.cn;
+    const prior = a.s.cn;
+    if (cn && prior && prior[0] === cn[0] && prior[5] === cn[5] && Math.hypot(prior[1] - cn[1], prior[2] - cn[2], prior[3] - cn[3]) < 5) {
+      cn = [...cn];
+      for (const axis of [1, 2, 3] as const) cn[axis] = lerp(prior[axis], cn[axis], t);
+    }
     return {
       ...b.s,
+      cn,
       p: lerpVec(a.s.p, b.s.p, t),
       v: lerpVec(a.s.v, b.s.v, t),
       yaw: lerp(a.s.yaw, shortestAngle(a.s.yaw, b.s.yaw), t),
@@ -699,6 +762,67 @@ export class NetworkMatch {
     return kept;
   }
 
+  private placeCarry(seat: number, pose?: CarryWire) {
+    const sim = this.sim!;
+    const puppet = (body: R.RigidBody) => {
+      if (!pose) return;
+      const target = { x: pose[1], y: pose[2], z: pose[3] };
+      body.setBodyType(R.RigidBodyType.KinematicPositionBased, true);
+      const from = body.translation();
+      const distance = Math.hypot(from.x - target.x, from.y - target.y, from.z - target.z);
+      if (distance > 3) body.setTranslation(target, true);
+      else if (distance > 0.001 && pose[4] === 1) {
+        const angle = distance * 1.25;
+        const rotation = body.rotation();
+        const c = Math.cos(angle), s = Math.sin(angle);
+        body.setNextKinematicRotation({ x: rotation.x * c + rotation.w * s, y: rotation.y * c - rotation.z * s,
+          z: rotation.z * c + rotation.y * s, w: rotation.w * c - rotation.x * s });
+      }
+      body.setNextKinematicTranslation(target);
+    };
+    for (const item of sim.combat.canisters.items.values()) {
+      if (pose && !pose[5] && pose[0] === item.id && item.live && item.holder !== this.seat) {
+        item.puppet = seat;
+        item.holder = pose[4] === 1 ? -1 : seat;
+        if (pose[4] !== 0) item.open(seat, sim.tick);
+        if (pose[4] === 1) item.thrower = seat;
+        puppet(item.body);
+      } else if (item.puppet === seat) {
+        item.puppet = item.holder = -1;
+        if (item.live) item.body.setBodyType(R.RigidBodyType.Dynamic, true);
+      }
+    }
+    for (const cab of sim.traffic.cabs) {
+      if (pose?.[5] === 2 && pose[0] === cab.id && (cab.thermal !== 'burnt' || cab.fuseTick + 30 < sim.tick)) {
+        if (cab.mode === 'driving') sim.traffic.wreckCab(cab, [0, 0, 0], 'sling', sim.trafficEmitter);
+        cab.puppet = seat;
+        cab.creditPlayer = seat;
+        cab.creditUntilTick = sim.tick + 240;
+        puppet(cab.body);
+      } else if (cab.puppet === seat) {
+        cab.puppet = -1;
+        cab.body.setBodyType(R.RigidBodyType.Dynamic, true);
+      }
+    }
+  }
+
+  private carryPose(): CarryWire | undefined {
+    const sim = this.sim!;
+    const held = sim.combat.heldBody(sim.players[this.seat]);
+    const pose = (id: number, p: Vec3, state: 0 | 1 | 2): CarryWire => [id, ...quantizeVec3(p, 2), state];
+    for (const item of sim.combat.canisters.items.values()) {
+      if (!item.live || item.puppet >= 0) continue;
+      if (item.body === held) return pose(item.id, item.position, item.openedTick < 0 ? 0 : 2);
+      if (!held && sim.combat.thrown.get(thrownKey('canister', item.id))?.owner === this.seat) return pose(item.id, item.position, 1);
+    }
+    for (const cab of sim.traffic.cabs) {
+      if (cab.body !== held && (held || sim.combat.thrown.get(thrownKey('cybercab', cab.id))?.owner !== this.seat)) continue;
+      const cn = pose(cab.id, cab.position, held ? 0 : 1);
+      cn[5] = 2;
+      return cn;
+    }
+  }
+
   private report(frameSeconds: number) {
     const sim = this.sim!;
     this.stateClock += frameSeconds;
@@ -725,6 +849,7 @@ export class NetworkMatch {
           hp: quantize(me.hp, 2),
           sh: quantize(me.shield, 2),
           c4,
+          cn: this.carryPose(),
         },
       });
     }
@@ -736,7 +861,11 @@ export class NetworkMatch {
         this.send({
           t: 'traffic',
           traffic: {
-            cabs: traffic.cabs.map((cab) => [cab.id, quantize(cab.distance, 2), quantize(cab.speed, 2), cab.mode === 'wrecked' ? 1 : 0]),
+            cabs: traffic.cabs.map((cab) => {
+              const row: TrafficWire['cabs'][number] = [cab.id, quantize(cab.distance, 2), quantize(cab.speed, 2), cab.mode === 'wrecked' ? 1 : 0, cab.thermal === 'venting' ? 1 : cab.thermal === 'burnt' ? 2 : 0];
+              if (cab.thermal === 'venting') row[5] = sim.liveTick + cab.fuseTick - sim.tick;
+              return row;
+            }),
             cars: traffic.cableCars.map((car) => [car.index, quantize(car.z, 2), car.direction, car.mode === 'derailed' ? 1 : 0]),
           },
         });

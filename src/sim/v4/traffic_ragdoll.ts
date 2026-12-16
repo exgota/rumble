@@ -16,7 +16,7 @@
  */
 import R from '@dimforge/rapier3d-compat';
 import type { Quat, Vec3 } from '../../shared/v4_protocol.ts';
-import { DeterministicRandom, type StateHasher } from './deterministic_random.ts';
+import { hashUnit3, DeterministicRandom, type StateHasher } from './deterministic_random.ts';
 import { ColliderRegistry, DUMMY_GROUPS, VEHICLE_GROUPS } from './physics_registry.ts';
 import {
   CABLE_CAR_TRACK_CENTERS_X,
@@ -137,6 +137,13 @@ export interface Cybercab extends Pose {
   distance: number;
   speed: number;
   mode: 'driving' | 'wrecked';
+  heat: number;
+  thermal: 'none' | 'venting' | 'burnt';
+  fuseTick: number;
+  ventTick: number;
+  puppet: number;
+  incoming: Vec3;
+  thrownImpact: boolean;
   braking: boolean;
   body: R.RigidBody;
   collider: R.Collider;
@@ -219,7 +226,7 @@ export class TrafficSystem {
     readonly world: R.World,
     readonly registry: ColliderRegistry,
     readonly layout: CityLayout,
-    seed: number
+    readonly seed: number
   ) {
     if (layout.cableRoute) {
       this.circuit = compileRoute(layout.cableRoute);
@@ -297,6 +304,8 @@ export class TrafficSystem {
       distance,
       speed: routeId === PARKING_ROUTE ? 0 : CAB_CRUISE_SPEED * 0.6,
       mode: 'driving',
+      heat: 0, thermal: 'none', fuseTick: -1, ventTick: -1,
+      puppet: -1, incoming: [0, 0, 0], thrownImpact: false,
       braking: false,
       body,
       collider,
@@ -571,6 +580,22 @@ export class TrafficSystem {
    * Turn a driving cab into a dynamic wreck, keeping its momentum, plus an extra delta-v and spin
    * (rad/s). A wreck already loose takes both on top of its motion.
    */
+  heatCab(cab: Cybercab, amount: number, owner: number, tick: number, mountedCharge = false) {
+    if (cab.thermal === 'burnt' || cab.mode !== 'wrecked' || amount <= 0) return;
+    if (owner >= 0) {
+      cab.creditPlayer = owner;
+      cab.creditUntilTick = tick + 240;
+    }
+    cab.heat = Math.min(1, cab.heat + amount);
+    if (cab.thermal === 'venting') cab.fuseTick = Math.min(cab.fuseTick, Math.max(tick + 18, cab.fuseTick - 15));
+    else if (cab.heat >= 1) {
+      cab.thermal = 'venting';
+      cab.ventTick = tick;
+      cab.fuseTick = tick + 150 + Math.round(hashUnit3(cab.id, 0, 0, this.seed) * 30);
+    }
+    if (mountedCharge) cab.fuseTick = tick;
+  }
+
   wreckCab(
     cab: Cybercab,
     deltaV: Vec3,
@@ -826,6 +851,15 @@ export class TrafficSystem {
     hasher.addInteger(this.cabs.length);
     for (const cab of this.cabs) {
       hasher.addInteger(cab.id);
+      hasher.addNumber(cab.heat);
+      hasher.addString(cab.thermal);
+      hasher.addInteger(cab.fuseTick);
+      hasher.addInteger(cab.ventTick);
+      hasher.addInteger(cab.puppet);
+      hasher.addBoolean(cab.thrownImpact);
+      hasher.addVec3(cab.incoming);
+      hasher.addInteger(cab.creditPlayer);
+      hasher.addInteger(cab.creditUntilTick);
       hasher.addNumber(cab.distance);
       hasher.addNumber(cab.speed);
       hasher.addVec3(cab.position);

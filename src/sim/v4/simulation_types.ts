@@ -93,10 +93,10 @@ export type WinchAnchor =
   | { type: 'ground'; point: Vec3 };
 
 /** What the Gravity Sling can lift. Live players are never liftable. */
-export type SlingTarget = { type: 'island'; islandId: number } | { type: 'cybercab'; cabId: number } | { type: 'dummy'; dummyIndex: number };
+export type SlingTarget = { type: 'canister'; canisterId: number } | { type: 'island'; islandId: number } | { type: 'cybercab'; cabId: number } | { type: 'dummy'; dummyIndex: number };
 
 /** Lift time, throw speed and damage depend on the class of prop. */
-export type PropClass = 'sign' | 'slab' | 'cybercab';
+export type PropClass = 'canister' | 'sign' | 'slab' | 'cybercab';
 
 export interface SlingState {
   /** Null while ripping a paving block out of the street. */
@@ -108,6 +108,8 @@ export interface SlingState {
 }
 
 export type ChargeMount =
+  | { type: 'canister'; canisterId: number; local: Vec3 }
+  | { type: 'shackle' }
   | { type: 'surface'; probe: Vec3 }
   | { type: 'island'; islandId: number; local: Vec3 }
   | { type: 'cybercab'; cabId: number; local: Vec3 }
@@ -240,7 +242,9 @@ export interface V4RenderSnapshot {
   phase: V4MatchPhase;
   players: V4PlayerSnapshot[];
   islands: (V4BodySnapshot & { settled: boolean })[];
-  cybercabs: (V4BodySnapshot & { mode: 'driving' | 'wrecked'; braking: boolean; speed: number })[];
+  canisters: (V4BodySnapshot & { open: boolean })[];
+  crane: ReturnType<import('./environment_drops.ts').GantryCrane['pose']>;
+  cybercabs: (V4BodySnapshot & { thermal: 'none' | 'venting' | 'burnt'; fuseTick: number; mode: 'driving' | 'wrecked'; braking: boolean; speed: number })[];
   cableCars: (V4BodySnapshot & { mode: 'running' | 'dwell' | 'derailed'; speed: number })[];
   dummies: { index: number; mode: 'standing' | 'ragdoll' | 'recovering'; parts: (V4BodySnapshot & { halfExtents: Vec3 })[] }[];
   projectiles: { id: number; kind: ProjectileKind; position: Vec3; velocity: Vec3 }[];

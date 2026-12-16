@@ -1817,12 +1817,12 @@ function craneGirder() {
 
 /** Hoist ropes over the 20 cm post, a sheave block and a forged hook. */
 function craneHook() {
-  const t = Template.span(-0.5333, 0.5333, 5.4, 12.0, -0.5333, 0.5333);
+  const t = Template.span(-0.5333, 0.5333, 7.2, 12.0, -0.5333, 0.5333);
   for (let j = 0; j < t.sy; j++)
     for (let k = 0; k < t.sz; k++)
       for (let i = 0; i < t.sx; i++) {
         const u = t.u(i),
-          y = t.y(j),
+          y = t.y(j) - 1.8,
           d = t.d(k);
         let m = 0;
         if (y >= 7.0667 && Math.abs(u) < 0.1667 && Math.abs(d) < 0.1667) m = Math.abs(u) > 0.1 && Math.abs(d) > 0.1 ? 0 : steel;
