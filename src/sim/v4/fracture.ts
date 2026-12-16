@@ -35,7 +35,6 @@ import {
   StructureSource,
   VoxelField,
   chunkKeyLabel,
-  chunkKeyOf,
   isGlass,
   voxelCenterX,
   voxelCenterY,
@@ -100,6 +99,41 @@ const CHUNK_CRUMBLE_CELLS = 8;
 const CHUNK_WARNING_CELLS = 90;
 const GRID_PLANE = GRID_DIM_X * GRID_DIM_Y;
 const cellKey = (x: number, y: number, z: number) => x + GRID_DIM_X * (y + GRID_DIM_Y * z);
+
+/**
+ * Open-addressing scratch tables for the support search: one cell can enter the 0-1 BFS
+ * cost map at most once per pop, and a search returns before queuing more than
+ * 1 + SUPPORT_SEARCH_BUDGET * 6 keys. Power-of-two size keeps probes to one mask.
+ */
+const SUPPORT_TABLE_SIZE = 1 << 16;
+const SUPPORT_TABLE_MASK = SUPPORT_TABLE_SIZE - 1;
+const SUPPORT_RESULT_CAPACITY = SUPPORT_SEARCH_BUDGET * 6 + 8;
+/** Cross-seed bearing caches: up to SUPPORT_SEEDS_PER_CARVE * SUPPORT_SEARCH_BUDGET cells per face. */
+const BEARING_TABLE_SIZE = 1 << 18;
+const BEARING_TABLE_MASK = BEARING_TABLE_SIZE - 1;
+
+/** Pristine per-member solid counts, shared across matches that rebuild the same city. */
+interface StructuralBaseline {
+  totalSolid: Int32Array;
+  layerTotals: (Int32Array | null)[];
+}
+const structuralBaselines = new WeakMap<object, StructuralBaseline>();
+
+interface SupportScratch {
+  keys: Int32Array;
+  costs: Int8Array;
+  stamps: Uint32Array;
+  resultsNow: Int32Array;
+  resultsPristine: Int32Array;
+  buckets: Int32Array[];
+  bucketLen: Int32Array;
+}
+
+interface BearingScratch {
+  keys: Int32Array;
+  values: Uint8Array;
+  stamps: Uint32Array;
+}
 
 /** Removed-voxel fraction at which a member gives way. */
 const FAILURE_FRACTION: Record<StructuralMemberDef['kind'], number> = {
@@ -184,6 +218,9 @@ export type FractureEvent =
 /** A broken-off chunk of cells (not a whole member) creaking toward its drop. */
 interface PendingChunk {
   tick: number;
+  createdTick: number;
+  buildingId: number;
+  warnedEmitted: boolean;
   cells: number[];
   position: Vec3;
   lean: Vec3;
@@ -225,6 +262,13 @@ export class FractureSystem {
   private supportSeeds: number[] = [];
   /** Chunks broken off by the support search (warned or immediate). */
   chunksReleased = 0;
+  private supportScratch: SupportScratch | null = null;
+  private supportStamp = 0;
+  private nowBearingScratch: BearingScratch | null = null;
+  private nowBearingStamp = 0;
+  private pristineBearingScratch: BearingScratch | null = null;
+  /** Bumped whenever a member detaches, since pristine classifies detached members as air. */
+  private pristineBearingEpoch = 1;
   private readonly hinges = new Map<number, { start: number; offsets: Int8Array }>();
   private readonly lowered = new Set<number>();
   private readonly islandLimit: number;
@@ -321,20 +365,51 @@ export class FractureSystem {
   }
 
   private computeTotals(memberId: number) {
-    const member = this.generator.members[memberId];
+    // The pristine solid count of a member depends only on the city it was built from, not on
+    // damage. SharedVoxelStore-backed generators rebuild per match over the same store, so keep
+    // one baseline per stable source instead of rescanning a whole slab box on every reset.
+    const generator = this.generator;
+    const store = (generator as { store?: object }).store;
+    const cacheKey = store ?? generator;
+    const memberCount = generator.members.length;
+    let baseline = structuralBaselines.get(cacheKey);
+    if (!baseline || baseline.totalSolid.length !== memberCount) {
+      baseline = { totalSolid: new Int32Array(memberCount).fill(-1), layerTotals: new Array(memberCount).fill(null) };
+      structuralBaselines.set(cacheKey, baseline);
+    }
+    const cachedTotal = baseline.totalSolid[memberId];
+    if (cachedTotal >= 0) {
+      this.totalSolid[memberId] = cachedTotal;
+      const cachedLayers = baseline.layerTotals[memberId];
+      this.layerTotals[memberId] = cachedLayers;
+      this.layerRemoved[memberId] = cachedLayers ? new Int32Array(cachedLayers.length) : null;
+      return;
+    }
+    const member = generator.members[memberId];
     const box = member.box;
     const height = box[4] - box[1];
-    const layers = member.vertical ? new Int32Array(height) : null;
-    let total = 0;
-    for (let z = box[2]; z < box[5]; z++)
-      for (let y = box[1]; y < box[4]; y++)
-        for (let x = box[0]; x < box[3]; x++) {
-          const material = this.generator.classify(x, y, z);
-          if (material !== AIR && this.generator.lastMember === memberId) {
-            total++;
-            if (layers) layers[y - box[1]]++;
+    let layers: Int32Array | null;
+    let total: number;
+    const fast = store as { countPristineMemberCells?: (id: number, box: Int32Array, source: StructureSource) => { total: number; layers: Int32Array | null } } | undefined;
+    if (fast?.countPristineMemberCells) {
+      const result = fast.countPristineMemberCells(memberId, box, generator);
+      total = result.total;
+      layers = result.layers;
+    } else {
+      layers = member.vertical ? new Int32Array(height) : null;
+      total = 0;
+      for (let z = box[2]; z < box[5]; z++)
+        for (let y = box[1]; y < box[4]; y++)
+          for (let x = box[0]; x < box[3]; x++) {
+            const material = generator.classify(x, y, z);
+            if (material !== AIR && generator.lastMember === memberId) {
+              total++;
+              if (layers) layers[y - box[1]]++;
+            }
           }
-        }
+    }
+    baseline.totalSolid[memberId] = total;
+    baseline.layerTotals[memberId] = layers;
     this.totalSolid[memberId] = total;
     this.layerTotals[memberId] = layers;
     this.layerRemoved[memberId] = layers ? new Int32Array(height) : null;
@@ -400,11 +475,11 @@ export class FractureSystem {
           const dx = voxelCenterX(ix) - cx;
           const distanceSquared = dx * dx + dy * dy + dz * dz;
           if (distanceSquared > reach * reach) continue;
+          const material = this.field.get(ix, iy, iz);
+          if (material === AIR || material === VoxelMat.WaterBay) continue;
           const pristine = generator.classify(ix, iy, iz);
           const building = generator.lastBuilding,
             member = generator.lastMember;
-          const material = this.field.hasChunk(chunkKeyOf(ix, iy, iz)) ? this.field.get(ix, iy, iz) : pristine;
-          if (material === AIR || material === VoxelMat.WaterBay) continue;
           if (building >= 0 && generator.volumes[building].indestructible) continue;
           const jag = 0.78 + 0.34 * hashUnit3(ix, iy, iz, op.seed);
           const effective = radius * jag;
@@ -478,11 +553,11 @@ export class FractureSystem {
           point[0] = voxelCenterX(ix);
           const { distance } = pointSegmentDistance(point, start, end);
           if (distance > radius * 1.08) continue;
+          const material = this.field.get(ix, iy, iz);
+          if (material === AIR || material === VoxelMat.WaterBay) continue;
           const pristine = generator.classify(ix, iy, iz);
           const building = generator.lastBuilding,
             member = generator.lastMember;
-          const material = this.field.get(ix, iy, iz);
-          if (material === AIR || material === VoxelMat.WaterBay) continue;
           if (building >= 0 && generator.volumes[building].indestructible) continue;
           if (distance > radius * (0.94 + 0.12 * hashUnit3(ix, iy, iz, 0x5eed))) continue;
           if (op.strength < this.carveResistance(material, member) * 0.5) continue;
@@ -553,6 +628,13 @@ export class FractureSystem {
     this.supportSeeds = [];
     if (candidates.length === 0) return [];
     candidates.sort((a, b) => a - b);
+    // The field cannot change during the candidate searches, so the current-city bearing cache
+    // stays valid for every seed in this carve.
+    this.nowBearingStamp = (this.nowBearingStamp + 1) >>> 0;
+    if (this.nowBearingStamp === 0) {
+      this.nowBearingScratch?.stamps.fill(0);
+      this.nowBearingStamp = 1;
+    }
     const stride = Math.max(1, candidates.length / SUPPORT_SEEDS_PER_CARVE);
     const falling = new Set<number>();
     for (let pick = 0; pick < candidates.length; pick += stride) {
@@ -561,7 +643,7 @@ export class FractureSystem {
       const now = this.searchSupport(seed, false);
       if (now === null) continue;
       if (this.searchSupport(seed, true) !== null) continue;
-      for (const key of now) falling.add(key);
+      for (let index = 0; index < now.length; index++) falling.add(now[index]);
     }
     if (falling.size === 0) return [];
     const islands: DynamicVoxelIslandDesc[] = [];
@@ -583,9 +665,20 @@ export class FractureSystem {
       this.chunksReleased++;
       if (chunk.length >= CHUNK_WARNING_CELLS) {
         const tick = this.tick + COLLAPSE_WARNING_TICKS;
-        this.pendingChunks.push({ tick, cells: chunk, position, lean, cause, instigator });
+        this.pendingChunks.push({
+          tick,
+          createdTick: this.tick,
+          buildingId: this.buildingAt(chunk[0]),
+          warnedEmitted: false,
+          cells: chunk,
+          position,
+          lean,
+          cause,
+          instigator,
+        });
         this.cascadeEvents++;
-        this.emit({ kind: 'collapse_warning', memberId: -1, buildingId: this.buildingAt(chunk[0]), story: -1, position, secondsUntilDrop: COLLAPSE_WARNING_TICKS * FIXED_STEP_SEC, tick: this.tick });
+        // The warning event is emitted in endStep so a named member of the same building that
+        // starts creaking this tick suppresses a duplicate memberId -1 overhang warning.
         continue;
       }
       const island = this.detachChunk(chunk, lean, cause, 0.8, instigator);
@@ -628,24 +721,69 @@ export class FractureSystem {
    * Returns null when supported (or when the budget runs out, which counts as supported), else
    * every cell reached. `pristine` searches the city as built (minus members already fallen).
    */
-  private searchSupport(seed: number, pristine: boolean): number[] | null {
+  private searchSupport(seed: number, pristine: boolean): Int32Array | null {
     const generator = this.generator,
       field = this.field,
       craters = this.craters;
+    if (!this.supportScratch) {
+      const buckets: Int32Array[] = [];
+      for (let index = 0; index <= CANTILEVER_CELLS; index++) buckets.push(new Int32Array(SUPPORT_RESULT_CAPACITY));
+      this.supportScratch = {
+        keys: new Int32Array(SUPPORT_TABLE_SIZE),
+        costs: new Int8Array(SUPPORT_TABLE_SIZE),
+        stamps: new Uint32Array(SUPPORT_TABLE_SIZE),
+        resultsNow: new Int32Array(SUPPORT_RESULT_CAPACITY),
+        resultsPristine: new Int32Array(SUPPORT_RESULT_CAPACITY),
+        buckets,
+        bucketLen: new Int32Array(CANTILEVER_CELLS + 1),
+      };
+    }
+    if (!this.nowBearingScratch)
+      this.nowBearingScratch = {
+        keys: new Int32Array(BEARING_TABLE_SIZE),
+        values: new Uint8Array(BEARING_TABLE_SIZE),
+        stamps: new Uint32Array(BEARING_TABLE_SIZE),
+      };
+    if (!this.pristineBearingScratch)
+      this.pristineBearingScratch = {
+        keys: new Int32Array(BEARING_TABLE_SIZE),
+        values: new Uint8Array(BEARING_TABLE_SIZE),
+        stamps: new Uint32Array(BEARING_TABLE_SIZE),
+      };
+    const scratch = this.supportScratch;
+    const keys = scratch.keys,
+      costs = scratch.costs,
+      stamps = scratch.stamps;
+    let stamp = (this.supportStamp = (this.supportStamp + 1) >>> 0);
+    if (stamp === 0) {
+      stamps.fill(0);
+      stamp = this.supportStamp = 1;
+    }
+    const bucketLen = scratch.bucketLen;
+    bucketLen.fill(0);
+    const results = pristine ? scratch.resultsPristine : scratch.resultsNow;
+    let outCount = 0;
+    let seedSlot = (Math.imul(seed, 0x9e3779b1) >>> 16) & SUPPORT_TABLE_MASK;
+    while (stamps[seedSlot] === stamp) seedSlot = (seedSlot + 1) & SUPPORT_TABLE_MASK;
+    keys[seedSlot] = seed;
+    costs[seedSlot] = 0;
+    stamps[seedSlot] = stamp;
+    results[outCount++] = seed;
+    scratch.buckets[0][bucketLen[0]++] = seed;
+    const nowTable = this.nowBearingScratch,
+      pristineTable = this.pristineBearingScratch;
+    const nowStamp = this.nowBearingStamp,
+      pristineEpoch = this.pristineBearingEpoch;
     // Glass and foliage fill openings; they carry nothing.
     const bearing = (material: number) => material !== AIR && !isGlass(material) && material !== VoxelMat.FoliageOlive && material !== VoxelMat.FoliageDeep;
-    const solid = pristine ? (x: number, y: number, z: number) => bearing(generator.classify(x, y, z)) : (x: number, y: number, z: number) => bearing(field.get(x, y, z));
-    const cost = new Map<number, number>();
-    const buckets: number[][] = [];
-    for (let index = 0; index <= CANTILEVER_CELLS; index++) buckets.push([]);
-    buckets[0].push(seed);
-    cost.set(seed, 0);
     let visited = 0;
     for (let run = 0; run <= CANTILEVER_CELLS; run++) {
-      const bucket = buckets[run];
-      for (let head = 0; head < bucket.length; head++) {
+      const bucket = scratch.buckets[run];
+      for (let head = 0; head < bucketLen[run]; head++) {
         const key = bucket[head];
-        if (cost.get(key) !== run) continue;
+        let curSlot = (Math.imul(key, 0x9e3779b1) >>> 16) & SUPPORT_TABLE_MASK;
+        while (stamps[curSlot] === stamp && keys[curSlot] !== key) curSlot = (curSlot + 1) & SUPPORT_TABLE_MASK;
+        if (stamps[curSlot] !== stamp || costs[curSlot] !== run) continue;
         if (++visited > SUPPORT_SEARCH_BUDGET) return null;
         const x = key % GRID_DIM_X,
           rest = (key - x) / GRID_DIM_X,
@@ -670,15 +808,73 @@ export class FractureSystem {
           const next = step === 0 ? run : run + 1;
           if (next > CANTILEVER_CELLS) continue;
           const neighbor = step === 0 ? key - GRID_DIM_X : step === 1 ? key - 1 : step === 2 ? key + 1 : step === 3 ? key - GRID_PLANE : step === 4 ? key + GRID_PLANE : key + GRID_DIM_X;
-          const known = cost.get(neighbor);
-          if (known !== undefined && known <= next) continue;
-          if (!solid(nx, ny, nz)) continue;
-          cost.set(neighbor, next);
-          buckets[next].push(neighbor);
+          let neighborSlot = (Math.imul(neighbor, 0x9e3779b1) >>> 16) & SUPPORT_TABLE_MASK;
+          let known = -1;
+          while (stamps[neighborSlot] === stamp) {
+            if (keys[neighborSlot] === neighbor) {
+              known = costs[neighborSlot];
+              break;
+            }
+            neighborSlot = (neighborSlot + 1) & SUPPORT_TABLE_MASK;
+          }
+          if (known >= 0 && known <= next) continue;
+          let solid: boolean;
+          if (pristine) {
+            let slot = (Math.imul(neighbor, 0x9e3779b1) >>> 16) & BEARING_TABLE_MASK;
+            let cached = -1;
+            let probes = 0;
+            while (pristineTable.stamps[slot] === pristineEpoch) {
+              if (pristineTable.keys[slot] === neighbor) {
+                cached = pristineTable.values[slot];
+                break;
+              }
+              if (++probes === BEARING_TABLE_SIZE) break;
+              slot = (slot + 1) & BEARING_TABLE_MASK;
+            }
+            if (cached < 0) {
+              solid = bearing(generator.classify(nx, ny, nz));
+              if (pristineTable.stamps[slot] !== pristineEpoch) {
+                pristineTable.keys[slot] = neighbor;
+                pristineTable.values[slot] = solid ? 1 : 0;
+                pristineTable.stamps[slot] = pristineEpoch;
+              }
+            } else solid = cached === 1;
+          } else {
+            let slot = (Math.imul(neighbor, 0x9e3779b1) >>> 16) & BEARING_TABLE_MASK;
+            let cached = -1;
+            let probes = 0;
+            while (nowTable.stamps[slot] === nowStamp) {
+              if (nowTable.keys[slot] === neighbor) {
+                cached = nowTable.values[slot];
+                break;
+              }
+              if (++probes === BEARING_TABLE_SIZE) break;
+              slot = (slot + 1) & BEARING_TABLE_MASK;
+            }
+            if (cached < 0) {
+              solid = bearing(field.get(nx, ny, nz));
+              if (nowTable.stamps[slot] !== nowStamp) {
+                nowTable.keys[slot] = neighbor;
+                nowTable.values[slot] = solid ? 1 : 0;
+                nowTable.stamps[slot] = nowStamp;
+              }
+            } else solid = cached === 1;
+          }
+          if (!solid) continue;
+          if (known < 0) {
+            keys[neighborSlot] = neighbor;
+            costs[neighborSlot] = next;
+            stamps[neighborSlot] = stamp;
+            results[outCount++] = neighbor;
+          } else costs[neighborSlot] = next;
+          const length = bucketLen[next];
+          if (length >= SUPPORT_RESULT_CAPACITY) return null;
+          scratch.buckets[next][length] = neighbor;
+          bucketLen[next] = length + 1;
         }
       }
     }
-    return [...cost.keys()];
+    return results.subarray(0, outCount);
   }
 
   /** Turn a set of loose cells (any owners) into one island now, counting the loss against their members. */
@@ -748,13 +944,24 @@ export class FractureSystem {
     return this.generator.detached[memberId] === 1 || this.pending.some((entry) => entry.memberId === this.collapseKey(memberId));
   }
 
+  /** True when a named member of `buildingId` is already creaking or failing this tick. */
+  private buildingHasPendingCollapse(buildingId: number) {
+    for (const entry of this.pending) {
+      const member = this.generator.members[entry.memberId];
+      if (member && member.buildingId === buildingId) return true;
+    }
+    return false;
+  }
+
   /** Every section currently creaking. */
   collapseWarnings() {
     return [
       ...this.pending
         .filter((entry) => entry.warned)
         .map((entry) => ({ memberId: entry.memberId, position: this.generator.members[entry.memberId].center, dropTick: entry.tick })),
-      ...this.pendingChunks.map((entry) => ({ memberId: -1, position: entry.position, dropTick: entry.tick })),
+      ...this.pendingChunks
+        .filter((entry) => !this.buildingHasPendingCollapse(entry.buildingId))
+        .map((entry) => ({ memberId: -1, position: entry.position, dropTick: entry.tick })),
     ];
   }
 
@@ -983,6 +1190,13 @@ export class FractureSystem {
     for (const id of ids) {
       generator.detached[id] = 1;
       this.field.clearDetachedMember(generator.members[id], dirty);
+    }
+    if (ids.length > 0) {
+      this.pristineBearingEpoch = (this.pristineBearingEpoch + 1) >>> 0;
+      if (this.pristineBearingEpoch === 0) {
+        this.pristineBearingScratch?.stamps.fill(0);
+        this.pristineBearingEpoch = 1;
+      }
     }
     if (found.length === 0) return null;
     const lifted: number[] = [];
@@ -1386,6 +1600,20 @@ export class FractureSystem {
       this.hinges.delete(member.id);
       if (entry.warned) this.dropMember(entry.memberId, entry.lean, entry.cause, entry.kick, entry.instigator);
       else this.detachMember(entry.memberId, entry.lean, entry.cause, entry.kick, entry.instigator);
+    }
+    for (const chunk of this.pendingChunks) {
+      if (chunk.warnedEmitted) continue;
+      chunk.warnedEmitted = true;
+      if (this.buildingHasPendingCollapse(chunk.buildingId)) continue;
+      this.emit({
+        kind: 'collapse_warning',
+        memberId: -1,
+        buildingId: chunk.buildingId,
+        story: -1,
+        position: chunk.position,
+        secondsUntilDrop: (chunk.tick - chunk.createdTick) * FIXED_STEP_SEC,
+        tick: chunk.createdTick,
+      });
     }
     while (this.pendingChunks.length > 0 && this.pendingChunks[0].tick <= this.tick) {
       const chunk = this.pendingChunks.shift()!;

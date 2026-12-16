@@ -20,7 +20,54 @@ import { VOXEL_SIZE_M, VoxelMat, type Quat, type Vec3, type VoxelCarveBeamOp, ty
 import { MATERIAL_TABLE_SIZE, VOXEL_FLAG_SCORCHED, VOXEL_MATERIAL_MASK, materialSpec } from './materials';
 import { fbm3, hash3 } from './noise';
 import { VoxelVolume } from './sculpt';
-import { CHUNKS_X, CHUNKS_Y, CHUNKS_Z, CHUNK_SHIFT, WORLD_ORIGIN, chunkIndexOf, type VoxelWorld } from './world';
+import { CHUNKS_X, CHUNKS_Y, CHUNKS_Z, CHUNK_SHIFT, GRID_X, GRID_Y, GRID_Z, WORLD_ORIGIN, chunkIndexOf, localIndex, type VoxelWorld } from './world';
+
+/** 4x4x4 placed-cell blocks per detail: a fast "is there anything here" grid for carve loops. */
+export const DETAIL_BLOCK_SHIFT = 2;
+const BLOCK_SHIFT = DETAIL_BLOCK_SHIFT;
+export interface DetailBlockGrid {
+  nx: number;
+  ny: number;
+  nz: number;
+  cells: Uint8Array;
+  primed: boolean;
+}
+const detailBlockGrids = new WeakMap<ArchitecturalDetail, DetailBlockGrid>();
+
+export function detailBlocks(detail: ArchitecturalDetail): DetailBlockGrid {
+  let grid = detailBlockGrids.get(detail);
+  if (!grid) {
+    const [sx, sy, sz] = placementOf(detail).dims;
+    const nx = (sx + 7) >> BLOCK_SHIFT,
+      ny = (sy + 7) >> BLOCK_SHIFT,
+      nz = (sz + 7) >> BLOCK_SHIFT;
+    grid = { nx, ny, nz, cells: new Uint8Array(nx * ny * nz), primed: false };
+    detailBlockGrids.set(detail, grid);
+  }
+  return grid;
+}
+
+/** Fill a detail's block grid once from its current volume (used when the store did not prime it). */
+export function primeDetailBlocks(detail: ArchitecturalDetail): DetailBlockGrid {
+  const grid = detailBlocks(detail);
+  if (grid.primed) return grid;
+  const { data } = detail.volume;
+  const { dims: [sx, sy, sz], base, strides: [sa, sb, sc] } = placementOf(detail);
+  const { nx, ny, cells } = grid;
+  for (let z = 0; z < sz; z++) {
+    const bz = (z >> BLOCK_SHIFT) * nx * ny;
+    for (let y = 0; y < sy; y++) {
+      const row = base + y * sb + z * sc;
+      const bzy = bz + (y >> BLOCK_SHIFT) * nx;
+      for (let x = 0; x < sx; x++) {
+        if (!data[row + x * sa]) continue;
+        cells[bzy + (x >> BLOCK_SHIFT)] = 1;
+      }
+    }
+  }
+  grid.primed = true;
+  return grid;
+}
 
 export type ArchitecturalKind = 'facade' | 'lamp' | 'interior' | 'district' | 'prop';
 export type QuarterTurns = 0 | 1 | 2 | 3;
@@ -244,6 +291,8 @@ export interface ArchitecturalCarveResult {
   removed: number;
   /** World centres of a sub-sample of the removed cells, for debris. */
   samples: { position: Vec3; material: VoxelMat }[];
+  /** Local data indices of removed cells per changed detail, for incremental detail lookups. */
+  removedCells: Map<ArchitecturalDetail, number[]>;
 }
 
 export interface ArchitecturalSample {
@@ -335,6 +384,10 @@ function carveSphereCells(detail: ArchitecturalDetail, op: VoxelCarveSphereOp): 
   const grainSpan = Math.min(0.28 * radius, GRAIN_LIMIT_M);
   const edit: CellEdit = { range, removed: [], materials: [], scorched: [] };
   const resistances = new Float64Array(MATERIAL_TABLE_SIZE);
+  const blocks = primeDetailBlocks(detail);
+  const blockCells = blocks.cells,
+    blockNx = blocks.nx,
+    blockPlane = blocks.nx * blocks.ny;
 
   const lattice = (axis: number, cell: number): number => Math.floor((origin[axis] + (cell + 0.5) * size) / NOISE_CELL_M);
   const qx0 = lattice(0, x0), qy0 = lattice(1, y0), qz0 = lattice(2, z0);
@@ -352,40 +405,55 @@ function carveSphereCells(detail: ArchitecturalDetail, op: VoxelCarveSphereOp): 
     return value;
   };
 
+  const originX = origin[0];
   for (let z = z0; z < z1; z++) {
     const pz = origin[2] + (z + 0.5) * size;
+    const dz = pz - cz;
+    const dz2 = dz * dz;
     for (let y = y0; y < y1; y++) {
       const py = origin[1] + (y + 0.5) * size;
-      const span = reach * reach - (py - cy) ** 2 - (pz - cz) ** 2;
+      const dy = py - cy;
+      const baseDistance2 = dy * dy + dz2;
+      const span = reach * reach - baseDistance2;
       if (span < 0) continue;
       const half = Math.sqrt(span);
-      const first = Math.max(x0, Math.ceil((cx - half - origin[0]) / size - 0.5));
-      const end = Math.min(x1, Math.floor((cx + half - origin[0]) / size - 0.5) + 1);
+      const first = Math.max(x0, Math.ceil((cx - half - originX) / size - 0.5));
+      const end = Math.min(x1, Math.floor((cx + half - originX) / size - 0.5) + 1);
       const row = base + y * sb + z * sc;
-      for (let x = first; x < end; x++) {
-        const index = row + x * sa;
-        const value = data[index];
-        if (value === 0) continue;
-        const px = origin[0] + (x + 0.5) * size;
-        const distance = Math.sqrt((px - cx) ** 2 + (py - cy) ** 2 + (pz - cz) ** 2);
-        const material = value & VOXEL_MATERIAL_MASK;
-        const resist = resistances[material] || (resistances[material] = materialResistance(material, op.strength, exposeStuds));
-        const scorched = (value & VOXEL_FLAG_SCORCHED) !== 0;
-        // Inside the narrowest possible crater the noise cannot change the outcome.
-        if (!(distance < (radius * 0.55 - grainSpan / 2) * resist)) {
-          if (scorched && distance >= (radius * 1.45 + grainSpan / 2) * resist) continue;
-          const jag = jagAt(px, py, pz);
-          const grain = (grainHash(material, px, py, pz, seed + 31) - 0.5) * grainSpan;
-          if (!(distance < (radius * (1 + jag) + grain) * resist)) {
-            if (scorched || distance >= scorch * (1 + jag * 0.5)) continue;
-            const timber = exposeStuds && (material === VoxelMat.WoodStud || material === VoxelMat.WoodPlank);
-            const chance = timber ? (distance > radius * 0.9 ? 0.55 : 0.16) : 0.85;
-            if (grainHash(material, px, py, pz, seed + 7) < chance) edit.scorched.push(index);
-            continue;
-          }
+      const blockRow = (y >> BLOCK_SHIFT) * blockNx + (z >> BLOCK_SHIFT) * blockPlane;
+      for (let x = first; x < end; ) {
+        const blockEnd = Math.min(end, ((x >> BLOCK_SHIFT) + 1) << BLOCK_SHIFT);
+        if (!blockCells[blockRow + (x >> BLOCK_SHIFT)]) {
+          x = blockEnd;
+          continue;
         }
-        edit.removed.push(index);
-        edit.materials.push(material);
+        for (let xx = x; xx < blockEnd; xx++) {
+          const index = row + xx * sa;
+          const value = data[index];
+          if (value === 0) continue;
+          const px = originX + (xx + 0.5) * size;
+          const dx = px - cx;
+          const distance = Math.sqrt(dx * dx + baseDistance2);
+          const material = value & VOXEL_MATERIAL_MASK;
+          const resist = resistances[material] || (resistances[material] = materialResistance(material, op.strength, exposeStuds));
+          const scorched = (value & VOXEL_FLAG_SCORCHED) !== 0;
+          // Inside the narrowest possible crater the noise cannot change the outcome.
+          if (!(distance < (radius * 0.55 - grainSpan / 2) * resist)) {
+            if (scorched && distance >= (radius * 1.45 + grainSpan / 2) * resist) continue;
+            const jag = jagAt(px, py, pz);
+            const grain = (grainHash(material, px, py, pz, seed + 31) - 0.5) * grainSpan;
+            if (!(distance < (radius * (1 + jag) + grain) * resist)) {
+              if (scorched || distance >= scorch * (1 + jag * 0.5)) continue;
+              const timber = exposeStuds && (material === VoxelMat.WoodStud || material === VoxelMat.WoodPlank);
+              const chance = timber ? (distance > radius * 0.9 ? 0.55 : 0.16) : 0.85;
+              if (grainHash(material, px, py, pz, seed + 7) < chance) edit.scorched.push(index);
+              continue;
+            }
+          }
+          edit.removed.push(index);
+          edit.materials.push(material);
+        }
+        x = blockEnd;
       }
     }
   }
@@ -430,27 +498,40 @@ function carveBeamCells(detail: ArchitecturalDetail, op: VoxelCarveBeamOp): Cell
   const length2 = ex * ex + ey * ey + ez * ez || 1;
   const edit: CellEdit = { range, removed: [], materials: [], scorched: [] };
   const resistances = new Float64Array(MATERIAL_TABLE_SIZE);
+  const blocks = primeDetailBlocks(detail);
+  const blockCells = blocks.cells,
+    blockNx = blocks.nx,
+    blockPlane = blocks.nx * blocks.ny;
   for (let z = z0; z < z1; z++) {
     const pz = origin[2] + (z + 0.5) * size;
     for (let y = y0; y < y1; y++) {
       const py = origin[1] + (y + 0.5) * size;
       const row = base + y * sb + z * sc;
-      for (let x = x0; x < x1; x++) {
-        const index = row + x * sa;
-        const value = data[index];
-        if (value === 0) continue;
-        const px = origin[0] + (x + 0.5) * size;
-        const t = Math.max(0, Math.min(1, ((px - ax) * ex + (py - ay) * ey + (pz - az) * ez) / length2));
-        const distance = Math.hypot(px - ax - ex * t, py - ay - ey * t, pz - az - ez * t);
-        const material = value & VOXEL_MATERIAL_MASK;
-        const resist = resistances[material] || (resistances[material] = materialResistance(material, op.strength, false));
-        if (distance >= radius * 1.25 * resist + BEAM_SCORCH_M) continue;
-        let effective = radius * 0.75 * resist;
-        if (!(distance < effective)) effective = radius * (1 + (grainHash(material, px, py, pz, 991) - 0.5) * 0.5) * resist;
-        if (distance < effective) {
-          edit.removed.push(index);
-          edit.materials.push(material);
-        } else if (distance < effective + BEAM_SCORCH_M && !(value & VOXEL_FLAG_SCORCHED)) edit.scorched.push(index);
+      const blockRow = (y >> BLOCK_SHIFT) * blockNx + (z >> BLOCK_SHIFT) * blockPlane;
+      for (let x = x0; x < x1; ) {
+        const blockEnd = Math.min(x1, ((x >> BLOCK_SHIFT) + 1) << BLOCK_SHIFT);
+        if (!blockCells[blockRow + (x >> BLOCK_SHIFT)]) {
+          x = blockEnd;
+          continue;
+        }
+        for (let xx = x; xx < blockEnd; xx++) {
+          const index = row + xx * sa;
+          const value = data[index];
+          if (value === 0) continue;
+          const px = origin[0] + (xx + 0.5) * size;
+          const t = Math.max(0, Math.min(1, ((px - ax) * ex + (py - ay) * ey + (pz - az) * ez) / length2));
+          const distance = Math.hypot(px - ax - ex * t, py - ay - ey * t, pz - az - ez * t);
+          const material = value & VOXEL_MATERIAL_MASK;
+          const resist = resistances[material] || (resistances[material] = materialResistance(material, op.strength, false));
+          if (distance >= radius * 1.25 * resist + BEAM_SCORCH_M) continue;
+          let effective = radius * 0.75 * resist;
+          if (!(distance < effective)) effective = radius * (1 + (grainHash(material, px, py, pz, 991) - 0.5) * 0.5) * resist;
+          if (distance < effective) {
+            edit.removed.push(index);
+            edit.materials.push(material);
+          } else if (distance < effective + BEAM_SCORCH_M && !(value & VOXEL_FLAG_SCORCHED)) edit.scorched.push(index);
+        }
+        x = blockEnd;
       }
     }
   }
@@ -474,8 +555,8 @@ interface SupportState {
   local: [Int32Array, Int32Array, Int32Array];
   anchors: Uint8Array;
   chunks: number[];
-  /** Sum of the covering chunk versions when `anchors` was read. */
-  signature: number;
+  /** World chunk version of each covering chunk when the anchors in that chunk were last read. */
+  versions: Int32Array;
   /** The placement the state was built for. A changed turn or origin needs a new state. */
   turns: QuarterTurns;
   origin: Vec3;
@@ -483,26 +564,45 @@ interface SupportState {
 
 const supportStates = new WeakMap<ArchitecturalDetail, SupportState>();
 
-function signatureOf(world: VoxelWorld, chunks: readonly number[]): number {
-  let sum = 0;
-  for (const index of chunks) {
-    const chunk = world.chunks[index];
-    if (chunk) sum += chunk.version + 1;
-  }
-  return sum;
-}
-
 function readAnchors(world: VoxelWorld, { base, dims }: SupportState): Uint8Array {
-  const anchors = new Uint8Array(dims[0] * dims[1] * dims[2]);
+  const [dx, dy, dz] = dims;
+  const anchors = new Uint8Array(dx * dy * dz);
+  // Read the occupied cells once into a padded slab, then test the 7-cell neighbourhood from it.
+  const sx = dx + 2,
+    sy = dy + 2,
+    sz = dz + 2;
+  const solid = new Uint8Array(sx * sy * sz);
+  const chunks = world.chunks;
+  for (let k = 0; k < sz; k++) {
+    const kk = base[2] + k - 1;
+    if (kk < 0 || kk >= GRID_Z) continue;
+    const cz = kk >> CHUNK_SHIFT,
+      lk = kk & 15;
+    for (let j = 0; j < sy; j++) {
+      const jj = base[1] + j - 1;
+      if (jj < 0 || jj >= GRID_Y) continue;
+      const cy = jj >> CHUNK_SHIFT,
+        lj = jj & 15;
+      const chunkRow = CHUNKS_X * (cy + CHUNKS_Y * cz);
+      const solidRow = sx * (j + sy * k);
+      for (let i = 0; i < sx; i++) {
+        const ii = base[0] + i - 1;
+        if (ii < 0 || ii >= GRID_X) continue;
+        const chunk = chunks[(ii >> CHUNK_SHIFT) + chunkRow];
+        if (chunk && chunk.voxels[localIndex(ii & 15, lj, lk)]) solid[solidRow + i] = 1;
+      }
+    }
+  }
   let n = 0;
-  for (let k = base[2]; k < base[2] + dims[2]; k++)
-    for (let j = base[1]; j < base[1] + dims[1]; j++)
-      for (let i = base[0]; i < base[0] + dims[0]; i++, n++)
-        if (
-          world.get(i, j, k) || world.get(i, j - 1, k) || world.get(i - 1, j, k) || world.get(i + 1, j, k) ||
-          world.get(i, j, k - 1) || world.get(i, j, k + 1) || world.get(i, j + 1, k)
-        )
-          anchors[n] = 1;
+  const rowStride = sx,
+    planeStride = sx * sy;
+  for (let k = 0; k < dz; k++)
+    for (let j = 0; j < dy; j++) {
+      let at = (1 + sx) + rowStride * j + planeStride * k;
+      for (let i = 0; i < dx; i++, at++, n++) {
+        if (solid[at] || solid[at - planeStride] || solid[at - 1] || solid[at + 1] || solid[at - rowStride] || solid[at + rowStride] || solid[at + planeStride]) anchors[n] = 1;
+      }
+    }
   return anchors;
 }
 
@@ -547,8 +647,10 @@ function createSupportState(world: VoxelWorld, detail: ArchitecturalDetail): Sup
   for (let cz = span[2][0]; cz <= span[2][1]; cz++)
     for (let cy = span[1][0]; cy <= span[1][1]; cy++)
       for (let cx = span[0][0]; cx <= span[0][1]; cx++) chunks.push(chunkIndexOf(cx, cy, cz));
+  const versions = new Int32Array(chunks.length);
+  for (let index = 0; index < chunks.length; index++) versions[index] = world.chunks[chunks[index]]?.version ?? -1;
   const state: SupportState = {
-    base, dims, offsets, firsts, local, anchors: new Uint8Array(0), chunks, signature: signatureOf(world, chunks),
+    base, dims, offsets, firsts, local, anchors: new Uint8Array(0), chunks, versions,
     turns: placement.turns, origin: [...origin],
   };
   state.anchors = readAnchors(world, state);
@@ -665,23 +767,90 @@ function supportSeeds(world: VoxelWorld, detail: ArchitecturalDetail, edit: Cell
           }
     }
   } else {
-    const signature = signatureOf(world, state.chunks);
-    if (signature !== state.signature) {
-      const anchors = readAnchors(world, state);
+    const chunks = state.chunks,
+      versions = state.versions,
+      worldChunks = world.chunks;
+    let changed: number[] | null = null;
+    for (let index = 0; index < chunks.length; index++) {
+      const chunk = worldChunks[chunks[index]];
+      const version = chunk ? chunk.version : -1;
+      if (version === versions[index]) continue;
+      versions[index] = version;
+      (changed ??= []).push(chunks[index]);
+    }
+    if (changed) {
       const [fx, fy, fz] = state.firsts;
-      const [ni, nj] = state.dims;
-      for (let n = 0; n < anchors.length; n++) {
-        if (anchors[n] || !state.anchors[n]) continue;
-        const i = n % ni, j = Math.floor(n / ni) % nj, k = Math.floor(n / (ni * nj));
-        for (let z = fz[k]; z < fz[k + 1]; z++)
-          for (let y = fy[j]; y < fy[j + 1]; y++)
-            for (let x = fx[i]; x < fx[i + 1]; x++) {
-              const index = first + x * sa + y * sb + z * sc;
-              if (data[index]) seeds.push(index);
+      const [dx, dy, dz] = state.dims;
+      const [bx, by, bz] = state.base;
+      const anchors = state.anchors;
+      const lost: number[] = [];
+      for (const chunkIndex of changed) {
+        const cx = chunkIndex % CHUNKS_X;
+        const rest = (chunkIndex - cx) / CHUNKS_X;
+        const cy = rest % CHUNKS_Y;
+        const cz = (rest - cy) / CHUNKS_Y;
+        const x0 = Math.max(bx, (cx << CHUNK_SHIFT) - 1),
+          x1 = Math.min(bx + dx - 1, (cx << CHUNK_SHIFT) + 16);
+        const y0 = Math.max(by, (cy << CHUNK_SHIFT) - 1),
+          y1 = Math.min(by + dy - 1, (cy << CHUNK_SHIFT) + 16);
+        const z0 = Math.max(bz, (cz << CHUNK_SHIFT) - 1),
+          z1 = Math.min(bz + dz - 1, (cz << CHUNK_SHIFT) + 16);
+        // Read the occupancy of the anchor region plus a one-voxel pad once.
+        const wx0 = x0 - 1,
+          wy0 = y0 - 1,
+          wz0 = z0 - 1;
+        const sx = x1 - x0 + 3,
+          sy = y1 - y0 + 3,
+          sz = z1 - z0 + 3;
+        const solid = new Uint8Array(sx * sy * sz);
+        for (let k = 0; k < sz; k++) {
+          const kk = wz0 + k;
+          if (kk < 0 || kk >= GRID_Z) continue;
+          const cc = kk >> CHUNK_SHIFT,
+            lk = kk & 15;
+          for (let j = 0; j < sy; j++) {
+            const jj = wy0 + j;
+            if (jj < 0 || jj >= GRID_Y) continue;
+            const row = CHUNKS_X * ((jj >> CHUNK_SHIFT) + CHUNKS_Y * cc);
+            const lj = jj & 15;
+            const outRow = sx * (j + sy * k);
+            for (let i = 0; i < sx; i++) {
+              const ii = wx0 + i;
+              if (ii < 0 || ii >= GRID_X) continue;
+              const chunk = worldChunks[(ii >> CHUNK_SHIFT) + row];
+              if (chunk && chunk.voxels[localIndex(ii & 15, lj, lk)]) solid[outRow + i] = 1;
             }
+          }
+        }
+        const plane = sx * sy;
+        for (let k = z0; k <= z1; k++) {
+          const lk = k - wz0;
+          for (let j = y0; j <= y1; j++) {
+            let at = (1 + sx) + sx * (j - wy0) + plane * lk;
+            for (let i = x0; i <= x1; i++, at++) {
+              const next = solid[at] || solid[at - plane] || solid[at - 1] || solid[at + 1] || solid[at - sx] || solid[at + sx] || solid[at + plane] ? 1 : 0;
+              const n = i - bx + dx * (j - by + dy * (k - bz));
+              if (anchors[n] === next) continue;
+              if (anchors[n] === 1) lost.push(n);
+              anchors[n] = next;
+            }
+          }
+        }
       }
-      state.anchors = anchors;
-      state.signature = signature;
+      if (lost.length) {
+        lost.sort((a, b) => a - b);
+        for (const n of lost) {
+          const i = n % dx,
+            j = Math.floor(n / dx) % dy,
+            k = Math.floor(n / (dx * dy));
+          for (let z = fz[k]; z < fz[k + 1]; z++)
+            for (let y = fy[j]; y < fy[j + 1]; y++)
+              for (let x = fx[i]; x < fx[i + 1]; x++) {
+                const index = first + x * sa + y * sb + z * sc;
+                if (data[index]) seeds.push(index);
+              }
+        }
+      }
     }
   }
   if (edit) neighbourSeeds(detail, edit.removed, seeds);
@@ -710,20 +879,60 @@ function editDetails(
   world: VoxelWorld,
   op: VoxelCarveSphereOp | VoxelCarveBeamOp | null,
   cleared?: ClearedArchitecturalCells,
+  sharedReferences?: Map<VoxelVolume, number>,
 ): ArchitecturalCarveResult {
   const changed: ArchitecturalDetail[] = [];
+  const removedCells = new Map<ArchitecturalDetail, number[]>();
   let samples: ArchitecturalCarveResult['samples'] = [];
   let removed = 0;
   /** Removed material not yet represented by a sample. The first removed cell is always sampled. */
   let unsampled = SAMPLE_VOLUME_M3;
-  let references: Map<VoxelVolume, number> | null = null;
+  let references: Map<VoxelVolume, number> | null = sharedReferences ?? null;
   const writable = (detail: ArchitecturalDetail): Uint8Array =>
     exclusiveVolume(world, detail, (references ??= countVolumeReferences(world.architecturalDetails))).data;
+  // Only details whose world bounds touch the op (or that lost fine cells to a coarse clear) can
+  // change. Iterating the full list of several hundred details per carve was most of a blast.
+  let candidates: Set<ArchitecturalDetail> | null = null;
+  if (op) {
+    let minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number;
+    if (op.kind === 'sphere') {
+      const reach = Math.ceil(Math.max(op.radiusM * 1.7, op.scorchRadiusM ?? op.radiusM * 1.45) / VOXEL_SIZE_M + 1) * VOXEL_SIZE_M + VOXEL_SIZE_M;
+      minX = op.center[0] - reach;
+      minY = op.center[1] - reach;
+      minZ = op.center[2] - reach;
+      maxX = op.center[0] + reach;
+      maxY = op.center[1] + reach;
+      maxZ = op.center[2] + reach;
+    } else {
+      const reach = op.radiusM * 2 + BEAM_SCORCH_M + VOXEL_SIZE_M;
+      minX = Math.min(op.start[0], op.end[0]) - reach;
+      minY = Math.min(op.start[1], op.end[1]) - reach;
+      minZ = Math.min(op.start[2], op.end[2]) - reach;
+      maxX = Math.max(op.start[0], op.end[0]) + reach;
+      maxY = Math.max(op.start[1], op.end[1]) + reach;
+      maxZ = Math.max(op.start[2], op.end[2]) + reach;
+    }
+    const touching = new Set<ArchitecturalDetail>();
+    for (const detail of world.architecturalDetails) {
+      const { origin, volume } = detail;
+      const { dims } = placementOf(detail);
+      const size = volume.voxelSizeM;
+      if (origin[0] + dims[0] * size < minX || origin[0] > maxX) continue;
+      if (origin[1] + dims[1] * size < minY || origin[1] > maxY) continue;
+      if (origin[2] + dims[2] * size < minZ || origin[2] > maxZ) continue;
+      touching.add(detail);
+    }
+    if (cleared) for (const detail of cleared.keys()) touching.add(detail);
+    candidates = touching;
+  }
   for (const detail of world.architecturalDetails) {
+    if (candidates && !candidates.has(detail)) continue;
     const edit = !op ? null : op.kind === 'sphere' ? carveSphereCells(detail, op) : carveBeamCells(detail, op);
     const size = detail.volume.voxelSizeM;
     const before = removed;
+    let detailRemoved: number[] | null = null;
     const record = (index: number, material: number): void => {
+      (detailRemoved ??= []).push(index);
       removed++;
       unsampled += size ** 3;
       if (unsampled < SAMPLE_VOLUME_M3) return;
@@ -740,13 +949,14 @@ function editDetails(
     const loose = cleared?.get(detail);
     if (loose) neighbourSeeds(detail, loose, seeds);
     if (seeds.length) removeUnsupported(detail, state, seeds, record, () => writable(detail));
+    if (detailRemoved) removedCells.set(detail, detailRemoved);
     if (removed > before || edit?.scorched.length) changed.push(detail);
   }
   if (samples.length > SAMPLE_LIMIT) {
     const stride = Math.ceil(samples.length / SAMPLE_LIMIT);
     samples = samples.filter((_, n) => n % stride === 0);
   }
-  return { changed, removed, samples };
+  return { changed, removed, samples, removedCells };
 }
 
 /**
@@ -758,8 +968,9 @@ export function carveArchitecturalDetails(
   world: VoxelWorld,
   op: VoxelCarveSphereOp | VoxelCarveBeamOp,
   cleared?: ClearedArchitecturalCells,
+  sharedReferences?: Map<VoxelVolume, number>,
 ): ArchitecturalCarveResult {
-  return editDetails(world, op, cleared);
+  return editDetails(world, op, cleared, sharedReferences);
 }
 
 /**
@@ -767,8 +978,12 @@ export function carveArchitecturalDetails(
  * names fine cells removed directly since the last settle: a piece they cut off from its anchors
  * is found even where no anchor changed under it.
  */
-export function settleArchitecturalDetails(world: VoxelWorld, cleared?: ClearedArchitecturalCells): ArchitecturalCarveResult {
-  return editDetails(world, null, cleared);
+export function settleArchitecturalDetails(
+  world: VoxelWorld,
+  cleared?: ClearedArchitecturalCells,
+  sharedReferences?: Map<VoxelVolume, number>,
+): ArchitecturalCarveResult {
+  return editDetails(world, null, cleared, sharedReferences);
 }
 
 /** Record which 20 cm voxels support each detail. Call once the world and details are complete. */

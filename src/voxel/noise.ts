@@ -26,6 +26,14 @@ export function hash2(x: number, y: number, seed = 0): number {
 
 const smooth = (t: number): number => t * t * (3 - 2 * t);
 
+const hash3SeedTerm = (x: number, y: number, z: number, seedTerm: number): number => {
+  let h = (Math.imul(x | 0, 0x8da6b343) ^ Math.imul(y | 0, 0xd8163841) ^ Math.imul(z | 0, 0xcb1ab31f) ^ seedTerm) >>> 0;
+  h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d) >>> 0;
+  h = Math.imul(h ^ (h >>> 12), 0x297a2d39) >>> 0;
+  h ^= h >>> 15;
+  return (h >>> 0) / 4294967296;
+};
+
 /** Trilinear value noise in [0, 1). */
 export function valueNoise3(x: number, y: number, z: number, seed = 0): number {
   const xi = Math.floor(x);
@@ -34,14 +42,16 @@ export function valueNoise3(x: number, y: number, z: number, seed = 0): number {
   const xf = smooth(x - xi);
   const yf = smooth(y - yi);
   const zf = smooth(z - zi);
-  const c000 = hash3(xi, yi, zi, seed);
-  const c100 = hash3(xi + 1, yi, zi, seed);
-  const c010 = hash3(xi, yi + 1, zi, seed);
-  const c110 = hash3(xi + 1, yi + 1, zi, seed);
-  const c001 = hash3(xi, yi, zi + 1, seed);
-  const c101 = hash3(xi + 1, yi, zi + 1, seed);
-  const c011 = hash3(xi, yi + 1, zi + 1, seed);
-  const c111 = hash3(xi + 1, yi + 1, zi + 1, seed);
+  // Fold the seed's multiplicative term out of the eight corner hashes; bit-identical to hash3.
+  const seedTerm = Math.imul(seed | 0, 0x27d4eb2d);
+  const c000 = hash3SeedTerm(xi, yi, zi, seedTerm);
+  const c100 = hash3SeedTerm(xi + 1, yi, zi, seedTerm);
+  const c010 = hash3SeedTerm(xi, yi + 1, zi, seedTerm);
+  const c110 = hash3SeedTerm(xi + 1, yi + 1, zi, seedTerm);
+  const c001 = hash3SeedTerm(xi, yi, zi + 1, seedTerm);
+  const c101 = hash3SeedTerm(xi + 1, yi, zi + 1, seedTerm);
+  const c011 = hash3SeedTerm(xi, yi + 1, zi + 1, seedTerm);
+  const c111 = hash3SeedTerm(xi + 1, yi + 1, zi + 1, seedTerm);
   const x00 = c000 + (c100 - c000) * xf;
   const x10 = c010 + (c110 - c010) * xf;
   const x01 = c001 + (c101 - c001) * xf;
