@@ -179,7 +179,7 @@ export class WebGpuBackend implements RenderBackend {
   private constructor(
     private readonly device: GPUDevice,
     timestamps: boolean,
-    private readonly settings: QualitySettings,
+    private settings: QualitySettings,
   ) {
     this.format = navigator.gpu.getPreferredCanvasFormat();
     const d = device;
@@ -474,10 +474,14 @@ export class WebGpuBackend implements RenderBackend {
     this.group1Dirty = false;
   }
 
+  setQuality(settings: QualitySettings) {
+    this.settings = settings;
+  }
+
   resize(width: number, height: number, outputWidth = width, outputHeight = height): void {
     const w = Math.max(2, width & ~1);
     const h = Math.max(2, height & ~1);
-    if (this.targets && this.targets.width === w && this.targets.height === h && this.targets.outputWidth === outputWidth && this.targets.outputHeight === outputHeight) return;
+    if (this.targets && this.targets.bloom.length === this.settings.bloomLevels && this.targets.width === w && this.targets.height === h && this.targets.outputWidth === outputWidth && this.targets.outputHeight === outputHeight) return;
     const d = this.device;
     const history = this.targets?.outputWidth === outputWidth && this.targets.outputHeight === outputHeight ? this.targets.history : undefined;
     if (this.targets) {

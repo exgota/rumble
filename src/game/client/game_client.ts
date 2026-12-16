@@ -61,11 +61,12 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
   host.prepend(canvas);
 
   // ---------------------------------------------------------------- engine and city
+  const graphicsProfile = (tier: GameSettings['graphics']) => tier === 'ultra' || tier === 'high' ? 'desktop-ultra' : 'laptop-high';
   const startingSettings = loadSettings();
   const rendererStart = performance.now();
   const renderer = await RumbleV4Renderer.create(canvas, {
     forceBackend: (query.get('backend') as RenderBackendKind | null) ?? undefined,
-    quality: startingSettings.graphics === 'ultra' || startingSettings.graphics === 'high' ? 'desktop-ultra' : 'laptop-high',
+    quality: graphicsProfile(startingSettings.graphics),
     dynamicResolution: true,
   });
   renderer.resize(innerWidth, innerHeight);
@@ -564,6 +565,7 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
     lobby.gameplayFieldOfView = gameFieldOfView;
     lobby.reducedMotion = next.reducedMotion;
     renderScale = { low: 0.6, medium: 0.8, high: 1, ultra: Math.min(devicePixelRatio, 1.5) }[next.graphics];
+    renderer.setQuality(graphicsProfile(next.graphics));
     sound.setVolume(next.volume);
     renderer.setWeatherPhase(next.weather);
     resize();

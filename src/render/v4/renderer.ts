@@ -380,9 +380,9 @@ export class RumbleV4Renderer {
   private frameIndex = 0;
   private timeSec = 0;
   private historyCap: number;
-  readonly quality: QualityPreset;
-  private readonly settings: QualitySettings;
-  private readonly resolution: ResolutionController;
+  quality: QualityPreset;
+  private settings: QualitySettings;
+  private resolution: ResolutionController;
   private sampleIndex = 0;
   private sunRevision = 0;
   private casterRevision = 0;
@@ -477,6 +477,17 @@ export class RumbleV4Renderer {
     const h = Math.max(1, Math.floor(height));
     if (this.canvas.width !== w) this.canvas.width = w;
     if (this.canvas.height !== h) this.canvas.height = h;
+    this.resizeTargets();
+  }
+
+  setQuality(preset: 'desktop-ultra' | 'laptop-high'): void {
+    if (this.quality === preset || !(this.backend instanceof WebGpuBackend)) return;
+    this.quality = preset;
+    this.settings = QUALITY_PRESETS[preset];
+    this.resolution = new ResolutionController(this.settings, this.resolution.enabled, this.settings.targetMs, this.canvas.height);
+    this.backend.setQuality(this.settings);
+    this.internalWidth = 0;
+    this.resetHistoryNext = true;
     this.resizeTargets();
   }
 
