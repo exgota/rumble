@@ -130,8 +130,13 @@ export interface VoxelEntityOptions {
   ballistic?: boolean;
 }
 
+type BrickEdits = { bricks: Set<number>; removed: number };
+
 interface MeshBatch {
   meshId: number;
+  sharedMesh?: { references: number };
+  jobId?: number;
+  revision?: number;
   quads: number;
   /** The cells covered, for a brick of a fine architectural volume. */
   cells?: CellBox;
@@ -834,7 +839,16 @@ export class RumbleV4Renderer {
   }
 
   /** Upload a batch with its quads grouped by face direction, so a draw can skip directions facing away. */
+  private releaseBatch(batch: MeshBatch) {
+    if (!batch.sharedMesh || --batch.sharedMesh.references === 0) this.backend.deleteEntityMesh(batch.meshId);
+  }
+
   private uploadBatch(batch: MeshBatch, words: Uint32Array): void {
+    if (batch.sharedMesh && batch.sharedMesh.references > 1) {
+      batch.sharedMesh.references--;
+      batch.sharedMesh = undefined;
+      batch.meshId = this.nextMeshId++;
+    }
     const sorted = sortQuadsByFace(words);
     batch.quads = sorted.words.length / WORDS_PER_QUAD;
     batch.faces = sorted.faces;
@@ -892,7 +906,7 @@ export class RumbleV4Renderer {
       copy.data.set(source.data);
       edit(copy);
       if (--e.geometry.references === 0) {
-        for (const batch of e.geometry.batches) this.backend.deleteEntityMesh(batch.meshId);
+        for (const batch of e.geometry.batches) this.releaseBatch(batch);
         this.geometry.delete(source);
       }
       const bricked = copy.data.length >= BRICKED_PROP_CELLS && this.backend.kind === 'webgpu';
@@ -964,7 +978,7 @@ export class RumbleV4Renderer {
     const e = this.entities.get(id);
     if (!e) return;
     if (--e.geometry.references === 0) {
-      for (const batch of e.geometry.batches) this.backend.deleteEntityMesh(batch.meshId);
+      for (const batch of e.geometry.batches) this.releaseBatch(batch);
       this.geometry.delete(e.volume);
     }
     this.entities.delete(id);
@@ -1019,18 +1033,32 @@ export class RumbleV4Renderer {
   /** Publish fine architecture: drop volumes that left the world, re-mesh and re-upload the
    * `changed` ones and attach new ones. blast() and syncWorld() call it; call it after editing
    * detail cells any other way. */
-  syncArchitecturalDetails(changed: readonly ArchitecturalDetail[] = this.world?.architecturalDetails ?? []): void {
+  syncArchitecturalDetails(changed: readonly ArchitecturalDetail[] = this.world?.architecturalDetails ?? [],
+    edits?: ReadonlyMap<VoxelVolume, BrickEdits>): void {
     if (!this.world) return;
     const details = this.world.architecturalDetails;
     const present = new Set(details);
     for (const [detail, id] of this.architecture) {
       const e = this.entities.get(id)!;
       if (present.has(detail) && e.volume === detail.volume) continue;
+      // A first cut forks a shared template. Copy sparse occupancy, retain untouched meshes.
+      if (present.has(detail) && edits?.has(detail.volume) && !this.geometry.has(detail.volume)) {
+        const source = e.geometry;
+        const batches = source.batches.map(batch => {
+          (batch.sharedMesh ??= { references: 1 }).references++;
+          return { ...batch, jobId: this.nextMeshId++ };
+        });
+        const copy = this.createGeometry(detail.volume, batches, {
+          words: this.heap.slice(source.heapOffset, source.heapOffset + source.heapWords),
+          spare: source.spareSlots.slice(), occupied: 0,
+        });
+        copy.solidVoxels = source.solidVoxels;
+      }
       this.invalidateSunBox(e.architecture!.min, e.architecture!.max);
       this.removeEntity(id);
       this.architecture.delete(detail);
     }
-    for (const volume of new Set(changed.map((detail) => detail.volume))) this.refreshArchitecture(volume);
+    for (const volume of new Set(changed.map((detail) => detail.volume))) this.refreshArchitecture(volume, edits?.get(volume));
     const arrivals = details.filter((detail) => !this.architecture.has(detail));
     // Size the heap once for all arrivals, not volume by volume.
     const encoded = new Map<VoxelVolume, SparseVolume>();
@@ -1123,9 +1151,33 @@ export class RumbleV4Renderer {
   }
 
   /** Copy the cells that differ from the GPU's and re-mesh the bricks they reach. */
-  private refreshArchitecture(volume: VoxelVolume): void {
+  private refreshArchitecture(volume: VoxelVolume, edits?: BrickEdits): void {
     const geometry = this.geometry.get(volume);
     if (geometry?.solidVoxels === undefined) return;
+    if (edits) {
+      const dirty = new Set<MeshBatch>();
+      for (const key of edits.bricks) {
+        const x = (key & 1023) * 4, y = ((key >>> 10) & 1023) * 4, z = (key >>> 20) * 4;
+        const box: CellBox = { min: [x,y,z], max: [x+4,y+4,z+4] };
+        this.writeBricks(volume, geometry, box);
+        for (const batch of geometry.batches) if (!dirty.has(batch) && reachesBrick(box, batch.cells!)) dirty.add(batch);
+      }
+      geometry.mirror = undefined;
+      geometry.solidVoxels -= edits.removed;
+      const batches = [...dirty];
+      const revisions = batches.map(batch => batch.revision = (batch.revision ?? 0) + 1);
+      this.scheduler!.enqueueDetail(volume, batches, (index, words) => {
+        if (this.geometry.get(volume) !== geometry) return;
+        const batch = batches[index];
+        if (batch.revision !== revisions[index]) return;
+        this.uploadBatch(batch, words);
+        for (const [detail, id] of this.architecture) {
+          if (this.entities.get(id)!.volume === volume) this.invalidateSunBox(...localBoxBounds(detail, batch.cells!.min, batch.cells!.max));
+        }
+        this.resolution.worldChanged(this.frameIndex);
+      });
+      return;
+    }
     // The first edit decodes the GPU's cells once; later edits compare against that dense copy.
     const mirror = (geometry.mirror ??= decodeSparseVolume(this.heap.subarray(geometry.heapOffset, geometry.heapOffset + geometry.heapWords), volume));
     const change = findVolumeChange(volume, mirror);
@@ -1134,7 +1186,10 @@ export class RumbleV4Renderer {
     this.writeBricks(volume, geometry, change.box);
     geometry.solidVoxels += change.solidDelta;
     for (const batch of geometry.batches) {
-      if (reachesBrick(change.box, batch.cells!)) this.uploadBatch(batch, meshBrick(volume, batch.cells!));
+      if (reachesBrick(change.box, batch.cells!)) {
+        batch.revision = (batch.revision ?? 0) + 1;
+        this.uploadBatch(batch, meshBrick(volume, batch.cells!));
+      }
     }
     // The transform is unchanged, but the cached sun depth under these cells is stale.
     for (const [detail, id] of this.architecture) {
@@ -1691,6 +1746,7 @@ export class RumbleV4Renderer {
         for (const item of fixed.draws) {
           if (!item.batch.quads) continue;
           item.draw.tableIndex = row;
+          item.draw.meshId = item.batch.meshId;
           item.draw.visible = this.inView(viewProj, item.min, item.max);
           faceDraw(item.draw, item.batch, local, item.batch.cells!.min, item.batch.cells!.max);
           draws.push(item.draw);

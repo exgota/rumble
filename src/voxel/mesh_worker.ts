@@ -1,7 +1,9 @@
+import { meshBrick, type CellBox } from '../render/v4/architectural_geometry';
+import type { VoxelVolume } from './sculpt';
 import { meshChunkSnapshot } from './mesher';
 import type { VoxelWorld } from './world';
 
-export interface MeshRequest { id: number; generation: number; samples: Uint8Array }
+export interface MeshRequest { id: number; generation: number; samples: Uint8Array; detail?: { volume: VoxelVolume; box: CellBox } }
 export interface MeshResponse { id: number; generation: number; words: Uint32Array }
 export interface MeshSlice { meshes: MeshResponse[]; workerMs: number }
 
@@ -17,7 +19,7 @@ channel.port1.onmessage = () => {
   const meshes: MeshResponse[] = [];
   for (const [id, job] of queue) {
     queue.delete(id);
-    meshes.push({ id, generation: job.generation, words: meshChunkSnapshot(id, job.samples, road) });
+    meshes.push({ id, generation: job.generation, words: job.detail ? meshBrick(job.detail.volume, job.detail.box) : meshChunkSnapshot(id, job.samples, road) });
     if (performance.now() - start >= 1.0) break;
   }
   const slice: MeshSlice = { meshes, workerMs: performance.now() - start };

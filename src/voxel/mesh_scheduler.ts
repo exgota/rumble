@@ -1,3 +1,5 @@
+import { meshBrick, type CellBox } from '../render/v4/architectural_geometry';
+import type { VoxelVolume } from './sculpt';
 import type { Vec3 } from '../shared/v4_protocol';
 import { chunkCoordsOf, WORLD_ORIGIN, type VoxelWorld } from './world';
 import { snapshotChunk, meshWorldChunk } from './mesher';
@@ -36,11 +38,31 @@ export class MeshScheduler {
     } catch { this.fallback(); }
   }
 
+  // Negative keys separate architectural mesh ids from the world chunk namespace.
+  private readonly details = new Map<number, { volume: VoxelVolume; box: CellBox; upload: (words: Uint32Array) => void }>();
+
+  enqueueDetail(volume: VoxelVolume, batches: { meshId: number; jobId?: number; cells?: CellBox }[], upload: (index: number, words: Uint32Array) => void) {
+    const generation = ++this.generation;
+    const jobs = batches.map(({ meshId, jobId, cells }, index) => {
+      const id = -(jobId ?? meshId);
+      this.details.set(id, { volume, box: cells!, upload: words => upload(index, words) });
+      this.ready.delete(id);
+      this.pending.set(id, generation);
+      return { id, generation, samples: new Uint8Array(), detail: { volume, box: cells! } };
+    });
+    // A single structured clone shares one volume snapshot between all of this frame's jobs.
+    if (this.worker) this.worker.postMessage({ jobs });
+    else this.fallback();
+  }
+
   private fallback(): void {
     this.worker?.terminate();
     this.worker = undefined;
     this.stats.worker = false;
-    for (const key of this.pending.keys()) this.ready.set(key, meshWorldChunk(this.world, key));
+    for (const key of this.pending.keys()) {
+      const detail = this.details.get(key);
+      this.ready.set(key, detail ? meshBrick(detail.volume, detail.box) : meshWorldChunk(this.world, key));
+    }
     this.pending.clear();
     this.notify();
   }
@@ -89,11 +111,17 @@ export class MeshScheduler {
     do {
       const batch = new Map<number, Uint32Array>();
       for (const [id, words] of this.ready) {
-        batch.set(id, words);
+        const detail = this.details.get(id);
+        if (detail) {
+          this.details.delete(id);
+          detail.upload(words);
+          this.stats.applied++;
+          if (performance.now() - start >= budgetMs) { this.ready.delete(id); break; }
+        } else batch.set(id, words);
         this.ready.delete(id);
         if (batch.size === 16) break;
       }
-      this.apply(batch);
+      if (batch.size) this.apply(batch);
       this.stats.applied += batch.size;
       this.stats.lastApplyMs = performance.now() - start;
     } while (this.ready.size && this.stats.lastApplyMs < budgetMs);
@@ -111,6 +139,7 @@ export class MeshScheduler {
     this.worker?.terminate();
     this.pending.clear();
     this.ready.clear();
+    this.details.clear();
     this.notify();
   }
 }

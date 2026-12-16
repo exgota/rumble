@@ -293,6 +293,7 @@ export interface ArchitecturalCarveResult {
   samples: { position: Vec3; material: VoxelMat }[];
   /** Local data indices of removed cells per changed detail, for incremental detail lookups. */
   removedCells: Map<ArchitecturalDetail, number[]>;
+  scorchedCells: Map<ArchitecturalDetail, number[]>;
 }
 
 export interface ArchitecturalSample {
@@ -882,6 +883,7 @@ function editDetails(
   sharedReferences?: Map<VoxelVolume, number>,
 ): ArchitecturalCarveResult {
   const changed: ArchitecturalDetail[] = [];
+  const scorchedCells = new Map<ArchitecturalDetail, number[]>();
   const removedCells = new Map<ArchitecturalDetail, number[]>();
   let samples: ArchitecturalCarveResult['samples'] = [];
   let removed = 0;
@@ -941,6 +943,7 @@ function editDetails(
     };
     if (edit && (edit.removed.length || edit.scorched.length)) {
       const data = writable(detail);
+      if (edit.scorched.length) scorchedCells.set(detail, edit.scorched);
       for (const index of edit.scorched) data[index] |= VOXEL_FLAG_SCORCHED;
       for (const index of edit.removed) data[index] = 0;
       edit.removed.forEach((index, n) => record(index, edit.materials[n]));
@@ -956,7 +959,7 @@ function editDetails(
     const stride = Math.ceil(samples.length / SAMPLE_LIMIT);
     samples = samples.filter((_, n) => n % stride === 0);
   }
-  return { changed, removed, samples, removedCells };
+  return { changed, removed, samples, removedCells, scorchedCells };
 }
 
 /**

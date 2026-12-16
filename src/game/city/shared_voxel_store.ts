@@ -143,6 +143,20 @@ export class SharedVoxelStore {
   /** Cells removed since the last drain, for cosmetic debris. */
   removedSamples: RemovedVoxel[] = [];
   /** Fine volumes edited since the last drain, for the renderer to re-mesh. */
+  // Local 4-cell brick coordinates, packed in x/y/z order. Merge all edits before publication.
+  readonly editedBricks = new Map<VoxelVolume, { bricks: Set<number>; removed: number }>();
+
+  private recordEdits(volume: VoxelVolume, cells: readonly number[], removed: boolean) {
+    let edits = this.editedBricks.get(volume);
+    if (!edits) this.editedBricks.set(volume, edits = { bricks: new Set(), removed: 0 });
+    if (removed) edits.removed += cells.length;
+    for (const index of cells) {
+      const row = Math.floor(index / volume.sx);
+      const x = index % volume.sx, y = row % volume.sy, z = Math.floor(row / volume.sy);
+      edits.bricks.add((x >> 2) | ((y >> 2) << 10) | ((z >> 2) << 20));
+    }
+  }
+
   readonly changedDetails = new Set<ArchitecturalDetail>();
   /** Ground depth below the street at a world column; the crater field installs it. */
   craterDepthAt: (x: number, z: number) => number = () => 0;
@@ -314,6 +328,7 @@ export class SharedVoxelStore {
     const cleared = this.clearedFine.get(detail);
     if (cleared) for (let n = 0; n < cells.length; n++) cleared.push(cells[n]);
     else this.clearedFine.set(detail, cells.slice());
+    this.recordEdits(detail.volume, cells, true);
     this.changedDetails.add(cell.detail);
   }
 
@@ -587,6 +602,8 @@ export class SharedVoxelStore {
     const cleared = this.takeClearedFine();
     const fine = carveArchitecturalDetails(this.world, op, cleared, this.volumeReferences);
     this.updateClearedLayouts(cleared);
+    for (const [detail, indices] of fine.removedCells) this.recordEdits(detail.volume, indices, true);
+    for (const [detail, indices] of fine.scorchedCells) this.recordEdits(detail.volume, indices, false);
     this.refreshFine(fine.changed, fine.removedCells);
     // Fine chips fly as rubble too, so a bullet pock in trim or plaster throws its own pieces.
     for (const sample of fine.samples) {
@@ -601,6 +618,8 @@ export class SharedVoxelStore {
     const cleared = this.takeClearedFine();
     const fine = settleArchitecturalDetails(this.world, cleared, this.volumeReferences);
     this.updateClearedLayouts(cleared);
+    for (const [detail, indices] of fine.removedCells) this.recordEdits(detail.volume, indices, true);
+    for (const [detail, indices] of fine.scorchedCells) this.recordEdits(detail.volume, indices, false);
     this.refreshFine(fine.changed, fine.removedCells);
   }
 
@@ -649,6 +668,7 @@ export class SharedVoxelStore {
 
   /** Restore the untouched city. */
   reset() {
+    this.editedBricks.clear();
     for (const [index, voxels] of this.pristineChunks) {
       const [cx, cy, cz] = chunkCoordsOf(index);
       for (let n = 0; n < CHUNK_VOLUME; n++) {

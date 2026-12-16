@@ -167,7 +167,8 @@ export class WorldEffects {
   /** Re-mesh edited voxels and fine architecture. */
   publish() {
     if (this.store.changedDetails.size) {
-      this.renderer.syncArchitecturalDetails([...this.store.changedDetails]);
+      this.renderer.syncArchitecturalDetails([...this.store.changedDetails], this.store.editedBricks);
+      this.store.editedBricks.clear();
       this.store.changedDetails.clear();
     }
     this.renderer.syncWorld();
