@@ -24,12 +24,18 @@ import {
 import { crate, lounge, rug, table } from './city_furniture';
 import { snap, street, type Parcel } from './city_survey';
 import {
+  COMMERCIAL_BULKHEAD,
+  COMMERCIAL_CHIMNEY_CORE,
   FACE_SIDES,
+  type FaceSide,
   GATE_EAVE_M,
+  VICTORIAN_CHIMNEY_CORE_TOP_M,
   GATE_ROOFS,
   TANK,
   alongFace,
   commercialFacades,
+  commercialInterior,
+  commercialRoof,
   faceBox,
   faceLayout,
   gateArcade,
@@ -105,13 +111,62 @@ function facadeShell(b: CityBuilder, lot: Parcel, wall: number) {
       layout.bays.forEach(({ centre, half }, i) => {
         if (level === 0 && i === layout.entry) {
           face(centre - 1.2, y, centre + 1.2, y + 2.8, -0.6, 0.2, air);
-          const outer = side === 'north' || side === 'south' ? alongFace(lot, side, centre) : side === 'east' ? lot.east : lot.x;
-          for (let step = 0; step < Math.round(5 * (base - street(outer))); step++)
-            face(centre - 1.2, y - 0.4 - step * 0.2, centre + 1.2, y - 0.2 * step, step * 0.4, step * 0.4 + 0.4, stone);
+          entryThreshold(b, lot, side, centre);
         } else face(centre - half, y + (shop ? 0.4 : 1), centre + half, y + 3, -0.4, -0.2, (level + i) % 3 === 0 ? warm : glass);
       });
     }
   }
+}
+
+/**
+ * A level stone threshold at a shop door on a sloping street. Downhill of the floor, stone steps
+ * come down to the sidewalk; uphill of it, the sidewalk is cut back to a level stone landing at the
+ * floor with a kerb along its sides and a step up to the sidewalk, so no door opens onto a slope.
+ */
+function entryThreshold(b: CityBuilder, lot: Parcel, side: FaceSide, centre: number) {
+  const { base } = lot;
+  const face = (u0: number, y0: number, u1: number, y1: number, o0: number, o1: number, m: number) =>
+    b.box(...faceBox(lot, side, u0, y0, u1, y1, o0, o1), m);
+  const ground = (u: number) => {
+    const along = side === 'north' || side === 'south' ? alongFace(lot, side, u) : side === 'east' ? lot.east : lot.x;
+    return snap(street(along));
+  };
+  const jambs = [ground(centre - 1.4), ground(centre + 1.4)];
+  const low = Math.min(...jambs, ground(centre)),
+    high = Math.max(...jambs);
+  for (let step = 0; step < Math.round(5 * (base - low)); step++)
+    face(centre - 1.4, base - 0.4 - step * 0.2, centre + 1.4, base - 0.2 * step, step * 0.4, step * 0.4 + 0.4, stone);
+  if (high <= base) return;
+  // The landing is a full door width plus a reveal on each side, 1.2 m deep, with a riser up to the
+  // sidewalk at its outer edge where the walk stands two courses or more above the floor.
+  face(centre - 1.6, base, centre + 1.6, high + 0.4, 0, 1.2, air);
+  face(centre - 1.6, base - 0.4, centre + 1.6, base, 0, 1.2, stone);
+  for (const u of [centre - 1.8, centre + 1.6]) if (ground(u + 0.1) > base) face(u, base - 0.4, u + 0.2, ground(u + 0.1), 0, 1.2, stone);
+  if (high - base >= 0.4) face(centre - 1.6, base, centre + 1.6, base + 0.2, 1.0, 1.2, stone);
+}
+
+/** Ground-floor door positions of a lot: survey x for north and south faces, z for east and west. */
+function entries(lot: Parcel, fine: boolean): Array<{ side: FaceSide; at: number }> {
+  return FACE_SIDES.map((side) => {
+    if (fine) {
+      const layout = faceLayout(lot, side);
+      return { side, at: alongFace(lot, side, layout.bays[layout.entry].centre) };
+    }
+    const parallel = side === 'east' || side === 'west';
+    const start = parallel ? lot.z : lot.x,
+      end = parallel ? lot.south : lot.east;
+    const count = Math.max(2, Math.floor((end - start) / 3));
+    return { side, at: snap(start + ((Math.floor(count / 2) + 0.5) * (end - start)) / count) };
+  });
+}
+
+/** True where an interior column would stand in the way in from a street door. */
+function blocksEntry(lot: Parcel, doors: Array<{ side: FaceSide; at: number }>, px: number, pz: number) {
+  return doors.some(({ side, at }) => {
+    const lateral = side === 'north' || side === 'south' ? Math.abs(px - at) : Math.abs(pz - at);
+    const inward = side === 'north' ? pz - lot.z : side === 'south' ? lot.south - pz : side === 'west' ? px - lot.x : lot.east - px;
+    return lateral < 1.8 && inward < 7.5;
+  });
 }
 
 function clearFacadeLayer(b: CityBuilder, lot: Parcel) {
@@ -131,9 +186,23 @@ export function block(b: CityBuilder, lot: Parcel) {
   for (let level = 0; level <= floors; level++) b.floor(lot, level, level === floors ? concrete : oak);
   if (fine) facadeShell(b, lot, wall);
   else masonry(b, lot, wall, finish);
+  const doors = entries(lot, fine);
+  const columns: Array<[number, number]> = [];
   for (let level = 0; level < floors; level++) {
     const y = base + level * 4;
-    if (deep) b.stairs(x + 0.8, y, z + 1.8, market ? steel : oak);
+    if (deep) {
+      b.stairs(x + 0.8, y, z + 1.8, market ? steel : oak);
+      // In the fine lots the balusters, rails and handrails are fine (`commercialInterior` places
+      // the stair template); the treads, landing and newels stay for footing.
+      if (fine)
+        for (let i = 0; i < 10; i++)
+          for (const side of [x + 0.8, x + 4]) {
+            const top = y + (side === x + 0.8 ? 0.2 + i * 0.2 : 4 - i * 0.2);
+            b.box(side, top, z + 1.8 + i * 0.4, side + 0.2, top + 1.2, z + 2.2 + i * 0.4, air);
+          }
+      // The landing's west newel would stand in the way in from the west door; the east one carries it.
+      if (fine) b.box(x + 0.8, y, z + 7.2, x + 1.2, y + 1.6, z + 7.6, air);
+    }
     if (market && level > 0) {
       const end = east + 0.8;
       // Deck, door and flight stay coarse for footing; railings and brackets are fine (`drawFireEscape`).
@@ -144,7 +213,10 @@ export function block(b: CityBuilder, lot: Parcel) {
         b.box(east, top - 0.4, z + 2 + step * 0.4, east + 1.4, top, z + 2.4 + step * 0.4, steel);
       }
     }
-    if (cafe && level === 0) {
+    if (fine) {
+      // Counters, cases, tables, shelves, paintings and lamps are fine (`commercialInterior`), on
+      // the ground floor of a shop and every floor of the gallery; a shop's upper storeys stand empty.
+    } else if (cafe && level === 0) {
       const counter = deep ? south - 3 : z + 1.6;
       b.box(x + 0.6, y, counter, x + 4.6, y + 1, counter + 0.8, walnut);
       b.box(x + 0.4, y + 1, counter - 0.2, x + 4.8, y + 1.2, counter + 1, stone);
@@ -158,7 +230,7 @@ export function block(b: CityBuilder, lot: Parcel) {
       rug(b, east - 5, y, south - 5, 4, 3, red);
       lounge(b, east - 4.6, y, south - 4, slate);
       if (wide) table(b, east - 3, y, z + 3);
-    } else if (purpose === 'loft' || purpose === 'gallery') {
+    } else if (purpose === 'loft') {
       if (wide) {
         table(b, east - 3, y, z + 3.2, 3, true, true);
         b.box(east - 5.4, y, z + 6, east - 0.4, y + 3.6, z + 6.2, cream);
@@ -172,19 +244,40 @@ export function block(b: CityBuilder, lot: Parcel) {
     }
     for (let i = x + 5.6; i < east - 2; i += 5.6) {
       b.box(i, y + 3.4, z, i + 0.4, y + 3.8, south, walnut);
-      for (let j = z + 4; j < south - 3; j += 6) b.post(i + 0.2, y, j, y + 3.6, 0.4, iron);
+      // No column stands in the way in from a street door: the beam spans that bay unpropped.
+      for (let j = z + 4; j < south - 3; j += 6)
+        if (!blocksEntry(lot, doors, i + 0.2, j)) {
+          b.post(i + 0.2, y, j, y + 3.6, 0.4, iron);
+          if (level === 0) columns.push([i + 0.2, j]);
+        }
     }
   }
   if (purpose === 'fish' || purpose === 'sail') {
     for (let line = x; line < east; line += 1.6) b.box(line, roof, z, line + 1.4, roof + 0.2, south, mint);
   }
-  b.box(east - 3, roof, z + 1, east - 1, roof + 1, z + 2.6, slate);
-  for (let i = 0; i < 4; i++) b.box(east - 2.8 + i * 0.4, roof + 1, z + 1.2, east - 2.6 + i * 0.4, roof + 1.2, z + 2.4, iron);
+  if (fine) {
+    // The flight from the top storey arrives in an enclosed bulkhead with a door onto the roof,
+    // beside a brick chimney stack; their mouldings, casings, corbels and pots are fine (`commercialRoof`).
+    if (deep) {
+      const { west, east: e, north, south: s, doorNorth, doorSouth, height, doorHeight } = COMMERCIAL_BULKHEAD;
+      b.box(x + west, roof, z + north, x + e, roof + height, z + s, wall);
+      b.box(x + west + 0.2, roof, z + north + 0.2, x + e - 0.2, roof + height, z + s - 0.2, air);
+      b.box(x + e - 0.2, roof, z + doorNorth, x + e, roof + doorHeight, z + doorSouth, air);
+      b.box(x + west - 0.2, roof + height, z + north - 0.2, x + e + 0.2, roof + height + 0.2, z + s + 0.2, concrete);
+    }
+    const [c0, c1, d0, d1] = COMMERCIAL_CHIMNEY_CORE;
+    b.box(east + c0, roof, z + d0, east + c1, roof + VICTORIAN_CHIMNEY_CORE_TOP_M, z + d1, brick);
+  } else {
+    b.box(east - 3, roof, z + 1, east - 1, roof + 1, z + 2.6, slate);
+    for (let i = 0; i < 4; i++) b.box(east - 2.8 + i * 0.4, roof + 1, z + 1.2, east - 2.6 + i * 0.4, roof + 1.2, z + 2.4, iron);
+  }
   if (fine) {
     clearFacadeLayer(b, lot);
     // Each fire-escape deck bears on an iron ledger let into the cleared layer, back to the inner wall.
     if (market) for (let level = 1; level < floors; level++) b.box(east - 0.2, base + level * 4 - 0.2, z + 0.4, east, base + level * 4, z + 6.6, iron);
     commercialFacades(b, lot, wall);
+    commercialInterior(b, lot, { columns, doors, deep });
+    commercialRoof(b, lot, deep);
   }
 }
 

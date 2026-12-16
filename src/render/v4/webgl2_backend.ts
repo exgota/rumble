@@ -330,7 +330,7 @@ export class WebGl2Backend implements RenderBackend {
     this.poolTexture = this.texture2d(gl.R32UI, POOL_ROW_TEXELS, 1, gl.NEAREST);
     this.entityBinTexture = this.texture2d(gl.RGBA32UI, BIN_DIMENSIONS[0] * ENTITY_MASK_TEXELS, BIN_TEXTURE_HEIGHT, gl.NEAREST);
     this.entityTexture = this.texture2d(gl.RGBA32UI, ENTITY_TEXELS, MAX_ENTITIES, gl.NEAREST);
-    this.heapTexture = this.texture2d(gl.R32UI, HEAP_TEXTURE_WIDTH, 1, gl.NEAREST);
+    this.heapTexture = this.texture2d(gl.RGBA32UI, HEAP_TEXTURE_WIDTH, 1, gl.NEAREST);
 
     this.street = this.texture2d(gl.RGBA8, STREET_TEXELS, STREET_TEXELS, gl.LINEAR);
     this.streetFbo = this.framebuffer('asphalt', [this.street], null);
@@ -753,17 +753,18 @@ export class WebGl2Backend implements RenderBackend {
     gl.pixelStorei(gl.UNPACK_SKIP_IMAGES, 0);
   }
 
-  /** Upload heap texel rows [rowStart, rowEnd] from a u32 view (pads a trailing partial row). */
+  /** Upload heap texel rows [rowStart, rowEnd] from a u32 view (4 words/texel RGBA32UI, pads a trailing partial row). */
   private uploadHeapRows(words: Uint32Array, rowStart: number, rowEnd: number): void {
     const gl = this.gl;
     const W = HEAP_TEXTURE_WIDTH;
-    const fullRows = Math.min(rowEnd + 1, Math.floor(words.length / W)) - rowStart;
-    if (fullRows > 0) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, rowStart, W, fullRows, gl.RED_INTEGER, gl.UNSIGNED_INT, words, rowStart * W);
+    const rowWords = W * 4;
+    const fullRows = Math.min(rowEnd + 1, Math.floor(words.length / rowWords)) - rowStart;
+    if (fullRows > 0) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, rowStart, W, fullRows, gl.RGBA_INTEGER, gl.UNSIGNED_INT, words, rowStart * rowWords);
     const partialRow = rowStart + Math.max(0, fullRows);
-    if (partialRow <= rowEnd && partialRow * W < words.length) {
-      const padded = new Uint32Array(W);
-      padded.set(words.subarray(partialRow * W, Math.min(words.length, (partialRow + 1) * W)));
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, partialRow, W, 1, gl.RED_INTEGER, gl.UNSIGNED_INT, padded, 0);
+    if (partialRow <= rowEnd && partialRow * rowWords < words.length) {
+      const padded = new Uint32Array(rowWords);
+      padded.set(words.subarray(partialRow * rowWords, Math.min(words.length, (partialRow + 1) * rowWords)));
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, partialRow, W, 1, gl.RGBA_INTEGER, gl.UNSIGNED_INT, padded, 0);
     }
   }
 
@@ -775,11 +776,12 @@ export class WebGl2Backend implements RenderBackend {
       return copy;
     })();
     const words = new Uint32Array(aligned.buffer, aligned.byteOffset, aligned.byteLength >> 2);
-    const rowsNeeded = Math.max(1, Math.ceil(words.length / HEAP_TEXTURE_WIDTH));
+    const rowWords = HEAP_TEXTURE_WIDTH * 4;
+    const rowsNeeded = Math.max(1, Math.ceil(words.length / rowWords));
     if (reallocated || rowsNeeded > this.heapRows) {
       gl.deleteTexture(this.heapTexture);
       this.heapRows = rowsNeeded;
-      this.heapTexture = this.texture2d(gl.R32UI, HEAP_TEXTURE_WIDTH, rowsNeeded, gl.NEAREST);
+      this.heapTexture = this.texture2d(gl.RGBA32UI, HEAP_TEXTURE_WIDTH, rowsNeeded, gl.NEAREST);
       this.uploadHeapRows(words, 0, rowsNeeded - 1);
       return;
     }
@@ -787,7 +789,7 @@ export class WebGl2Backend implements RenderBackend {
     const w1 = Math.min(words.length, (byteEnd + 3) >> 2);
     if (w1 <= w0) return;
     this.bindScratch(gl.TEXTURE_2D, this.heapTexture);
-    this.uploadHeapRows(words, Math.floor(w0 / HEAP_TEXTURE_WIDTH), Math.floor((w1 - 1) / HEAP_TEXTURE_WIDTH));
+    this.uploadHeapRows(words, Math.floor(w0 / rowWords), Math.floor((w1 - 1) / rowWords));
   }
 
   setWires(vertices: Float32Array): void {

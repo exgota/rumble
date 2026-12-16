@@ -7,7 +7,7 @@
  *   uSubBricks   sampler3D  R8     240x128x240 sub-bricks: 1 when the 0.8 m sub-brick holds a voxel
  *   uPool        usampler2D R32UI  slot pool, POOL_SLOTS_PER_ROW slots of SLOT_WORDS words per row
  *   uEntities    usampler2D RGBA32UI entity table (ENTITY_FLOATS / 4 texels per row, one row each)
- *   uHeap        usampler2D R32UI  entity heap of sparse 4x4x4 brick records (HEAP_TEXTURE_WIDTH words per row)
+ *   uHeap        usampler2D RGBA32UI entity heap of sparse 4x4x4 brick records (HEAP_TEXTURE_WIDTH * 4 words per row)
  *   uEntityBins  usampler2D RGBA32UI entity row masks, two texels per bin
  *
  * Coordinates: every pass works in GL window space (origin bottom-left), so screen uv = fragCoord /
@@ -407,7 +407,10 @@ TraceHit traceGrid(vec3 roW, vec3 rdIn, float tMaxW, int maxIter) {
 }
 
 uint entityWord(uint w) {
-  return texelFetch(uHeap, ivec2(int(w & HEAP_MASK), int(w >> HEAP_SHIFT)), 0).r;
+  uint t = w >> 2u;
+  uvec4 q = texelFetch(uHeap, ivec2(int(t & HEAP_MASK), int(t >> HEAP_SHIFT)), 0);
+  uint lane = w & 3u;
+  return lane == 0u ? q.x : (lane == 1u ? q.y : (lane == 2u ? q.z : q.w));
 }
 
 // Entity volumes are sparse 4x4x4 brick records (sparse_bricks.ts): a table word per brick, zero

@@ -173,12 +173,12 @@ async function measureConfigurations(browser, origin) {
     for (const [name, pose] of Object.entries(poses))
       console.log(`GPU ${key} ${name}: ${pose.gpuMedianMs?.toFixed(2)} ms  ${JSON.stringify(Object.fromEntries(Object.entries(pose.passMs).map(([k, v]) => [k, +v.toFixed(2)])))}`);
     report[key] = { configuration, poses };
-    // Every fine volume is resident from boot; the sparse 4x4x4 brick heap must fit the WebGL2 heap
-    // texture (HEAP_TEXTURE_WIDTH words a row, 4096 rows) with room for copies and islands.
+    // Every fine volume is resident from boot; the sparse 4x4x4 brick heap uses RGBA32UI (4 words
+    // per texel, 256 MiB max at 4096x4096) and stays within a 128 MiB budget with room for copies.
     const heap = poses.aerial ?? Object.values(poses)[0];
     const mebibytes = (bytes) => (bytes / 2 ** 20).toFixed(2);
     check(`${key}: sparse fine heap ${mebibytes(heap.fineHeapBytes)} MiB for ${heap.fineTemplates} templates (${mebibytes(heap.fineDenseBytes)} MiB dense), entity heap ${mebibytes(heap.entityHeapCapacityBytes)} MiB allocated`,
-      heap.fineHeapBytes > 0 && heap.fineHeapBytes < heap.fineDenseBytes / 2 && heap.entityHeapCapacityBytes <= 4096 * 4096 * 4 &&
+      heap.fineHeapBytes > 0 && heap.fineHeapBytes < heap.fineDenseBytes / 2 && heap.entityHeapCapacityBytes <= 128 * 1024 * 1024 &&
         Object.values(poses).every((pose) => pose.entitiesOverBudget === 0),
       `${Object.values(poses).map((pose) => pose.entities).join('/')} entities, ${Object.values(poses).map((pose) => pose.entitiesOverBudget).join('/')} over budget`);
     if (!perfOnly) report[key].instancing = await liveInstancing(page, key);
@@ -591,8 +591,14 @@ async function liveInstancing(page, key) {
     const untouched = added.filter((detail, n) => detail !== target && detail.volume === templates[n % templateCount] && detail.shared).length;
     // City details inside the blast copy on write as well; each must own a fresh copy of its template.
     const cityCopied = resident.filter(([detail, volume]) => detail.volume !== volume);
-    // A copy adds a template to the heap only while its old template still has other users.
+    // A copy adds a template to the heap while its old template still has other users; otherwise it
+    // replaces the old template in place so the net heap delta is (new - old).
     const stillShared = cityCopied.filter(([, volume]) => world.architecturalDetails.some((other) => other.volume === volume));
+    const stillSharedSet = new Set(stillShared.map(([detail]) => detail));
+    const cityCopiedBytes = cityCopied.reduce(
+      (sum, [detail, oldVolume]) => sum + heapBytes(detail.volume) - (stillSharedSet.has(detail) ? 0 : heapBytes(oldVolume)),
+      0,
+    );
     return {
       baseMs, loadMs, blastMs, addMs, passMs: { base: profiles[0], loaded: profiles[1], blasted: profiles[2] },
       before: { fineVolumes: baseStats.fineVolumes, fineTemplates: baseStats.fineTemplates, fineHeapBytes: baseStats.fineHeapBytes, entities: baseStats.entities },
@@ -606,7 +612,7 @@ async function liveInstancing(page, key) {
       targetDistance: distance(target),
       fineRemoved: blast.fineRemoved, copies: copyOnWriteStatistics.copies - copies,
       cityCopies: cityCopied.length, cityCopiesAdded: stillShared.length,
-      cityCopiedBytes: stillShared.reduce((sum, [detail]) => sum + heapBytes(detail.volume), 0),
+      cityCopiedBytes,
       cityCopiesOwned: cityCopied.every(([detail]) => !detail.shared),
       copied: target.volume !== template && !target.shared, untouched,
       templatesUnchanged: templates.every((volume, n) => fnv(volume.data) === snapshots[n]),
