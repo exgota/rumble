@@ -627,22 +627,24 @@ export class SharedVoxelStore {
         }
   }
 
-  /** Excavate one ground column down to a crater depth, keeping the lowest ground cell. */
+  /** Extend the shallow street shell only where a crater exposes its floor or side walls. */
   excavate(x: number, z: number, depth: number) {
-    const i = indexX(x),
-      k = indexZ(z);
-    const street = streetElevationAt(centerX(i), centerZ(k));
-    const floor = street - depth + GROUND_TOLERANCE_M;
-    let j = indexY(street + GROUND_TOLERANCE_M);
-    for (; j > 0 && centerY(j) >= floor; j--) {
-      if (!this.world.get(i, j - 1, k)) break;
+    const i = indexX(x), k = indexZ(z);
+    const street = streetElevationAt(x, z);
+    const bed = indexY(street - depth + GROUND_TOLERANCE_M) - 1;
+    for (let j = indexY(street + GROUND_TOLERANCE_M); j > bed; j--) {
       const raw = this.world.get(i, j, k);
-      if (!raw) continue;
+      if (!raw || centerY(j) > street + GROUND_TOLERANCE_M) continue;
       if (j % 2 === 0) this.sample(i, j, k, simulationMaterial(raw));
       this.write(i, j, k, VoxelMat.Air);
     }
-    const bed = this.world.get(i, j, k);
-    if (bed) this.write(i, j, k, bed | VOXEL_FLAG_SCORCHED);
+    this.write(i, bed, k, (this.world.get(i, bed, k) || VoxelMat.Sidewalk) | VOXEL_FLAG_SCORCHED);
+    for (const [a, c] of [[i - 1, k], [i + 1, k], [i, k - 1], [i, k + 1]]) {
+      if (a < 0 || a >= GRID_X || c < 0 || c >= GRID_Z) continue;
+      const top = streetElevationAt(centerX(a), centerZ(c)) - this.craterDepthAt(centerX(a), centerZ(c));
+      for (let j = bed; centerY(j) < top + GROUND_TOLERANCE_M; j++)
+        if (!this.world.get(a, j, c)) this.write(a, j, c, VoxelMat.Sidewalk);
+    }
   }
 
   /** Restore the untouched city. */

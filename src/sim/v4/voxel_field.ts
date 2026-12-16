@@ -879,6 +879,10 @@ export class CraterField {
     return streetElevationAt(x, z) - this.depthAt(x, z);
   }
 
+  protected excavationDepth(street: number, cut: number) {
+    return Math.min(3.2, cut);
+  }
+
   /**
    * Lower the ground inside a blast sphere. `penetration` (0..1) scales how much of the sphere's
    * lower cap the asphalt gives up. Returns the number of columns changed.
@@ -905,7 +909,7 @@ export class CraterField {
         const bottom = center[1] - Math.sqrt(r * r - flat);
         const cut = (street - bottom) * penetration;
         if (cut <= 0) continue;
-        const target = Math.min(3.2, cut);
+        const target = this.excavationDepth(street, cut);
         const index = i + k * GRID_DIM_X;
         if (target > this.depth[index] + 1e-4) {
           this.depth[index] = target;

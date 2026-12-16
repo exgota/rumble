@@ -165,6 +165,18 @@ class ExcavatingCraterField extends CraterField {
     store.craterDepthAt = (x, z) => this.depthAt(x, z);
   }
 
+  protected override excavationDepth(street: number, cut: number) {
+    if (street <= SAN_FRANCISCO_TERRAIN.seabedY) return 0;
+    return Math.max(0, street - Math.round((street - Math.min(3.2, cut)) * 5) / 5);
+  }
+
+  override groundHeightAt(x: number, z: number) {
+    const depth = this.depthAt(x, z);
+    if (!depth) return super.groundHeightAt(x, z);
+    const a = (Math.floor(x * 5) + 0.5) / 5, c = (Math.floor(z * 5) + 0.5) / 5;
+    return Math.round((surfaceElevation(a - ORIGIN_X, c - ORIGIN_Z) - depth) * 5) / 5;
+  }
+
   carveSphere(center: Vec3, radius: number, penetration: number, seed: number, onColumn?: (x: number, z: number, depth: number) => void) {
     return super.carveSphere(center, radius, penetration, seed, (x, z, depth) => {
       this.store.excavate(x, z, depth);
