@@ -84,14 +84,20 @@ const PI: f32 = 3.14159265;
 @group(1) @binding(3) var<storage, read> entityVoxels: array<u32>;
 @group(1) @binding(4) var<storage, read> skyline: array<vec4<u32>>;
 @group(1) @binding(5) var<storage, read> entityBins: array<vec4<u32>>;
-// Rows of the entity table that may lie in a bin: ${C.maskWords} words, as two vec4<u32>.
-struct EntityMask { lo: vec4<u32>, hi: vec4<u32> }
+// Rows of the entity table that may lie in a bin: ${C.maskWords} words, as four vec4<u32>.
+struct EntityMask { first: vec4<u32>, second: vec4<u32>, third: vec4<u32>, fourth: vec4<u32> }
 fn binMask(bin: u32) -> EntityMask {
-  return EntityMask(entityBins[bin * 2u], entityBins[bin * 2u + 1u]);
+  let base = bin * 4u;
+  return EntityMask(entityBins[base], entityBins[base + 1u], entityBins[base + 2u], entityBins[base + 3u]);
 }
 fn maskWord(mask: EntityMask, word: u32) -> u32 {
-  let half = select(mask.hi, mask.lo, word < 4u);
-  return half[word & 3u];
+  let lane = word & 3u;
+  switch word >> 2u {
+    case 0u: { return mask.first[lane]; }
+    case 1u: { return mask.second[lane]; }
+    case 2u: { return mask.third[lane]; }
+    default: { return mask.fourth[lane]; }
+  }
 }
 @group(1) @binding(6) var<storage, read> irradiance: array<vec4<u32>>;
 `;
@@ -416,8 +422,10 @@ fn candidateEntities(ro: vec3<f32>, rd: vec3<f32>, distanceM: f32) -> EntityMask
   var next = (vec3<f32>(cell) + max(sign(direction), vec3<f32>(0.0)) - origin) * inv;
   for (var i = 0; i < ${C.regionsX + C.regionsY + C.regionsZ}; i++) {
     let bin = binMask(u32(cell.x + bounds.x * (cell.y + bounds.y * cell.z)));
-    mask.lo |= bin.lo;
-    mask.hi |= bin.hi;
+    mask.first |= bin.first;
+    mask.second |= bin.second;
+    mask.third |= bin.third;
+    mask.fourth |= bin.fourth;
     let axis = select(select(2, 1, next.y < next.z), 0, next.x < min(next.y, next.z));
     if (next[axis] >= t1) { break; }
     cell[axis] += step[axis];
@@ -858,7 +866,6 @@ fn vsDebris(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) 
 
 @vertex
 fn vsShadowDebris(@builtin(vertex_index) vi: u32, @builtin(instance_index) inst: u32) -> @builtin(position) vec4<f32> {
-  if (distance(debris[inst].posSize.xyz, frame.camPos.xyz) > 30.0) { return vec4<f32>(2.0, 2.0, 2.0, 1.0); }
   return frame.sunViewProj * vec4<f32>(debrisVertex(vi, inst).worldPos, 1.0);
 }
 

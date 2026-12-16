@@ -674,12 +674,14 @@ export class VoxelField {
   private readonly pool: Uint8Array[] = [];
   /** Running count of voxels changed since the last reset. */
   voxelsRemoved = 0;
-  voxelsStamped = 0;
 
   constructor(readonly generator: StructureSource) {}
 
   /** Called once a carve op has removed its voxels, for stores that keep finer detail. */
   afterCarve(_op: VoxelCarveOp) {}
+
+  /** Reconcile support once after all the structural changes in a physics tick. */
+  afterCollapse() {}
 
   get materializedChunkCount() {
     return this.chunks.size;
@@ -690,7 +692,6 @@ export class VoxelField {
     this.chunks.clear();
     this.generator.detached.fill(0);
     this.voxelsRemoved = 0;
-    this.voxelsStamped = 0;
   }
 
   get(ix: number, iy: number, iz: number): number {

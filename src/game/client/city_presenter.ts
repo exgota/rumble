@@ -87,8 +87,6 @@ export class CityPresenter {
     for (const island of snapshot.islands) {
       const entity = this.islands.get(island.id);
       if (entity === undefined) continue;
-      // Settled rubble has been stamped back into the world's own voxels.
-      this.renderer.setEntityVisible(entity, !island.settled);
       this.renderer.setEntityTransform(entity, island.position, island.rotation);
     }
     snapshot.dummies.forEach((dummy, index) => {
@@ -186,6 +184,11 @@ export class CityPresenter {
 
   addIsland(island: DynamicVoxelIslandDesc) {
     this.islands.set(island.islandId, this.renderer.addIsland(island));
+  }
+
+  carveIsland(id: number, voxels: Uint8Array) {
+    const entity = this.islands.get(id);
+    if (entity !== undefined) this.renderer.editEntityVolume(entity, (volume) => volume.data.set(voxels));
   }
 
   removeIsland(id: number) {

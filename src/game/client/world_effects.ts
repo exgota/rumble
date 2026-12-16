@@ -33,16 +33,16 @@ export class WorldEffects {
         this.explosions++;
         const seed = (event.tick * 31 + this.explosions * 7) >>> 0;
         this.renderer.spawnExplosion(event.position, event.radius, { seed, lifetime: 4 });
-        this.renderer.spawnDust(event.position, event.radius * 1.15, { seed: seed + 1, density: 0.1, lifetime: 8 });
+        this.renderer.spawnDust(event.position, event.radius * 1.15, { seed: seed + 1, density: 0.1, lifetime: 8, frozen: false });
         this.blasts.push({ position: event.position, radius: event.radius, age: 0 });
         return;
       }
       case 'island_detached':
-        // Fine facade pieces lose their support along with the slab.
-        this.store.settle();
         this.presenter.addIsland(event.island);
         return;
-      case 'island_settled':
+      case 'island_carved':
+        this.presenter.carveIsland(event.islandId, event.voxels);
+        return;
       case 'island_removed':
         this.presenter.removeIsland(event.islandId);
         return;

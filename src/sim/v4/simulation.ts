@@ -6,6 +6,7 @@
  * Fixed 60 Hz step. `advance` accepts any render cadence and an input provider keyed by tick, so
  * a recorded per-tick input stream replays bit-identically at 60, 120, 144 or 240 Hz.
  */
+import { islandContact, islandSupport } from './island_geometry.ts';
 import R from '@dimforge/rapier3d-compat';
 import {
   DEFAULT_LOADOUT,
@@ -263,13 +264,28 @@ export class V4Simulation implements CombatHost, MatchHost {
     }
     this.trafficEmitter = { tick: 0, emit: (event) => this.pushEvent(event) };
     this.movementEnvironment = {
+      islandContact: (x, y, z, height) => {
+        const player = this.players[this.movingPlayer];
+        const held = player && this.combat.heldBody(player);
+        let deepest = null;
+        for (const island of this.fracture.islands) {
+          if (island.body === held) continue;
+          const hit = islandContact(island, x, y, z, height, APEX_TUNING.halfWidth);
+          if (hit && (!deepest || hit.depth > deepest.depth)) deepest = hit;
+        }
+        return deepest;
+      },
+      islandSupport: (x, y, z, drop) => {
+        const player = this.players[this.movingPlayer];
+        return islandSupport(this.fracture.islands, x, y, z, APEX_TUNING.halfWidth, drop, player && this.combat.heldBody(player));
+      },
       isSolidVoxel: (ix, iy, iz) => this.field.isSolidVoxel(ix, iy, iz),
       groundHeightAt: (x, z) => this.craters.groundHeightAt(x, z),
       raycastAnchor: (origin, direction, maxDistance) => {
         const mover = this.players[this.movingPlayer];
         const hit = this.combat.raycastWorld(origin, direction, maxDistance, { players: false, water: false, ignoreBody: mover ? this.combat.heldBody(mover) : null });
         if (!hit || hit.type === 'water') return null;
-        const follow = hit.type === 'body' && hit.collider ? this.combat.grappleFollow(hit.collider, hit.point) : null;
+        const follow = hit.type === 'body' && hit.collider ? this.combat.grappleFollow(hit.collider, hit.point, hit.normal) : null;
         if (hit.type === 'body' && !follow) return null;
         return { distance: hit.distance, point: hit.point, normal: hit.normal, follow };
       },
@@ -918,6 +934,10 @@ export class V4Simulation implements CombatHost, MatchHost {
     const mover = player.mover;
     const radius = APEX_TUNING.halfWidth + 0.05;
     const height = bodyHeight(mover);
+    if (volume.kind === 'island') {
+      const island = this.fracture.islandById.get(volume.id);
+      return island ? islandContact(island, ...mover.position, height, radius) : null;
+    }
     const reach = Math.max(volume.half[0], volume.half[1], volume.half[2]) * 1.8 + height;
     const dx = volume.center[0] - mover.position[0],
       dy = volume.center[1] - mover.position[1],

@@ -9,8 +9,8 @@ export const BIN_DIMENSIONS = [REGIONS_X * 2, REGIONS_Y * 2, REGIONS_Z * 2] as c
 const [width, height, depth] = BIN_DIMENSIONS;
 export const BIN_TEXTURE_HEIGHT = height * depth + 1;
 export const ENTITY_BIN_COUNT = width * BIN_TEXTURE_HEIGHT;
-/** Words of one bin's row mask: eight cover 256 entity table rows, as two vec4<u32> / RGBA32UI texels. */
-export const ENTITY_MASK_WORDS = 8;
+/** Words of one bin's row mask: sixteen cover 512 entity table rows, as four vec4<u32> / RGBA32UI texels. */
+export const ENTITY_MASK_WORDS = 16;
 /** RGBA32UI texels of one bin in the WebGL2 bin texture, laid side by side along x. */
 export const ENTITY_MASK_TEXELS = ENTITY_MASK_WORDS / 4;
 const outside = width * height * depth;

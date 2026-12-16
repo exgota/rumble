@@ -288,13 +288,19 @@ vec3 reconstructNdc(vec2 px, float ndcZ) {
 
 /** Entity row masks of the bins; needs \`uEntityBins\` declared before it. */
 export const GLSL_ENTITY_MASK = /* glsl */ `
-// Rows of the entity table that may lie in a bin: ${C.maskWords} words in two RGBA32UI texels side by side.
-struct EntityMask { uvec4 lo; uvec4 hi; };
+// Rows of the entity table that may lie in a bin: ${C.maskWords} words in four RGBA32UI texels side by side.
+struct EntityMask { uvec4 first; uvec4 second; uvec4 third; uvec4 fourth; };
 EntityMask binMask(ivec2 bin) {
-  return EntityMask(texelFetch(uEntityBins, ivec2(bin.x * 2, bin.y), 0), texelFetch(uEntityBins, ivec2(bin.x * 2 + 1, bin.y), 0));
+  ivec2 base = ivec2(bin.x * 4, bin.y);
+  return EntityMask(texelFetch(uEntityBins, base, 0), texelFetch(uEntityBins, base + ivec2(1, 0), 0),
+                    texelFetch(uEntityBins, base + ivec2(2, 0), 0), texelFetch(uEntityBins, base + ivec2(3, 0), 0));
 }
 uint maskWord(EntityMask mask, int word) {
-  return word < 4 ? mask.lo[word] : mask.hi[word - 4];
+  int lane = word & 3;
+  if (word < 4) return mask.first[lane];
+  if (word < 8) return mask.second[lane];
+  if (word < 12) return mask.third[lane];
+  return mask.fourth[lane];
 }
 `;
 
@@ -522,8 +528,10 @@ EntityMask candidateEntities(vec3 ro, vec3 rd, float distanceM) {
   vec3 edge = (vec3(cell) + max(sign(direction), vec3(0.0)) - origin) * inv;
   for (int i = 0; i < ${C.regionsX + C.regionsY + C.regionsZ}; i++) {
     EntityMask bin = binMask(ivec2(cell.x, cell.y + bounds.y * cell.z));
-    mask.lo |= bin.lo;
-    mask.hi |= bin.hi;
+    mask.first |= bin.first;
+    mask.second |= bin.second;
+    mask.third |= bin.third;
+    mask.fourth |= bin.fourth;
     int axis = edge.x < min(edge.y, edge.z) ? 0 : (edge.y < edge.z ? 1 : 2);
     if (edge[axis] >= t1) break;
     cell[axis] += stride[axis];

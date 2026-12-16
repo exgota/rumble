@@ -52,18 +52,18 @@ const algae: number = VoxelMat.FoliageDeep;
 const weed: number = VoxelMat.FoliageOlive;
 
 /** Interiors, props and pier members are not drawn past these camera distances, metres. */
-const INTERIOR_CULL_M = 48;
-const PROP_CULL_M = 52;
-const PIER_CULL_M = 80;
-const CRANE_CULL_M = 120;
-const CANOPY_CULL_M = 110;
-const ROOF_CULL_M = 170;
-/** Added detail is culled tighter than the base set so every pose stays inside the renderer's row budget. */
+const INTERIOR_CULL_M = 40;
+const PROP_CULL_M = 40;
+const PIER_CULL_M = 360;
+const CRANE_CULL_M = 360;
+const CANOPY_CULL_M = 360;
+const ROOF_CULL_M = 360;
+/** Enclosed flights can drop out before the rooftop enclosure. */
 const STAIR_CULL_M = 32;
-const STAIR_HOUSE_CULL_M = 40;
+const STAIR_HOUSE_CULL_M = 360;
 const BELL_INTERIOR_CULL_M = 32;
 const CANNERY_FLIGHT_CULL_M = 28;
-const CRANE_ACCESS_CULL_M = 75;
+const CRANE_ACCESS_CULL_M = 360;
 
 // ------------------------------------------------------------------------------------ templates
 
@@ -1965,9 +1965,6 @@ function craneLadder() {
  * The inner wall and recessed glazing remain part of the destructible structure. */
 export function industrialFacade(b: CityBuilder, lot: Parcel) {
   const { x, z, east, south, base, floors, roof, purpose } = lot;
-  // Clip the last standing-seam sheet to the eave before replacing the old
-  // projecting cornice that carried its overhang.
-  if (purpose !== 'loft') b.box(east, roof, z, x + Math.ceil((east - x) / 1.6) * 1.6, roof + 0.2, south, 0);
   const faces = [
     [x, south, east - x, 0],
     [east, south, south - z, 1],
@@ -2048,7 +2045,7 @@ export function industrialFacade(b: CityBuilder, lot: Parcel) {
       }
       return t;
     });
-    place(b, wall, 'facade', [a, c], { turn, shared: true, elevation: base, houseId: lot.id, cullDistanceM: 70 });
+    place(b, wall, 'facade', [a, c], { turn, shared: true, elevation: base, houseId: lot.id, cullDistanceM: 360 });
   }
 }
 
@@ -2162,7 +2159,7 @@ function entryFlightTemplate(steps: number, mirror: boolean) {
         if (!cheek && u < end && y < top && y >= top - 0.2) m = front || landingEdge || d > D - 0.0667 ? concrete : stone;
         else if (cheek && y < top) m = Math.floor((y + 4) * CELLS) % 6 === 0 ? concrete : stone;
         else if (cheek && railed && y >= top && y < railY + 0.0667) {
-          const along = d > 1.2 ? u : d;
+          const along = d > D ? u : d;
           const post = Math.floor((along + 2) * CELLS + 1e-6) % 9 < 2;
           if (y >= railY - 0.0667 || post || y < top + 0.0667) m = y >= railY - 0.0667 ? walnut : iron;
         }
@@ -2177,7 +2174,7 @@ function entryFlightTemplate(steps: number, mirror: boolean) {
 export function entryFlight(b: CityBuilder, edge: number, centre: number, base: number, steps: number, side: 1 | -1, dir: 1 | -1) {
   const mirror = side === 1 ? dir === 1 : dir === -1;
   const t = cached(`entry-flight-${steps}-${mirror ? 1 : 0}`, () => entryFlightTemplate(steps, mirror));
-  place(b, t, 'facade', [edge, centre], { turn: side === 1 ? 1 : 3, elevation: base, shared: true, cullDistanceM: 45 });
+  place(b, t, 'facade', [edge, centre], { turn: side === 1 ? 1 : 3, elevation: base, shared: true, cullDistanceM: 360 });
 }
 
 /** A loft work corner: a walnut desk on steel trestles with a brass lamp and papers, two chairs, and a
@@ -2317,6 +2314,20 @@ export function industrialInterior(b: CityBuilder, lot: Parcel, level: number) {
   }
 }
 
+/** Thin standing seams on a closed deck. Leave the existing parapet, vent and stair house clear. */
+export function industrialRoof(b: CityBuilder, lot: Parcel, deep: boolean) {
+  const { x, z, east, south, roof } = lot;
+  const t = Template.span(x + 0.4, east - 0.4, roof, roof + 4 * CELL, z + 0.4, south - 0.4);
+  for (let k = 0; k < t.sz; k++) for (let i = 0; i < t.sx; i++) {
+    const u = t.u(i), d = t.d(k);
+    if (deep && u < x + 4.6 && d < z + 8) continue;
+    if (u > east - 3 && u < east - 1 && d > south - 2.6 && d < south - 1) continue;
+    const seam = (i + 6) % 24 === 0;
+    for (let j = 0; j < (seam ? 4 : 3); j++) t.set(i, j, k, mint);
+  }
+  placeOwn(b, t, 'facade', [0, 0], { houseId: lot.id, cullDistanceM: 360 });
+}
+
 /** Interior stair of a 20 cm lot, the roof flight arriving in a stair house. */
 export function industrialStair(b: CityBuilder, lot: Parcel, level: number) {
   const { x, z, roof, floors, purpose } = lot;
@@ -2360,7 +2371,7 @@ export function gateWindowLattices(b: CityBuilder) {
   for (const side of [80, 111.6]) drawGateLattice(t, false, side, 29.8, 39.6, sideWindows);
   const endWindows: [number, number][] = [81, 85, 89, 93, 97, 101, 105, 109].map((x) => [x, x + 2]);
   for (const end of [24, 45.6]) drawGateLattice(t, true, end, 80.8, 111.2, endWindows);
-  placeOwn(b, t, 'interior', [0, 0], { cullDistanceM: 36 });
+  placeOwn(b, t, 'interior', [0, 0], { cullDistanceM: 360 });
 }
 
 /** The court's tea bar with stools and four tea tables with stools, at 1/15 m, in one volume. */
@@ -2446,6 +2457,6 @@ function seawallTemplate(b: CityBuilder, x0: number, x1: number, z0: number, z1:
 }
 
 export function southEastSeawall(b: CityBuilder) {
-  placeOwn(b, seawallTemplate(b, 147.4, 160.6, 155.8, 168.2), 'district', [0, 0], { cullDistanceM: 60 });
-  placeOwn(b, seawallTemplate(b, 147.4, 148.6, 168.2, 179.2), 'district', [0, 0], { cullDistanceM: 60 });
+  placeOwn(b, seawallTemplate(b, 147.4, 160.6, 155.8, 168.2), 'district', [0, 0], { cullDistanceM: 360 });
+  placeOwn(b, seawallTemplate(b, 147.4, 148.6, 168.2, 179.2), 'district', [0, 0], { cullDistanceM: 360 });
 }

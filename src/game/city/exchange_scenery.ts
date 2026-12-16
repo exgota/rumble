@@ -9,8 +9,7 @@ import { DEPTH, point, shoreline, street, WIDTH } from '../../voxel/city_survey'
  * share their templates, including identical stretches of cross street.
  */
 export function extendCityView(renderer: RumbleV4Renderer) {
-  // Uniform water only needs one sample per 40 cm. Join each north/south
-  // pair at the original top datum, two centimetres below the analytic water surface.
+  // The top datum is two centimetres below the analytic water surface.
   // One unbroken sheet under the whole bay south and east of the arena: separate tiles left a
   // visible lattice seam on the water at survey x = 192.  0.6 m cells keep the full 1023-cell
   // sheet inside the pack limit; it reaches survey x 593.8 / z 623.4 so its far edge lies in haze.
@@ -82,6 +81,9 @@ export function extendCityView(renderer: RumbleV4Renderer) {
   renderer.addVoxelEntity(eastWharf(), {
     position: point(WIDTH + WHARF.width / 2, WHARF_BOTTOM_Y, 60 + WHARF.depth / 2), castsShadow: false,
   });
+  renderer.addVoxelEntity(eastPierShed(), {
+    position: point(WIDTH + 14, WHARF.topY, 76.4), castsShadow: false,
+  });
   renderer.addVoxelEntity(eastFingerPier(), {
     position: point((FINGER.x0 + FINGER.x1) / 2, FINGER.bottomY, (FINGER.z0 + FINGER.z1) / 2), castsShadow: false,
   });
@@ -116,7 +118,7 @@ function eastWharf() {
   const CELL = 0.2;
   const sx = Math.round(WHARF.width / CELL);
   const sz = Math.round(WHARF.depth / CELL);
-  const sy = 92;
+  const sy = 54;
   const volume = new VoxelVolume(sx, sy, sz, CELL);
   const data = volume.data;
   const topRow = Math.round((WHARF.topY - WHARF_BOTTOM_Y) / CELL) - 1; // 46: top face at 2.9 m
@@ -136,14 +138,14 @@ function eastWharf() {
     const joint = (j - waterRow) % 5 === 0 || (i + k + (course & 1) * 5) % 10 === 0;
     return joint ? pale : stone;
   };
-  // ---- Paved deck: top two rows across the footprint; under the fine return facade (first metre,
+  // ---- Paved deck: top two rows across the footprint; under the fine return facade (first 40 cm,
   // east 18 m) the deck stops two courses down so no top face is coplanar with the facade plinth.
   for (let k = 0; k < sz; k++)
     for (let i = 0; i < sx; i++) {
       const edge = i < 2 || i >= sx - 2 || k < 2 || k >= sz - 2;
-      const underReturn = i >= 48 && k < 5;
+      const underReturn = i >= 48 && k < 2;
       if (edge) {
-        for (let j = 0; j < topRow; j++) if (!(underReturn && j >= topRow - 2)) put(i, j, k, wallMat(i, j, k));
+        for (let j = 0; j < topRow; j++) if (!(underReturn && j > topRow - STREET_WALL_BELOW_M / CELL)) put(i, j, k, wallMat(i, j, k));
         if (!underReturn) put(i, topRow, k, pale);
       } else if (!underReturn) {
         const slab = i % 6 === 0 || k % 6 === 0;
@@ -163,68 +165,15 @@ function eastWharf() {
     }
   };
   for (let k = 2; k < sz - 2; k += 9) post(0, k);
-  for (let i = 0; i < sx - 2; i += 9) post(i, sz - 2);
+  const pierMouth = (i: number) => i >= (FINGER.x0 - WIDTH) / CELL && i < (FINGER.x1 - WIDTH) / CELL;
+  for (let i = 0; i < sx - 2; i += 9) if (!pierMouth(i) && !pierMouth(i + 1)) post(i, sz - 2);
   for (let i = 0; i <= 47; i += 9) post(i, 1);
   for (let j = topRow + 3; j <= topRow + 5; j += 2) {
     for (let k = 3; k < sz - 2; k++) put(0, j, k, iron);
-    for (let i = 3; i < sx - 2; i++) put(i, j, sz - 2, iron);
-    for (let i = 3; i <= 47; i++) put(i, j, 1, iron);
+    for (let i = 1; i < sx - 2; i++) if (!pierMouth(i)) put(i, j, sz - 2, iron);
+    for (let i = 1; i <= 47; i++) put(i, j, 1, iron);
   }
-  // ---- Gabled brick pier shed on the wharf: 16.8 x 14.4 m, 5.4 m to the eaves, 2.6 m gable rise.
-  const S = { i0: 28, i1: 112, k0: 46, k1: 118, eave: topRow + 28, ridge: 13 } as const;
-  const brick = VoxelMat.BrickRed, brickWarm = VoxelMat.BrickWarm, trim = VoxelMat.WoodTrim;
-  const roofRow = (k: number) => S.eave + Math.round(S.ridge * (1 - Math.abs(k + 0.5 - (S.k0 + S.k1) / 2) / ((S.k1 - S.k0) / 2 + 2)));
-  const shedRing = (i: number, k: number) => i < S.i0 + 2 || i >= S.i1 - 2 || k < S.k0 + 2 || k >= S.k1 - 2;
-  for (let k = S.k0; k < S.k1; k++)
-    for (let i = S.i0; i < S.i1; i++) {
-      if (!shedRing(i, k)) continue;
-      const corner = (i < S.i0 + 3 || i >= S.i1 - 3) && (k < S.k0 + 3 || k >= S.k1 - 3);
-      for (let j = topRow + 1; j <= S.eave; j++) {
-        let m: number = hash(i >> 1, j >> 2, k >> 1) < 0.16 ? brickWarm : brick;
-        if (j < topRow + 4) m = (j + i + k) % 5 === 0 ? pale : stone;
-        if (corner && j >= topRow + 4) m = (j - topRow) % 8 === 0 ? stone : trim;
-        if (j === topRow + 17 || j === S.eave - 1 || j === S.eave) m = trim;
-        put(i, j, k, m);
-      }
-      // Brick gable ends under the pitched roof.
-      const r = roofRow(k);
-      if (i < S.i0 + 2 || i >= S.i1 - 2) {
-        for (let j = S.eave + 1; j < r; j++) put(i, j, k, hash(i >> 1, j >> 2, k >> 1) < 0.16 ? brickWarm : brick);
-        put(i, S.eave, k, trim);
-      }
-    }
-  // Loading doors: one in the west gable wall (wall plane i, span along k) and two on the south
-  // wharf side (wall plane k, span along i), dark boarded leaves with trim surrounds and lintels.
-  const doorWest = (k0: number, k1: number) => {
-    for (let j = topRow + 1; j < topRow + 16; j++)
-      for (let k = k0; k < k1; k++) for (let i = S.i0; i < S.i0 + 2; i++) put(i, j, k, VoxelMat.DummyBlack);
-    for (const k of [k0 - 2, k0 - 1, k1, k1 + 1])
-      for (let j = topRow + 1; j < topRow + 16; j++) for (let i = S.i0; i < S.i0 + 2; i++) put(i, j, k, trim);
-    for (const j of [topRow + 16, topRow + 17])
-      for (let k = k0 - 2; k < k1 + 2; k++) for (let i = S.i0; i < S.i0 + 2; i++) put(i, j, k, trim);
-  };
-  const doorSouth = (i0: number, i1: number) => {
-    for (let j = topRow + 1; j < topRow + 16; j++)
-      for (let k = S.k1 - 2; k < S.k1; k++) for (let i = i0; i < i1; i++) put(i, j, k, VoxelMat.DummyBlack);
-    for (const i of [i0 - 2, i0 - 1, i1, i1 + 1])
-      for (let j = topRow + 1; j < topRow + 16; j++) for (let k = S.k1 - 2; k < S.k1; k++) put(i, j, k, trim);
-    for (const j of [topRow + 16, topRow + 17])
-      for (let i = i0 - 2; i < i1 + 2; i++) for (let k = S.k1 - 2; k < S.k1; k++) put(i, j, k, trim);
-  };
-  doorWest(76, 88);
-  doorSouth(42, 54);
-  doorSouth(86, 98);
-  // Pitched slate roof with overhang, a metal ridge cap and a glazed skylight strip.
-  for (let k = S.k0 - 2; k < S.k1 + 2; k++) {
-    const r = roofRow(k);
-    for (let i = S.i0 - 2; i < S.i1 + 2; i++) {
-      const ridgeCap = Math.abs(k + 0.5 - (S.k0 + S.k1) / 2) < 1.2;
-      const sky = k >= 80 && k < 85 && i >= 42 && i < 102;
-      const slateTone = (i + k) % 5 === 0 ? VoxelMat.MetalGunmetal : slate;
-      put(i, r - 1, k, slateTone);
-      put(i, r, k, sky ? (i % 9 === 0 ? trim : VoxelMat.GlassDark) : ridgeCap ? iron : slateTone);
-    }
-  }
+  const trim = VoxelMat.WoodTrim;
   // ---- Cargo crates and barrels on the apron.
   const crate = (i0: number, k0: number, w: number, h: number, d: number, seed: number) => {
     for (let k = k0; k < k0 + d; k++)
@@ -252,50 +201,61 @@ function eastWharf() {
   return volume;
 }
 
-/** Timber finger pier running south off the wharf head: plank deck, stringers, piles and cleats. */
-function eastFingerPier() {
-  const CELL = 0.2;
-  const sx = Math.round((FINGER.x1 - FINGER.x0) / CELL);
-  const sz = Math.round((FINGER.z1 - FINGER.z0) / CELL);
-  const sy = 44;
-  const volume = new VoxelVolume(sx, sy, sz, CELL);
-  const data = volume.data;
-  const topRow = Math.round((FINGER.topY - FINGER.bottomY) / CELL) - 1; // 39: top face at 2.9 m
-  const put = (i: number, j: number, k: number, m: number) => {
-    if (i >= 0 && i < sx && j >= 0 && j < sy && k >= 0 && k < sz && m) data[i + sx * (j + sy * k)] = m;
-  };
-  const plank = VoxelMat.WoodPlank, trim = VoxelMat.WoodTrim;
-  const iron = VoxelMat.MetalGunmetal, brass = VoxelMat.MetalBrass;
-  const waterRow = Math.ceil((-1.2 - FINGER.bottomY) / CELL); // 20
-  for (let k = 0; k < sz; k++)
-    for (let i = 0; i < sx; i++) {
-      const edge = i < 2 || i >= sx - 2;
-      const tone = (i * 7 + Math.floor(k / 14) * 5) % 11;
-      put(i, topRow - 1, k, trim);
-      put(i, topRow, k, edge ? trim : tone < 8 ? plank : trim);
+/** A 16.8 x 14.4 m shed. The six-cell overhang, gables and two-cell slate roof share one rake. */
+function eastPierShed() {
+  const width = 252, depth = 216, overhang = 6, eave = 81;
+  const volume = new VoxelVolume(width + 2 * overhang, 124, depth + 2 * overhang, 1 / FINE);
+  const wood = VoxelMat.WoodTrim, iron = VoxelMat.MetalGunmetal, slate = VoxelMat.RoofSlate;
+  for (let z = -overhang; z < depth + overhang; z++) {
+    const ridgeDistance = Math.abs(z + 0.5 - depth / 2);
+    const roof = eave + Math.round(39 * (1 - ridgeDistance / (depth / 2 + overhang)));
+    for (let x = -overhang; x < width + overhang; x++) {
+      const put = (y: number, material: number) => volume.setVoxel(x + overhang, y, z + overhang, material);
+      const skylight = z >= 102 && z < 117 && x >= 42 && x < 222;
+      put(roof, skylight ? VoxelMat.GlassDark : slate);
+      put(roof + 1, skylight ? (x % 15 === 0 ? wood : VoxelMat.GlassDark) : ridgeDistance < 2 || x % 24 === 0 ? iron : slate);
+      if (x < 0 || x >= width || z < 0 || z >= depth) continue;
+      const west = x < 6, south = z >= depth - 6;
+      if (!west && !south && x < width - 6 && z >= 6) continue;
+      const door = west ? Math.abs(z + 0.5 - 108) : south ? Math.min(Math.abs(x + 0.5 - 60), Math.abs(x + 0.5 - 192)) : Infinity;
+      for (let y = 0; y < roof; y++) {
+        const course = Math.floor(y / 2);
+        const along = west || x >= width - 6 ? z : x;
+        let material: number = hash(Math.floor((along + (course % 2) * 3) / 6), course, 50) < 0.22 ? VoxelMat.BrickWarm : VoxelMat.BrickRed;
+        if (y < 9) material = VoxelMat.TransamericaStone;
+        if ((Math.min(x, width - 1 - x) < 8 && Math.min(z, depth - 1 - z) < 8) || y >= roof - 3 || y === 50 || y === eave - 1) material = wood;
+        if (door < 21 && y < 49) {
+          material = door >= 18 || y >= 45 ? wood : door < 1 || y % 15 === 4 ? iron : along % 4 ? VoxelMat.WoodPlank : VoxelMat.DummyBlack;
+        }
+        put(y, material);
+      }
     }
-  // Side and end stringers under the deck.
-  for (let k = 0; k < sz; k++)
-    for (const i of [0, 1, sx - 2, sx - 1]) for (let j = topRow - 3; j < topRow - 1; j++) put(i, j, k, trim);
-  for (let i = 0; i < sx; i++) for (let j = topRow - 3; j < topRow - 1; j++) put(i, j, sz - 1, trim);
-  // Pile bents every 5.6 m with cross-heads and dark tidal footings.
-  for (let k = 6; k < sz; k += 28) {
-    for (const i of [2, sx - 4]) {
-      for (let j = 0; j < topRow - 1; j++)
-        for (let di = 0; di < 2; di++)
-          for (let dk = 0; dk < 2; dk++) put(i + di, j, k + dk, j < waterRow + 1 ? VoxelMat.FoliageDeep : j < waterRow + 4 ? iron : trim);
-    }
-    for (let i = 2; i < sx - 2; i++) for (let j = topRow - 3; j < topRow - 1; j++) put(i, j, k, trim);
   }
-  // End pile pair and four mooring cleats.
-  for (const i of [2, sx - 4]) for (let j = 0; j < topRow - 1; j++) for (let di = 0; di < 2; di++) for (let dk = 0; dk < 2; dk++) put(i + di, j, sz - 3 + dk, j < waterRow + 1 ? VoxelMat.FoliageDeep : trim);
-  for (const [i, k] of [[1, 3], [sx - 3, 3], [1, sz - 5], [sx - 3, sz - 5]] as const) {
-    for (let j = topRow + 1; j <= topRow + 4; j++) {
-      put(i, j, k, j === topRow + 4 ? brass : iron);
-      put(i + 1, j, k, j === topRow + 4 ? brass : iron);
-      put(i, j, k + 1, j === topRow + 4 ? brass : iron);
-      put(i + 1, j, k + 1, j === topRow + 4 ? brass : iron);
+  return volume;
+}
+
+/** Planks, stringers, pile bents, tidal footings and mooring cleats on the 1/15 m lattice. */
+function eastFingerPier() {
+  const width = (FINGER.x1 - FINGER.x0) * FINE, depth = (FINGER.z1 - FINGER.z0) * FINE;
+  const deck = (FINGER.topY - FINGER.bottomY) * FINE;
+  const volume = new VoxelVolume(width, deck + 12, depth, 1 / FINE);
+  const brush = new Sculptor(volume);
+  const wood = VoxelMat.WoodTrim, iron = VoxelMat.MetalGunmetal;
+  brush.box(0, deck - 4, 0, width, deck, depth, (x, y, z) =>
+    y < deck - 2 || z % 4 === 0 || (x + Math.floor(z / 4) * 23) % 60 === 0 ? wood : VoxelMat.WoodPlank);
+  for (const x of [0, 38, 78, width - 5]) brush.box(x, deck - 10, 0, x + 5, deck - 4, depth, wood);
+  const tide = Math.ceil((-1.2 - FINGER.bottomY) * FINE);
+  for (const z of [18, 102, 186, 270, depth - 9]) {
+    brush.box(0, deck - 10, z, width, deck - 4, z + 6, wood);
+    for (const x of [6, width - 12]) {
+      brush.box(x, 0, z, x + 6, tide, z + 6, VoxelMat.FoliageDeep);
+      brush.box(x, tide, z, x + 6, deck - 10, z + 6, wood);
+      for (const y of [tide + 1, deck - 15]) brush.box(x - 1, y, z - 1, x + 7, y + 2, z + 7, iron);
     }
+  }
+  for (const x of [5, width - 9]) for (const z of [10, depth - 14]) {
+    brush.box(x, deck, z, x + 4, deck + 10, z + 4, iron);
+    brush.box(x, deck + 10, z - 3, x + 4, deck + 12, z + 7, VoxelMat.MetalBrass);
   }
   return volume;
 }

@@ -88,7 +88,6 @@ export class SharedVoxelField extends VoxelField {
     this.store.reset();
     this.structures.detached.fill(0);
     this.voxelsRemoved = 0;
-    this.voxelsStamped = 0;
   }
 
   get(ix: number, iy: number, iz: number): number {
@@ -137,6 +136,10 @@ export class SharedVoxelField extends VoxelField {
           this.store.clear(ix, iy, iz);
           dirty.add(chunkKeyOf(ix, iy, iz));
         }
+  }
+
+  override afterCollapse() {
+    this.store.settle();
   }
 
   afterCarve(op: VoxelCarveOp) {

@@ -9,9 +9,9 @@
  * - A failed member detaches as a Rapier rigid body carrying its voxels (`DynamicVoxelIslandDesc`).
  *   Members resting on it re-check their support; slabs that lose 60% of their supporting weight
  *   fall a few ticks later and lean toward the missing side, so collapses chain story by story.
- * - Settled islands become fixed rubble and are stamped back into the voxel field, so wreckage
- *   stays playable cover for the rest of the match.
+ * - Settled islands retain their pose and local cells for movement and subsequent cuts.
  */
+import { islandLocalPoint, partitionIsland } from './island_geometry.ts';
 import R from '@dimforge/rapier3d-compat';
 import {
   VOXEL_SIZE_M,
@@ -59,6 +59,9 @@ const INSTIGATOR_CREDIT_TICKS = 240;
 const FRESH_GRACE_TICKS = 12;
 const SETTLE_QUIET_TICKS = 45;
 const MAX_ACTIVE_ISLANDS = 220;
+const MAX_RESTING_ISLANDS = 48;
+const MAX_RESTING_BYTES = 16 * 1024 * 1024;
+const MIN_RESTING_CELLS = 18;
 const CONTACT_FORCE_THRESHOLD_N = 2.0e5;
 /** Slower contacts are resting or sliding debris, not impacts (m/s). */
 const MIN_IMPACT_SPEED = 3;
@@ -181,7 +184,8 @@ export interface VoxelIsland {
   quietTicks: number;
   settled: boolean;
   fresh: boolean;
-  stamped: Int32Array | null;
+  solidCount: number;
+  settledTick: number;
   position: Vec3;
   rotation: Quat;
   previousPosition: Vec3;
@@ -210,6 +214,7 @@ export type FractureEvent =
       tick: number;
     }
   | { kind: 'island_settled'; islandId: number; position: Vec3; rotation: Quat; tick: number }
+  | { kind: 'island_carved'; islandId: number; voxels: Uint8Array; tick: number }
   | { kind: 'island_removed'; islandId: number; tick: number }
   | { kind: 'rail_broken'; railIndex: number; trackIndex: number; segmentIndex: number; position: Vec3; tick: number }
   | { kind: 'collapse_cascade'; buildingId: number; story: number; position: Vec3; tick: number }
@@ -260,6 +265,7 @@ export class FractureSystem {
   private pendingChunks: PendingChunk[] = [];
   /** Cells that lost the cell beneath them (carves, falls) and still need a support search. */
   private supportSeeds: number[] = [];
+  private supportChanged = false;
   /** Chunks broken off by the support search (warned or immediate). */
   chunksReleased = 0;
   private supportScratch: SupportScratch | null = null;
@@ -503,6 +509,7 @@ export class FractureSystem {
         }
       }
     }
+    removedCount += this.carveIslands(op);
     this.field.voxelsRemoved += removedCount;
     this.exposedStudsTotal += studs;
 
@@ -570,6 +577,7 @@ export class FractureSystem {
         }
       }
     }
+    removedCount += this.carveIslands(op);
     this.field.voxelsRemoved += removedCount;
     let railBroken = false;
     const endStreet = streetElevationAt(end[0], end[2]);
@@ -818,47 +826,18 @@ export class FractureSystem {
             neighborSlot = (neighborSlot + 1) & SUPPORT_TABLE_MASK;
           }
           if (known >= 0 && known <= next) continue;
+          // Direct mapping bounds lookup cost even when an epoch spans thousands of edits.
+          // A collision evicts an entry, never a support edge.
+          const table = pristine ? pristineTable : nowTable;
+          const epoch = pristine ? pristineEpoch : nowStamp;
+          const slot = (Math.imul(neighbor, 0x9e3779b1) >>> 14) & BEARING_TABLE_MASK;
           let solid: boolean;
-          if (pristine) {
-            let slot = (Math.imul(neighbor, 0x9e3779b1) >>> 16) & BEARING_TABLE_MASK;
-            let cached = -1;
-            let probes = 0;
-            while (pristineTable.stamps[slot] === pristineEpoch) {
-              if (pristineTable.keys[slot] === neighbor) {
-                cached = pristineTable.values[slot];
-                break;
-              }
-              if (++probes === BEARING_TABLE_SIZE) break;
-              slot = (slot + 1) & BEARING_TABLE_MASK;
-            }
-            if (cached < 0) {
-              solid = bearing(generator.classify(nx, ny, nz));
-              if (pristineTable.stamps[slot] !== pristineEpoch) {
-                pristineTable.keys[slot] = neighbor;
-                pristineTable.values[slot] = solid ? 1 : 0;
-                pristineTable.stamps[slot] = pristineEpoch;
-              }
-            } else solid = cached === 1;
-          } else {
-            let slot = (Math.imul(neighbor, 0x9e3779b1) >>> 16) & BEARING_TABLE_MASK;
-            let cached = -1;
-            let probes = 0;
-            while (nowTable.stamps[slot] === nowStamp) {
-              if (nowTable.keys[slot] === neighbor) {
-                cached = nowTable.values[slot];
-                break;
-              }
-              if (++probes === BEARING_TABLE_SIZE) break;
-              slot = (slot + 1) & BEARING_TABLE_MASK;
-            }
-            if (cached < 0) {
-              solid = bearing(field.get(nx, ny, nz));
-              if (nowTable.stamps[slot] !== nowStamp) {
-                nowTable.keys[slot] = neighbor;
-                nowTable.values[slot] = solid ? 1 : 0;
-                nowTable.stamps[slot] = nowStamp;
-              }
-            } else solid = cached === 1;
+          if (table.stamps[slot] === epoch && table.keys[slot] === neighbor) solid = table.values[slot] === 1;
+          else {
+            solid = bearing(pristine ? generator.classify(nx, ny, nz) : field.get(nx, ny, nz));
+            table.keys[slot] = neighbor;
+            table.values[slot] = solid ? 1 : 0;
+            table.stamps[slot] = epoch;
           }
           if (!solid) continue;
           if (known < 0) {
@@ -901,6 +880,7 @@ export class FractureSystem {
       if (owner >= 0 && pristine === material) this.countRemoval(owner, y, touched);
     }
     if (found.length === 0) return null;
+    this.supportChanged = true;
     const lifted: number[] = [];
     for (let index = 0; index < found.length; index += 5) lifted.push(found[index], found[index + 1], found[index + 2]);
     this.seedAbove(lifted);
@@ -1099,7 +1079,7 @@ export class FractureSystem {
     );
     const islandId = this.nextIslandId++;
     const collider = this.world.createCollider(
-      R.ColliderDesc.cuboid(half[0] - 0.02, half[1] - 0.02, half[2] - 0.02)
+      R.ColliderDesc.cuboid(half[0], half[1], half[2])
         .setMass(mass)
         .setFriction(0.85)
         .setRestitution(0.05)
@@ -1129,7 +1109,7 @@ export class FractureSystem {
       desc,
       body,
       colliders: [collider],
-      shapes: [new R.Cuboid(half[0] - 0.02, half[1] - 0.02, half[2] - 0.02)],
+      shapes: [new R.Cuboid(half[0], half[1], half[2])],
       buildingId: -1,
       memberIds: [],
       originVoxel,
@@ -1137,7 +1117,8 @@ export class FractureSystem {
       quietTicks: 0,
       settled: false,
       fresh: false,
-      stamped: null,
+      solidCount: voxels.length,
+      settledTick: -1,
       position: [center[0], center[1], center[2]],
       rotation: [0, 0, 0, 1],
       previousPosition: [center[0], center[1], center[2]],
@@ -1199,6 +1180,7 @@ export class FractureSystem {
       }
     }
     if (found.length === 0) return null;
+    this.supportChanged = true;
     const lifted: number[] = [];
     for (let index = 0; index < found.length; index += 5) lifted.push(found[index], found[index + 1], found[index + 2]);
     this.seedAbove(lifted);
@@ -1207,12 +1189,11 @@ export class FractureSystem {
 
   /**
    * A dynamic island from gathered cells (`found` holds x, y, z, material, owner per cell; the
-   * cells are already cleared from the field). One box collider per owning member, tight to its
-   * cells; cells owned by no member share one box.
+   * cells are already cleared from the field). Only occupied runs become colliders.
    */
   private createIsland(found: number[], ids: number[], lean: Vec3, cause: FractureCause, kick: number): VoxelIsland | null {
     const generator = this.generator;
-    const bounds = new Map<number, number[]>();
+    let firstOwner = ids[0] ?? -1;
     let tx0 = Infinity,
       ty0 = Infinity,
       tz0 = Infinity,
@@ -1223,23 +1204,14 @@ export class FractureSystem {
       const x = found[index],
         y = found[index + 1],
         z = found[index + 2],
-        material = found[index + 3],
         owner = found[index + 4];
+      if (!ids.length && owner >= 0 && (firstOwner < 0 || owner < firstOwner)) firstOwner = owner;
       tx0 = Math.min(tx0, x);
       ty0 = Math.min(ty0, y);
       tz0 = Math.min(tz0, z);
       tx1 = Math.max(tx1, x + 1);
       ty1 = Math.max(ty1, y + 1);
       tz1 = Math.max(tz1, z + 1);
-      let b = bounds.get(owner);
-      if (!b) bounds.set(owner, (b = [x, y, z, x + 1, y + 1, z + 1, 0]));
-      b[0] = Math.min(b[0], x);
-      b[1] = Math.min(b[1], y);
-      b[2] = Math.min(b[2], z);
-      b[3] = Math.max(b[3], x + 1);
-      b[4] = Math.max(b[4], y + 1);
-      b[5] = Math.max(b[5], z + 1);
-      b[6] += MATERIAL_PROPERTIES[material].density * VOXEL_VOLUME_M3;
     }
     const dims: [number, number, number] = [tx1 - tx0, ty1 - ty0, tz1 - tz0];
     const voxels = new Uint8Array(dims[0] * dims[1] * dims[2]);
@@ -1275,46 +1247,6 @@ export class FractureSystem {
     const islandId = this.nextIslandId++;
     const colliders: R.Collider[] = [];
     const shapes: R.Cuboid[] = [];
-    const sortedOwners = [...bounds.keys()].sort((a, b) => a - b);
-    for (const owner of sortedOwners) {
-      const b = bounds.get(owner)!;
-      const member = owner >= 0 ? generator.members[owner] : undefined;
-      let hx = ((b[3] - b[0]) * VOXEL_SIZE_M) / 2 - 0.02,
-        hy = ((b[4] - b[1]) * VOXEL_SIZE_M) / 2 - 0.02,
-        hz = ((b[5] - b[2]) * VOXEL_SIZE_M) / 2 - 0.02;
-      let ox = voxelMinX(b[0]) + hx + 0.02 - center[0],
-        oy = voxelMinY(b[1]) + hy + 0.02 - center[1],
-        oz = voxelMinZ(b[2]) + hz + 0.02 - center[2];
-      if (member && member.group >= 0 && member.kind === 'wall') {
-        // Tapered pyramid faces: a thin plate at the face's mid-depth, clear of the corner ribs.
-        const alongX = hx < hz;
-        if (alongX) {
-          hz = Math.max(0.1, hz - 0.6);
-          hx = 0.25;
-        } else {
-          hx = Math.max(0.1, hx - 0.6);
-          hz = 0.25;
-        }
-      }
-      hx = Math.max(0.08, hx);
-      hy = Math.max(0.08, hy);
-      hz = Math.max(0.08, hz);
-      const collider = this.world.createCollider(
-        R.ColliderDesc.cuboid(hx, hy, hz)
-          .setTranslation(ox, oy, oz)
-          .setMass(Math.max(5, b[6]))
-          .setFriction(0.85)
-          .setRestitution(0.05)
-          .setCollisionGroups(FRESH_DEBRIS_GROUPS)
-          .setActiveEvents(R.ActiveEvents.CONTACT_FORCE_EVENTS)
-          .setContactForceEventThreshold(CONTACT_FORCE_THRESHOLD_N),
-        body
-      );
-      colliders.push(collider);
-      shapes.push(new R.Cuboid(hx, hy, hz));
-      this.registry.set(collider.handle, { type: 'island', islandId });
-    }
-    const firstOwner = ids.length > 0 ? ids[0] : (sortedOwners.find((owner) => owner >= 0) ?? -1);
     const buildingId = firstOwner >= 0 ? generator.members[firstOwner].buildingId : -1;
     const desc: DynamicVoxelIslandDesc = {
       islandId,
@@ -1339,7 +1271,8 @@ export class FractureSystem {
       quietTicks: 0,
       settled: false,
       fresh: true,
-      stamped: null,
+      solidCount: found.length / 5,
+      settledTick: -1,
       position: [center[0], center[1], center[2]],
       rotation: [0, 0, 0, 1],
       previousPosition: [center[0], center[1], center[2]],
@@ -1351,6 +1284,7 @@ export class FractureSystem {
       instigatorUntilTick: 0,
       pavingBlock: false,
     };
+    this.rebuildIslandColliders(island);
     this.islands.push(island);
     this.islandById.set(islandId, island);
     this.islandsDetached++;
@@ -1469,48 +1403,76 @@ export class FractureSystem {
     return id >= 0 && !this.generator.detached[id] ? id : -1;
   }
 
-  /** Re-activate a settled island (sling or vortex grabs rubble). Removes its stamped voxels. */
   reactivateIsland(island: VoxelIsland) {
     if (!island.settled) return;
-    if (island.stamped) {
-      for (let index = 0; index < island.stamped.length; index += 2) {
-        const linear = island.stamped[index];
-        const ix = linear % GRID_DIM_X;
-        const rest = (linear - ix) / GRID_DIM_X;
-        const iy = rest % GRID_DIM_Y;
-        const iz = (rest - iy) / GRID_DIM_Y;
-        if (this.field.get(ix, iy, iz) === island.stamped[index + 1]) this.field.set(ix, iy, iz, AIR);
-      }
-      this.field.voxelsStamped -= island.stamped.length / 2;
-      island.stamped = null;
-    }
     island.settled = false;
     island.quietTicks = 0;
     island.body.setBodyType(R.RigidBodyType.Dynamic, true);
   }
 
-  private stamp(island: VoxelIsland) {
-    const { dims, voxels } = island.desc;
-    const written: number[] = [];
-    const half: Vec3 = [(dims[0] * VOXEL_SIZE_M) / 2, (dims[1] * VOXEL_SIZE_M) / 2, (dims[2] * VOXEL_SIZE_M) / 2];
-    for (let z = 0; z < dims[2]; z++)
-      for (let y = 0; y < dims[1]; y++)
-        for (let x = 0; x < dims[0]; x++) {
-          const material = voxels[x + dims[0] * (y + dims[1] * z)];
-          if (material === AIR) continue;
-          const local: Vec3 = [(x + 0.5) * VOXEL_SIZE_M - half[0], (y + 0.5) * VOXEL_SIZE_M - half[1], (z + 0.5) * VOXEL_SIZE_M - half[2]];
-          const world = rotateVec3(island.rotation, local);
-          const ix = voxelIndexX(island.position[0] + world[0]),
-            iy = voxelIndexY(island.position[1] + world[1]),
-            iz = voxelIndexZ(island.position[2] + world[2]);
-          if (ix < 0 || iy < 0 || iz < 0 || ix >= GRID_DIM_X || iy >= GRID_DIM_Y || iz >= GRID_DIM_Z) continue;
-          if (this.field.get(ix, iy, iz) !== AIR) continue;
-          // Keep rubble above the street surface so it never seals a crater from below.
-          if (voxelCenterY(iy) < streetElevationAt(voxelCenterX(ix), voxelCenterZ(iz)) - this.craters.depthAt(voxelCenterX(ix), voxelCenterZ(iz))) continue;
-          if (this.field.set(ix, iy, iz, material) >= 0) written.push(ix + GRID_DIM_X * (iy + GRID_DIM_Y * iz), material);
-        }
-    island.stamped = Int32Array.from(written);
-    this.field.voxelsStamped += written.length / 2;
+  private rebuildIslandColliders(island: VoxelIsland) {
+    for (const collider of island.colliders) {
+      this.registry.delete(collider.handle);
+      this.world.removeCollider(collider, true);
+    }
+    island.colliders.length = island.shapes.length = 0;
+    partitionIsland(island.desc, (center, half, count) => {
+      const collider = this.world.createCollider(
+        R.ColliderDesc.cuboid(...half).setTranslation(...center)
+          .setMass(island.desc.massKg * count / island.solidCount)
+          .setFriction(0.85).setRestitution(0.05)
+          .setCollisionGroups(island.fresh ? FRESH_DEBRIS_GROUPS : DEBRIS_GROUPS)
+          .setActiveEvents(R.ActiveEvents.CONTACT_FORCE_EVENTS)
+          .setContactForceEventThreshold(CONTACT_FORCE_THRESHOLD_N),
+        island.body
+      );
+      this.registry.set(collider.handle, { type: 'island', islandId: island.islandId });
+      island.colliders.push(collider);
+      island.shapes.push(new R.Cuboid(...half));
+    });
+  }
+
+  /** Clip the operation to local voxel bounds, then apply the same falloff and material rules as the city. */
+  private carveIslands(op: VoxelCarveSphereOp | VoxelCarveBeamOp) {
+    let total = 0;
+    for (const island of [...this.islands]) {
+      const { dims, voxels, voxelSizeM: size } = island.desc;
+      const start = islandLocalPoint(island, op.kind === 'sphere' ? op.center : op.start);
+      const end = op.kind === 'sphere' ? start : islandLocalPoint(island, op.end);
+      const reach = op.radiusM * (op.kind === 'sphere' ? 1.32 : 1.08);
+      const low = start.map((a, i) => Math.max(0, Math.floor((Math.min(a, end[i]) - reach) / size + dims[i] / 2)));
+      const high = start.map((a, i) => Math.min(dims[i], Math.ceil((Math.max(a, end[i]) + reach) / size + dims[i] / 2)));
+      if (low.some((a, i) => a >= high[i])) continue;
+      const before = island.solidCount;
+      for (let z = low[2]; z < high[2]; z++) for (let y = low[1]; y < high[1]; y++) for (let x = low[0]; x < high[0]; x++) {
+        const index = x + dims[0] * (y + dims[1] * z);
+        const material = voxels[index];
+        if (!material) continue;
+        const local: Vec3 = [(x + 0.5 - dims[0] / 2) * size, (y + 0.5 - dims[1] / 2) * size, (z + 0.5 - dims[2] / 2) * size];
+        const { distance } = pointSegmentDistance(local, start, end);
+        if (distance > reach) continue;
+        const seed = op.kind === 'sphere' ? op.seed : 0x5eed;
+        const noise = hashUnit3(x + island.originVoxel[0], y + island.originVoxel[1], z + island.originVoxel[2], seed);
+        const resistance = Math.min(STRUCTURAL_RESISTANCE_CAP, MATERIAL_PROPERTIES[material].strength);
+        if (op.kind === 'sphere') {
+          const radius = op.radiusM * (0.78 + 0.34 * noise);
+          if (isGlass(material) ? distance >= 1.3 * radius :
+              distance >= radius || op.strength * (1 - 0.65 * (distance / radius) ** 2) < resistance) continue;
+        } else if (distance > op.radiusM * (0.94 + 0.12 * noise) || op.strength < resistance * 0.5) continue;
+        voxels[index] = AIR;
+        island.solidCount--;
+        island.desc.massKg -= MATERIAL_PROPERTIES[material].density * VOXEL_VOLUME_M3;
+      }
+      if (before === island.solidCount) continue;
+      total += before - island.solidCount;
+      if (!island.solidCount) this.removeIsland(island);
+      else {
+        this.rebuildIslandColliders(island);
+        this.emit({ kind: 'island_carved', islandId: island.islandId, voxels, tick: this.tick });
+      }
+    }
+    if (total) this.world.updateSceneQueries();
+    return total;
   }
 
   private settle(island: VoxelIsland) {
@@ -1522,7 +1484,8 @@ export class FractureSystem {
       island.fresh = false;
       for (const collider of island.colliders) collider.setCollisionGroups(DEBRIS_GROUPS);
     }
-    this.stamp(island);
+    island.settledTick = this.tick;
+    island.linearVelocity = [0, 0, 0];
     this.emit({ kind: 'island_settled', islandId: island.islandId, position: island.position, rotation: island.rotation, tick: this.tick });
   }
 
@@ -1561,6 +1524,7 @@ export class FractureSystem {
             if (!material || material === VoxelMat.WaterBay) continue;
             if ('lowerDeckCell' in this.field && typeof this.field.lowerDeckCell === 'function') {
               this.field.lowerDeckCell(x, y, z, delta, material);
+              this.supportChanged = true;
             } else {
               this.field.set(x, y, z, AIR);
               this.field.set(x, y - delta, z, material);
@@ -1621,6 +1585,10 @@ export class FractureSystem {
     }
     // Whatever just fell may have carried the support of what stood on it.
     if (this.supportSeeds.length > 0) this.releaseUnsupported(this.lastFallSource(), 'collapse', -1);
+    if (this.supportChanged) {
+      this.field.afterCollapse();
+      this.supportChanged = false;
+    }
     let active = 0;
     for (let index = this.islands.length - 1; index >= 0; index--) {
       const island = this.islands[index];
@@ -1680,7 +1648,19 @@ export class FractureSystem {
     const limit = this.islandLimit;
     if (active > limit) {
       const movers = this.islands.filter((island) => !island.settled).sort((a, b) => a.createdTick - b.createdTick || a.islandId - b.islandId);
-      for (let index = 0; index < active - limit; index++) this.settle(movers[index]);
+      // Capacity pressure must never freeze flying pieces in mid-air.
+      movers.sort((a, b) => Number(a.solidCount >= MIN_RESTING_CELLS) - Number(b.solidCount >= MIN_RESTING_CELLS));
+      for (let index = 0; index < active - limit; index++) this.removeIsland(movers[index]);
+    }
+    const resting = this.islands.filter((island) => island.settled);
+    let bytes = resting.reduce((sum, island) => sum + island.desc.voxels.byteLength, 0);
+    if (resting.length > MAX_RESTING_ISLANDS || bytes > MAX_RESTING_BYTES) {
+      resting.sort((a, b) => Number(a.solidCount >= MIN_RESTING_CELLS) - Number(b.solidCount >= MIN_RESTING_CELLS)
+        || a.settledTick - b.settledTick || a.islandId - b.islandId);
+      for (let i = 0; resting.length - i > MAX_RESTING_ISLANDS || bytes > MAX_RESTING_BYTES; i++) {
+        bytes -= resting[i].desc.voxels.byteLength;
+        this.removeIsland(resting[i]);
+      }
     }
     return invalid;
   }
@@ -1715,7 +1695,6 @@ export class FractureSystem {
 
   hashInto(hasher: StateHasher) {
     hasher.addInteger(this.field.voxelsRemoved);
-    hasher.addInteger(this.field.voxelsStamped);
     hasher.addInteger(this.field.materializedChunkCount);
     hasher.addNumber(this.craters.checksum);
     hasher.addInteger(this.railSegmentsBroken);
@@ -1729,6 +1708,7 @@ export class FractureSystem {
       hasher.addVec3(island.position);
       hasher.addVec3(island.rotation);
       hasher.addBoolean(island.settled);
+      hasher.addInteger(island.solidCount);
     }
   }
 }

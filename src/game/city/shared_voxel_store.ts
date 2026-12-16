@@ -321,9 +321,9 @@ export class SharedVoxelStore {
     const volume = detail.volume;
     const origin = detail.origin;
     return (
-      layout.sx === volume.sx &&
+      layout.sx === ((detail.quarterTurns ?? 0) % 2 ? volume.sz : volume.sx) &&
       layout.sy === volume.sy &&
-      layout.sz === volume.sz &&
+      layout.sz === ((detail.quarterTurns ?? 0) % 2 ? volume.sx : volume.sz) &&
       layout.size === volume.voxelSizeM &&
       layout.turns === (detail.quarterTurns ?? 0) &&
       layout.originX === origin[0] &&

@@ -38,9 +38,9 @@ export function detailBlocks(detail: ArchitecturalDetail): DetailBlockGrid {
   let grid = detailBlockGrids.get(detail);
   if (!grid) {
     const [sx, sy, sz] = placementOf(detail).dims;
-    const nx = (sx + 7) >> BLOCK_SHIFT,
-      ny = (sy + 7) >> BLOCK_SHIFT,
-      nz = (sz + 7) >> BLOCK_SHIFT;
+    const nx = (sx + 3) >> BLOCK_SHIFT,
+      ny = (sy + 3) >> BLOCK_SHIFT,
+      nz = (sz + 3) >> BLOCK_SHIFT;
     grid = { nx, ny, nz, cells: new Uint8Array(nx * ny * nz), primed: false };
     detailBlockGrids.set(detail, grid);
   }
@@ -598,7 +598,7 @@ function readAnchors(world: VoxelWorld, { base, dims }: SupportState): Uint8Arra
     planeStride = sx * sy;
   for (let k = 0; k < dz; k++)
     for (let j = 0; j < dy; j++) {
-      let at = (1 + sx) + rowStride * j + planeStride * k;
+      let at = 1 + rowStride * (j + 1) + planeStride * (k + 1);
       for (let i = 0; i < dx; i++, at++, n++) {
         if (solid[at] || solid[at - planeStride] || solid[at - 1] || solid[at + 1] || solid[at - rowStride] || solid[at + rowStride] || solid[at + planeStride]) anchors[n] = 1;
       }
@@ -826,7 +826,7 @@ function supportSeeds(world: VoxelWorld, detail: ArchitecturalDetail, edit: Cell
         for (let k = z0; k <= z1; k++) {
           const lk = k - wz0;
           for (let j = y0; j <= y1; j++) {
-            let at = (1 + sx) + sx * (j - wy0) + plane * lk;
+            let at = 1 + sx * (j - wy0) + plane * lk;
             for (let i = x0; i <= x1; i++, at++) {
               const next = solid[at] || solid[at - plane] || solid[at - 1] || solid[at + 1] || solid[at - sx] || solid[at + sx] || solid[at + plane] ? 1 : 0;
               const n = i - bx + dx * (j - by + dy * (k - bz));

@@ -612,11 +612,9 @@ export class RumbleV4Renderer {
     const center: Vec3 = op.kind === 'sphere' ? op.center : scale(add(op.start, op.end), 0.5);
     const radius = op.radiusM;
     const energy = effects.debrisEnergy ?? 9;
-    const distance = Math.hypot(...sub(center, this.camPos));
-    const fraction = Math.min(1, 20 / Math.max(1, distance));
     // Keep a small part of the pool available for short-lived hot fragments
     // even when a sequence of structural edits has filled the rubble budget.
-    const spawnLimit = Math.min(Math.floor(0.82 * this.settings.debris), this.debris.length + Math.max(24, Math.round(this.settings.debris * 0.25 * fraction * fraction)));
+    const spawnLimit = Math.min(Math.floor(0.82 * this.settings.debris), this.debris.length + Math.max(24, Math.round(this.settings.debris * 0.25)));
     const random = mulberry32(((op as VoxelCarveSphereOp).seed ?? 7) * 7919 + this.frameIndex);
     const spawn = (sample: RemovedVoxelSample, cellM: number) => {
       if (this.debris.length >= spawnLimit) return;
@@ -1127,9 +1125,8 @@ export class RumbleV4Renderer {
     const age = options.frozenAge01 ?? 0;
     if (intensity <= 0.12 || age > 0.55) return;
     const random = mulberry32(Math.imul(options.seed ?? this.explosions.length, 16567));
-    const distance = Math.max(1, Math.hypot(...sub(center, this.camPos)));
     const capacity = this.settings.debris - this.debris.length;
-    const count = Math.min(capacity, Math.floor(Math.min(145, 13 * radiusM * radiusM) * Math.min(1, 26 / distance)));
+    const count = Math.min(capacity, Math.floor(Math.min(145, 13 * radiusM * radiusM)));
     for (let i = 0; i < count; i++) {
       const azimuth = random() * 2 * Math.PI;
       const vertical = random() * 1.5 - 0.52;

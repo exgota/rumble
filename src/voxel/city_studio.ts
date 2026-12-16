@@ -50,8 +50,8 @@ import {
 import type { VoxelVolume } from './sculpt';
 
 /** Draw distance of fine interiors: rooms are drawn only when the camera is near. */
-const INTERIOR_CULL_M = 48;
-const LIBRARY_CULL_M = 45;
+const INTERIOR_CULL_M = 40;
+const LIBRARY_CULL_M = 40;
 const BASEMENT_CULL_M = 32;
 
 interface Placement {
@@ -356,14 +356,14 @@ export function studio(b: CityBuilder, lot: Parcel) {
   // Switchback stairs between every floor up to the roof, along the east side of the court.
   switchbackStairs(b, 109.6, lot.base, 136, { finish: 'timber', reverse: false, storeys: STUDIO_STOREYS, upperGuards: true }, INTERIOR_CULL_M);
   // Glazed ridge rooflight round the open middle of the light court, and a planted terrace (fine).
-  place(b, 'interior', 87.8, 17.2, 130.8, studioRooflightTemplate(), { cullDistanceM: 44 });
+  place(b, 'interior', 87.8, 17.2, 130.8, studioRooflightTemplate(), { cullDistanceM: 360 });
   // Terrace planters: stone boxes in 20 cm voxels, every planted bed in one fine volume.
   const beds: [number, number, number, number][] = [];
   for (const edge of [124, 153]) for (const a of [80, 91, 102]) beds.push([a, edge, 9, 1.4]);
   for (const side of [80, 110]) for (const c of [127, 138]) beds.push([side, c, 1.6, 8]);
   for (const [a, c, width, depth] of beds) b.box(a, 17.2, c, a + width, 17.8, c + depth, stone);
   const relative = beds.map(([a, c, width, depth]) => [a - 80, c - 124, width, depth] as const);
-  place(b, 'interior', 80, 17.8, 124, studioTerracePlantingTemplate(31.6, 30.4, relative, 7), { cullDistanceM: 34 });
+  place(b, 'interior', 80, 17.8, 124, studioTerracePlantingTemplate(31.6, 30.4, relative, 7), { cullDistanceM: 360 });
   for (const a of [83, 88, 98, 104]) table(b, a, 17.2, 128, 2);
 }
 

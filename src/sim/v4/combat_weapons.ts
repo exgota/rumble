@@ -8,6 +8,7 @@
  * Everything runs inside the fixed 60 Hz tick and iterates entities in a stable order, so the
  * combat state is part of the deterministic replay hash.
  */
+import { islandCell } from './island_geometry.ts';
 import R from '@dimforge/rapier3d-compat';
 import {
   VOXEL_SIZE_M,
@@ -101,7 +102,7 @@ export const WEAPON_TUNING = {
     /** Grounded direct hit: heavy damage and launch, but not a KO against 140 effective HP. */
     directDamage: 115,
     directKnockback: 14,
-    lifetimeSec: 4,
+    lifetimeSec: 8,
     reloadShellSec: 0.65,
   },
   /** Seconds continuously clear of ground, walls and mantles before a direct hit is an airshot KO. */
@@ -423,6 +424,7 @@ export class CombatSystem {
   private readonly boostedBodies = new Set<string>();
   /** Carbine rounds taken by a tough 20 cm cell that still stands, keyed by cell. */
   private readonly chipHits = new Map<number, number>();
+  private readonly islandChips = new WeakMap<VoxelIsland, Map<number, number>>();
   /** Rounds and cutter pulses taken by each vehicle still on the road or rails, keyed by `thrownKey`. */
   private readonly vehicleDamage = new Map<string, number>();
   private nextId = 1;
@@ -1142,6 +1144,7 @@ export class CombatSystem {
     } else if (hit.type === 'body') {
       const ref = this.bodyRef(hit.owner);
       if (ref && (ref.kind === 'cybercab' || ref.kind === 'cable_car')) this.strikeVehicle(ref, hit.point, shot, 'bullet', player.index);
+      else if (ref?.island) this.chipVoxel(player.index, hit, shot, ref.island);
       else if (ref && ref.kind === 'dummy') this.pushBody(ref, scaleVec3(shot, 3), player.index, 'impact');
       else if (ref && ref.body.bodyType() === R.RigidBodyType.Dynamic) ref.body.applyImpulseAtPoint({ x: shot[0] * 60, y: shot[1] * 60, z: shot[2] * 60 }, { x: hit.point[0], y: hit.point[1], z: hit.point[2] }, true);
     } else if (hit.type === 'voxel') this.chipVoxel(player.index, hit, shot);
@@ -1154,26 +1157,38 @@ export class CombatSystem {
    * the impact chip away on every round. Metal only sparks. A burst walks through a wall one cell
    * at a time, so half a magazine opens a hole to see and shoot through.
    */
-  private chipVoxel(owner: number, hit: WorldRayHit, direction: Vec3) {
+  private chipVoxel(owner: number, hit: WorldRayHit, direction: Vec3, island?: VoxelIsland) {
     const host = this.host;
     const t = WEAPON_TUNING.carbine;
     const inside = addScaledVec3(hit.point, direction, 0.05);
     const ix = voxelIndexX(inside[0]),
       iy = voxelIndexY(inside[1]),
       iz = voxelIndexZ(inside[2]);
-    const material = host.field.get(ix, iy, iz) || hit.material;
+    const cell = island ? islandCell(island, addScaledVec3(hit.point, hit.normal, -0.001)) : -1;
+    if (island && cell < 0) return;
+    const material = island ? island.desc.voxels[cell] : host.field.get(ix, iy, iz) || hit.material;
     const strength = MATERIAL_PROPERTIES[material]?.strength ?? 1;
     const needed = strength <= t.softStrength ? 1 : strength <= t.toughStrength ? 2 : 0;
-    const key = ix + 4096 * (iy + 4096 * iz);
-    const count = (this.chipHits.get(key) ?? 0) + 1;
+    const key = island ? cell : ix + 4096 * (iy + 4096 * iz);
+    const chips = island ? this.islandChips.get(island) ?? new Map<number, number>() : this.chipHits;
+    if (island) this.islandChips.set(island, chips);
+    const count = (chips.get(key) ?? 0) + 1;
     const seed = (host.tick * 31 + owner * 7 + count) | 0;
     let removed = 0;
     if (needed > 0 && count >= needed) {
-      this.chipHits.delete(key);
-      const center: Vec3 = [voxelCenterX(ix), voxelCenterY(iy), voxelCenterZ(iz)];
+      chips.delete(key);
+      let center: Vec3 = [voxelCenterX(ix), voxelCenterY(iy), voxelCenterZ(iz)];
+      if (island) {
+        const { dims: [width, height, depth], voxelSizeM } = island.desc;
+        center = addVec3(island.position, rotateVec3(island.rotation, [
+          (cell % width + 0.5 - width / 2) * voxelSizeM,
+          (Math.floor(cell / width) % height + 0.5 - height / 2) * voxelSizeM,
+          (Math.floor(cell / (width * height)) + 0.5 - depth / 2) * voxelSizeM,
+        ]));
+      }
       removed = host.fracture.carveSphere({ kind: 'sphere', center, radiusM: t.holeRadiusM, strength: Math.max(3, strength + 1), seed, exposeStuds: false, scorchRadiusM: t.holeRadiusM * 1.6 }, 'carbine', owner).voxelsRemoved;
     } else {
-      if (needed > 0) this.chipHits.set(key, count);
+      if (needed > 0) chips.set(key, count);
       // Below the cell's strength: the 20 cm cell stays, fine cells chip and the face is pocked.
       const pock = needed > 0 ? Math.max(1.5, strength * 0.75) : 1.2;
       removed = host.fracture.carveSphere({ kind: 'sphere', center: addScaledVec3(hit.point, direction, 0.02), radiusM: t.chipRadiusM, strength: pock, seed, exposeStuds: false, scorchRadiusM: t.chipRadiusM * 1.5 }, 'carbine', owner).voxelsRemoved;
@@ -1253,19 +1268,19 @@ export class CombatSystem {
       if (host.isEnemy(player.index, hit.playerIndex)) host.damagePlayer(hit.playerIndex, t.damage, player.index, 'ELIMINATION', eye);
       return;
     }
-    if (hit.type === 'body') {
+    if (hit.type === 'body' && hit.owner?.type !== 'island') {
       const ref = this.bodyRef(hit.owner);
       if (ref && (ref.kind === 'cybercab' || ref.kind === 'cable_car')) this.strikeVehicle(ref, hit.point, beam, 'cutter', player.index);
       return;
     }
-    if (hit.type !== 'voxel' && hit.type !== 'ground') return;
+    if (hit.type !== 'voxel' && hit.type !== 'ground' && hit.owner?.type !== 'island') return;
     let removed = 0;
     const cut = (point: Vec3) => {
       const start = addScaledVec3(point, beam, -0.1);
       const finish = addScaledVec3(point, beam, t.depthM);
       removed += host.fracture.carveBeam({ kind: 'beam', start, end: finish, radiusM: t.cutRadius, strength: t.strength }, 'cutter', player.index).voxelsRemoved;
     };
-    if (previous && hit.type === 'voxel' && dotVec3(previous.normal, hit.normal) > 0.9) {
+    if (previous && (hit.type === 'voxel' || hit.owner?.type === 'island') && dotVec3(previous.normal, hit.normal) > 0.9) {
       const gap = distanceVec3(previous.point, hit.point);
       if (gap > t.sweepStepM && gap <= t.sweepMaxM) {
         const steps = Math.min(8, Math.ceil(gap / t.sweepStepM));
@@ -1804,17 +1819,6 @@ export class CombatSystem {
       if (ref?.kind === 'island' && ref.mass <= t.maxLiftMassKg) target = { type: 'island', islandId: ref.island!.islandId };
       else if (ref?.kind === 'cybercab') target = { type: 'cybercab', cabId: ref.cab!.id };
       else if (ref?.kind === 'dummy') target = { type: 'dummy', dummyIndex: ref.dummy!.index };
-    } else {
-      // Rubble stamped into the field is still a prop: take the one nearest the hit.
-      let nearestDistance = 2.5;
-      for (const island of host.fracture.islands) {
-        if (!island.settled || island.desc.massKg > t.maxLiftMassKg) continue;
-        const distance = distanceVec3(island.position, hit.point);
-        if (distance < nearestDistance) {
-          target = { type: 'island', islandId: island.islandId };
-          nearestDistance = distance;
-        }
-      }
     }
     if (target) {
       const propClass = this.propClassFor(this.targetBody(target)!);
@@ -1984,14 +1988,15 @@ export class CombatSystem {
   }
 
   /** A grapple hook on a vehicle or loose prop rides along with it. */
-  grappleFollow(collider: R.Collider, point: Vec3): (() => Vec3 | null) | null {
+  grappleFollow(collider: R.Collider, point: Vec3, normal: Vec3): (() => Vec3 | null) | null {
     const owner = this.host.registry.get(collider.handle);
     if (!owner || owner.type === 'ground' || owner.type === 'member') return null;
     const ref = this.bodyRef(owner);
     if (!ref) return null;
     const local = this.toLocal(ref.body, point);
     const body = ref.body;
-    return () => (body.isValid() ? this.toWorld(body, local) : null);
+    const cell = ref.island ? islandCell(ref.island, addScaledVec3(point, normal, -0.001)) : -1;
+    return () => (body.isValid() && (!ref.island || ref.island.desc.voxels[cell]) ? this.toWorld(body, local) : null);
   }
 
   /** A member that ripped out became an island: re-anchor the cable to it. */

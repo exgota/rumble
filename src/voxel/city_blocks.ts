@@ -22,7 +22,7 @@ import {
   warm,
 } from './city_construction';
 import { lounge, rug, table } from './city_furniture';
-import { ENTRY_FLIGHT_DEPTH_M, entryFlight, fineStairs, gateCourtFurniture, gateWindowLattices, industrialInterior, industrialStair } from './fine_bell_waterfront';
+import { ENTRY_FLIGHT_DEPTH_M, entryFlight, fineStairs, gateCourtFurniture, gateWindowLattices, industrialRoof, industrialInterior, industrialStair } from './fine_bell_waterfront';
 import { snap, street, type Parcel } from './city_survey';
 import {
   COMMERCIAL_BULKHEAD,
@@ -264,13 +264,7 @@ export function block(b: CityBuilder, lot: Parcel) {
         }
     }
   }
-  if (purpose === 'fish' || purpose === 'sail') {
-    // Closed mint deck under raised standing-seam battens: no open gaps between slats.
-    for (let line = x; line < east; line += 1.6) b.box(line, roof, z, Math.min(east, line + 1.6), roof + 0.2, south, mint);
-    for (let line = x; line < east - 0.01; line += 1.6) b.box(line, roof + 0.2, z, Math.min(east, line + 0.2), roof + 0.4, south, mint);
-    // The seams stop around the roof stair house.
-    if (deep) b.box(x + 0.4, roof, z + 0.4, x + 4.6, roof + 0.4, z + 8, air);
-  }
+  if (purpose === 'fish' || purpose === 'sail') industrialRoof(b, lot, deep);
   if (fine) {
     // The flight from the top storey arrives in an enclosed bulkhead with a door onto the roof,
     // beside a brick chimney stack; their mouldings, casings, corbels and pots are fine (`commercialRoof`).

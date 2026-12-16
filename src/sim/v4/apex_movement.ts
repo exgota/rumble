@@ -155,6 +155,8 @@ export interface AnchorRayHit extends SolidRayHit {
 
 /** What the movement controller needs from the world. */
 export interface MovementEnvironment {
+  islandContact?(x: number, y: number, z: number, height: number): { depth: number; normal: Vec3 } | null;
+  islandSupport?(x: number, y: number, z: number, drop: number): number;
   isSolidVoxel(ix: number, iy: number, iz: number): boolean;
   /** Street surface including craters (bay floor beyond the seawall). */
   groundHeightAt(x: number, z: number): number;
@@ -417,7 +419,8 @@ export function boxOverlapsSolid(
 }
 
 function overlapsAt(env: MovementEnvironment, mover: ApexMover, x: number, y: number, z: number, height = bodyHeight(mover)) {
-  return boxOverlapsSolid(env, x - T.halfWidth, y, z - T.halfWidth, x + T.halfWidth, y + height, z + T.halfWidth);
+  return boxOverlapsSolid(env, x - T.halfWidth, y, z - T.halfWidth, x + T.halfWidth, y + height, z + T.halfWidth)
+    || !!env.islandContact?.(x, y, z, height);
 }
 
 /** Highest solid voxel top within `maxDrop` below the feet, or -Infinity. */
@@ -426,14 +429,15 @@ function voxelSupportTop(env: MovementEnvironment, x: number, y: number, z: numb
     x1 = indexX(x + T.halfWidth - EPS);
   const z0 = indexZ(z - T.halfWidth + EPS),
     z1 = indexZ(z + T.halfWidth - EPS);
+  const island = env.islandSupport?.(x, y, z, maxDrop) ?? -Infinity;
   const top = indexY(y + 0.02);
   const bottom = indexY(y - maxDrop);
   for (let iy = top; iy >= bottom; iy--) {
     const surface = MIN_Y + (iy + 1) * VOXEL_SIZE_M;
     if (surface > y + 0.021) continue;
-    for (let iz = z0; iz <= z1; iz++) for (let ix = x0; ix <= x1; ix++) if (env.isSolidVoxel(ix, iy, iz)) return surface;
+    for (let iz = z0; iz <= z1; iz++) for (let ix = x0; ix <= x1; ix++) if (env.isSolidVoxel(ix, iy, iz)) return Math.max(surface, island);
   }
-  return -Infinity;
+  return island;
 }
 
 function supportHeight(env: MovementEnvironment, mover: ApexMover, maxDrop: number) {
@@ -532,7 +536,23 @@ export function stepApexMovement(mover: ApexMover, input: MovementInput, env: Mo
 
 function resolvePenetration(mover: ApexMover, env: MovementEnvironment, report: MovementReport) {
   const [x, y, z] = mover.position;
-  if (!overlapsAt(env, mover, x, y, z)) return;
+  // Moving material can enter the capsule between ticks. Project along its actual contact
+  // normal. Searching straight up through a toppled wall can teleport a player onto its roof.
+  const height = bodyHeight(mover);
+  const clearStatic = (p: Vec3) => !boxOverlapsSolid(env, p[0] - T.halfWidth, p[1], p[2] - T.halfWidth,
+    p[0] + T.halfWidth, p[1] + height, p[2] + T.halfWidth);
+  if (clearStatic(mover.position)) {
+    for (let pass = 0, remaining = T.stepHeight; pass < 4 && remaining > EPS; pass++) {
+      const contact = env.islandContact?.(...mover.position, height);
+      if (!contact) return;
+      const distance = Math.min(remaining, contact.depth + 0.001);
+      const next = addScaledVec3(mover.position, contact.normal, distance);
+      if (!clearStatic(next) || next[1] < env.groundHeightAt(next[0], next[2])) break;
+      mover.position = next;
+      remaining -= distance;
+    }
+    return;
+  }
   for (let lift = 0.2; lift <= 2.4; lift += 0.2) {
     if (!overlapsAt(env, mover, x, y + lift, z)) {
       mover.position[1] = y + lift + EPS;
@@ -960,7 +980,7 @@ function tryMantle(mover: ApexMover, env: MovementEnvironment, report: MovementR
   const probeX = x + forward[0] * (T.halfWidth + 0.15),
     probeZ = z + forward[2] * (T.halfWidth + 0.15);
   // Ledge top: terrain wall (seawall, crater rim) or the top of a solid voxel run.
-  let ledge = -Infinity;
+  let ledge = env.islandSupport?.(probeX, y + T.mantleMaxHeight, probeZ, T.mantleMaxHeight) ?? -Infinity;
   const terrain = env.groundHeightAt(probeX, probeZ);
   if (terrain - y >= T.mantleMinHeight && terrain - y <= T.mantleMaxHeight) ledge = terrain;
   const ix = indexX(probeX),
@@ -1302,6 +1322,13 @@ function sweepHorizontal(mover: ApexMover, env: MovementEnvironment, axis: 0 | 2
     }
     if (overlapsAt(env, mover, x, y, z)) {
       if (allowStep) {
+        const surface = env.islandSupport?.(x, y + T.stepHeight, z, T.stepHeight) ?? -Infinity;
+        if (surface > y && surface <= y + T.stepHeight && !overlapsAt(env, mover, x, surface + EPS, z) &&
+            !overlapsAt(env, mover, axis === 0 ? previous : x, surface + EPS, axis === 2 ? previous : z)) {
+          mover.position[1] = surface + EPS;
+          remaining -= step;
+          continue;
+        }
         let stepped = false;
         for (let lift = 0.2; lift <= T.stepHeight + 1e-6; lift += 0.2) {
           if (!overlapsAt(env, mover, x, y + lift, z) && !overlapsAt(env, mover, mover.position[0] - (axis === 0 ? step * sign : 0), y + lift, mover.position[2] - (axis === 2 ? step * sign : 0))) {
@@ -1314,6 +1341,10 @@ function sweepHorizontal(mover: ApexMover, env: MovementEnvironment, axis: 0 | 2
           remaining -= step;
           continue;
         }
+      }
+      if (env.islandContact?.(x, y, z, bodyHeight(mover))) {
+        mover.position[axis] = previous;
+        return { blocked: true, terrain: false };
       }
       // Snap flush against the voxel face.
       const half = T.halfWidth;
@@ -1345,6 +1376,17 @@ function sweepVertical(mover: ApexMover, env: MovementEnvironment, delta: number
     const previous = mover.position[1];
     mover.position[1] = previous + step * sign;
     if (overlapsAt(env, mover, mover.position[0], mover.position[1], mover.position[2], height)) {
+      if (env.islandContact?.(mover.position[0], mover.position[1], mover.position[2], height)) {
+        // The hit is not on the street lattice. Bracket the last clear capsule position.
+        let clear = previous, blocked = mover.position[1];
+        for (let i = 0; i < 12; i++) {
+          const middle = (clear + blocked) / 2;
+          if (overlapsAt(env, mover, mover.position[0], middle, mover.position[2], height)) blocked = middle;
+          else clear = middle;
+        }
+        mover.position[1] = clear;
+        return true;
+      }
       if (sign < 0) {
         const index = Math.floor((mover.position[1] - MIN_Y) / VOXEL_SIZE_M);
         mover.position[1] = MIN_Y + (index + 1) * VOXEL_SIZE_M + EPS;

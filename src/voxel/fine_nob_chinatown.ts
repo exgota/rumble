@@ -58,14 +58,14 @@ export const cells = (metres: number): number => Math.round(metres * FINE_CELLS_
 
 /** Camera distances beyond which the renderer drops a kind of template; the 20 cm structure stays. */
 // Glass is opaque to the renderer, so an interior shows only through an open door: draw it near.
-export const CULL_INTERIOR_M = 12;
-export const CULL_FACADE_M = 46;
-export const CULL_CHINATOWN_STREET_M = 36;
-export const CULL_ALLEY_FACE_M = 34;
-/** A fire escape is open ironwork in a deep box; it draws only within an alley's length. */
-export const CULL_FIRE_ESCAPE_M = 24;
-export const CULL_LANTERN_M = 40;
-export const CULL_ROOFTOP_M = 90;
+export const CULL_INTERIOR_M = 24;
+export const CULL_FACADE_M = 360;
+export const CULL_CHINATOWN_STREET_M = 360;
+export const CULL_ALLEY_FACE_M = 360;
+/** Fire escapes are part of the exterior silhouette. */
+export const CULL_FIRE_ESCAPE_M = 360;
+export const CULL_LANTERN_M = 360;
+export const CULL_ROOFTOP_M = 360;
 
 // ------------------------------------------------------------------------------------ placement
 
@@ -1903,9 +1903,9 @@ export const GATE_ROOFS: readonly RoofRectangle[] = [
 export const GATE_EAVE_M = 0.8;
 const GATE_ROOF_FOOT = 11.8;
 /** Cull distance of the Lantern Gate's roofs and arcades. */
-export const CULL_GATE_M = 50;
+export const CULL_GATE_M = 360;
 /** The court colonnade is enclosed by the halls and is seen only from the court or over a roof. */
-export const CULL_COURT_M = 24;
+export const CULL_COURT_M = 360;
 const GATE_ROOF_TOP = 16.8;
 
 /**
@@ -2326,7 +2326,7 @@ export const COMMERCIAL_CHIMNEY_CORE = [-2, -1.6, 1.6, 2] as const;
 /** Shop interiors show through open doors and from the street through shopfront doors. */
 export const CULL_SHOP_INTERIOR_M = 28;
 /** Rooftop stacks and bulkheads on the commercial blocks. */
-export const CULL_COMMERCIAL_ROOF_M = 60;
+export const CULL_COMMERCIAL_ROOF_M = 360;
 
 /** The chimney stack and, on a deep lot, the stair bulkhead of a commercial roof: two shared templates. */
 export function commercialRoof(b: CityBuilder, lot: CommercialLot, deep: boolean): void {
@@ -2351,6 +2351,22 @@ function drawCommercialBulkhead(c: FineCarver): void {
   const N = (metres: number) => cells(metres - B.north + 0.4);
   const x0 = W(B.west), x1 = W(B.east), z0 = N(B.north), z1 = N(B.south);
   const top = cells(B.height);
+  // Weatherboards and a louvered vent cover the exposed masonry between the corner boards.
+  const openingStart = N(B.doorNorth), openingEnd = N(B.doorSouth);
+  for (let y = 0; y < top - 1; y++) {
+    const board = y < 2 ? stone : y % 3 === 2 ? trim : cream;
+    for (let x = x0; x < x1; x++) {
+      c.set(x, y, z0 - 1, board);
+      c.set(x, y, z1, board);
+      const offset = Math.abs(2 * x + 1 - x0 - x1);
+      if (offset <= 19 && y >= 13 && y <= 28)
+        c.set(x, y, z1 + 1, offset === 19 || y === 13 || y === 28 ? trim : y % 2 ? walnut : black);
+    }
+    for (let z = z0; z < z1; z++) {
+      c.set(x0 - 1, y, z, board);
+      if (z < openingStart || z >= openingEnd || y >= cells(B.doorHeight)) c.set(x1, y, z, board);
+    }
+  }
   c.box(x0 - 3, top + 3, z0 - 3, x1 + 3, top + 4, z1 + 3, tile);
   for (let y = top - 1; y < top + 4; y++)
     for (let z = z0 - 4; z < z1 + 4; z++)
@@ -2367,9 +2383,8 @@ function drawCommercialBulkhead(c: FineCarver): void {
     for (let y = 0; y < top - 4; y++)
       for (const [dx, dz] of [[cx === x0 ? -1 : 1, 0], [cx === x0 ? -1 : 1, cz === z0 ? -1 : 1], [0, cz === z0 ? -1 : 1]]) {
         c.set(cx + dx, y, cz + dz, trim);
-        c.set(cx + dx - (dz ? 0 : 0), y, cz + dz, trim);
       }
-  const d0 = N(B.doorNorth), d1 = N(B.doorSouth), doorTop = cells(B.doorHeight);
+  const d0 = openingStart, d1 = openingEnd, doorTop = cells(B.doorHeight);
   for (const x of [x1, x1 - 4]) {
     for (let y = 0; y < doorTop + 3; y++) for (const z of [d0 - 2, d0 - 1, d1, d1 + 1]) c.set(x, y, z, trim);
     for (let y = doorTop; y < doorTop + 3; y++) for (let z = d0 - 2; z < d1 + 2; z++) c.set(x, y, z, trim);

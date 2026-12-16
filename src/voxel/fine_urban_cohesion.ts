@@ -291,8 +291,8 @@ export function buildCohesiveOpeningCover(builder: CityBuilder) {
     // sightlineScreens), the east one in the cannery (packing station and the loading-door sight
     // screens, fine_bell_waterfront.ts canneryDetail). Their main cores and inner flanks stay bare here.
     const inside = name === 'south' || name === 'east';
-    // Main installations stay until their 20 cm cores are too far away to read across a street.
-    const reach = 100;
+    // Exterior stalls and directories cover structural cores.
+    const reach = inside ? 40 : 360;
     function wrap(along: number, across: number, length: number, breadth: number, height: number, bays: Bay[]) {
       const first = builder.world.architecturalDetails.length;
       const centreX = x + (horizontal ? along : across),
@@ -559,7 +559,7 @@ export function dressUrbanCohesion(builder: CityBuilder, seed: number) {
       if (lot.z !== row || lot.purpose !== 'victorian') continue;
       const door = lot.x + (lot.id % 4 === 1 ? 1.4 : 6.2);
       const steps = Math.round((lot.base - snap(street(door))) * 5);
-      if (steps > 0) for (const side of [-1, 1]) mount(builder, cheek, door + side * 0.9, lot.base - 1, lot.south - 0.6, 0, 45);
+      if (steps > 0) for (const side of [-1, 1]) mount(builder, cheek, door + side * 0.9, lot.base - 1, lot.south - 0.6, 0, 360);
     }
     assemble(builder, first);
   }
@@ -576,7 +576,7 @@ export function dressUrbanCohesion(builder: CityBuilder, seed: number) {
       if (index === Math.floor(count / 2)) continue;
       const x = snap(lot.x + ((index + 0.5) * (lot.east - lot.x)) / count);
       if (street(x) > lot.base + 0.4) continue;
-      mount(builder, awnings[(lot.id + seed) & 3], x, lot.base + 3.1333, lot.south, 0, 75);
+      mount(builder, awnings[(lot.id + seed) & 3], x, lot.base + 3.1333, lot.south, 0, 360);
     }
     assemble(builder, first);
     yieldToDistricts(builder, first);
