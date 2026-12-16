@@ -1,0 +1,178 @@
+import { band, grains, modes, sweep, type Layer } from './dsp';
+
+const profiles = {
+  mechanism: { gap: 55, cap: 3, cents: 65, range: 25, send: 0.11, priority: 3 },
+  report: { gap: 35, cap: 5, cents: 45, range: 155, send: 0.34, priority: 4 },
+  field: { gap: 85, cap: 3, cents: 32, range: 48, send: 0.22, priority: 3 },
+  blast: { gap: 65, cap: 4, cents: 95, range: 260, send: 0.39, priority: 4 },
+  debris: { gap: 90, cap: 3, cents: 160, range: 52, send: 0.21, priority: 1 },
+  structure: { gap: 240, cap: 2, cents: 55, range: 130, send: 0.36, priority: 3 },
+  boot: { gap: 75, cap: 3, cents: 125, range: 32, send: 0.12, priority: 2 },
+  travel: { gap: 90, cap: 2, cents: 60, range: 45, send: 0.18, priority: 3 },
+  traffic: { gap: 210, cap: 2, cents: 55, range: 95, send: 0.26, priority: 2 },
+  bed: { gap: 500, cap: 1, cents: 20, range: 260, send: 0.3, priority: 1 },
+  feedback: { gap: 45, cap: 3, cents: 18, range: 0, send: 0.045, priority: 5 },
+  result: { gap: 360, cap: 1, cents: 0, range: 0, send: 0.22, priority: 6 },
+  menu: { gap: 65, cap: 2, cents: 12, range: 0, send: 0.06, priority: 5 },
+};
+
+function score(profile: keyof typeof profiles, level: number, ...layers: Layer[]) {
+  return { profile, ...profiles[profile], level, layers, loop: false };
+}
+function sustained(profile: keyof typeof profiles, level: number, ...layers: Layer[]) {
+  return { ...score(profile, level, ...layers), loop: true, gap: 30, cap: 2 };
+}
+const mechanism = (pitch: number, delay: number, length: number) =>
+  score('mechanism', 0.49, band(pitch * 3, length, 0.76), modes([pitch, pitch * 1.77, pitch * 3.1], length, 0.54, delay), band(5800, 34, 0.63, delay));
+const draw = (pitch: number, delay: number) =>
+  score('mechanism', 0.43, band(950, 290, 0.8, 0, 63), grains(3800, 10, 140, 0.28), modes([pitch, pitch * 2.9], 115, 0.8, delay), band(3200, 64, 0.75, delay));
+const step = (body: number, grit: number, tail: Layer) =>
+  score('boot', 0.48, sweep(body * 2.1, body, 135, 0.83), band(grit, 110, 0.88, 8), band(grit * 1.5, 93, 0.47, 61), tail);
+const knockout = (start: number, finish: number, color: Layer, accent: Layer) =>
+  score('result', 0.85, sweep(start, 38, 780, 1.15), band(490, 265, 0.8), color, accent, modes([finish, finish * 1.5, finish * 2], 570, 0.47, 170));
+
+export const weapons = {
+  rocket: score('report', 1, sweep(176, 46, 490, 1.2), band(255, 480, 1.2), band(3900, 95), band(1050, 760, 0.79, 28, 95)),
+  rocketBody: mechanism(285, 38, 170),
+  rocketTail: score('report', 0.48, band(480, 880, 0.84, 86, 15), band(1460, 550, 0.7, 144), band(290, 790, 0.8, 233)),
+  rocketDraw: draw(336, 162),
+  shellEject: mechanism(820, 59, 140),
+  shellInsert: score('mechanism', 0.58, sweep(370, 119, 164), band(1880, 195, 0.89, 0, 38), modes([238, 780, 1488], 112, 0.8, 118)),
+  shellLock: mechanism(492, 29, 105),
+  dryFire: mechanism(1260, 18, 65),
+  carbine: score('report', 0.88, sweep(330, 96, 139), band(970, 141), band(4700, 63, 1.12), band(230, 210, 0.88, 6)),
+  bolt: mechanism(705, 42, 86),
+  carbineTail: score('report', 0.36, band(1700, 310, 0.8, 55), band(560, 442, 0.89, 103), band(735, 240, 0.5, 168)),
+  carbineDraw: draw(745, 98),
+  magazineEject: mechanism(680, 91, 182),
+  magazineInsert: mechanism(369, 76, 154),
+  rack: score('mechanism', 0.58, band(2180, 180, 1, 0, 23), modes([632, 1220, 3080], 122, 0.83, 96), band(4900, 60, 0.92, 98)),
+  cutterDraw: draw(1118, 136),
+  ignite: score('field', 0.69, sweep(153, 1070, 214), band(4900, 250), grains(7600, 14, 126, 0.62)),
+  cutter: sustained('field', 0.31, modes([97, 194, 292, 588, 1174], 860, 0.63), band(2600, 860, 0.79), band(5850, 860, 0.54)),
+  metalBite: score('debris', 0.49, band(6180, 231), grains(8200, 24, 177, 0.88), modes([1860, 3104, 5460], 140, 0.42)),
+  brickBite: score('debris', 0.45, grains(2270, 18, 184, 1.2), band(687, 198, 0.87), band(4600, 187, 0.55)),
+  overheat: score('field', 0.73, sweep(1370, 117, 474), band(5840, 601, 1, 0, 42), grains(4480, 20, 380)),
+  steamVent: score('field', 0.52, band(2670, 795, 1, 0, 90), band(7300, 710, 0.7, 35, 120)),
+  cutterReady: score('feedback', 0.46, modes([891, 1773, 2420], 241), modes([1336, 2672], 299, 0.8, 80), band(5320, 49, 0.43)),
+  portalDraw: draw(1395, 148),
+  charge: score('field', 0.49, sweep(182, 864, 180, 0.88, 0, 71), band(1500, 190, 0.72, 0, 83)),
+  portalRing: score('report', 0.69, sweep(981, 88, 380, 1, 61), modes([332, 664, 995], 480, 0.71, 62), band(1940, 249, 0.75, 65)),
+  reject: score('field', 0.53, sweep(650, 80, 260), grains(4550, 18, 272), band(1750, 194, 0.75)),
+  openA: score('field', 0.74, sweep(125, 440, 518, 0.75, 0, 59), modes([440, 659, 881], 901, 0.75, 95), band(2390, 477, 0.78)),
+  openB: score('field', 0.74, sweep(885, 330, 586, 0.75, 0, 47), modes([330, 494, 661], 903, 0.8, 95), band(1170, 524, 0.72)),
+  portalHum: sustained('field', 0.21, modes([110, 111.2, 221, 331], 1470, 0.58), band(1160, 1470, 0.63, 0, 1, 3)),
+  traversal: score('field', 0.91, band(830, 559, 1, 0, 86), sweep(1370, 56, 552, 1.1, 0, 75), band(3280, 332, 0.84, 88), sweep(75, 663, 379, 0.55, 137)),
+  portalSnap: score('field', 0.57, sweep(861, 68, 181), band(1800, 105), modes([675, 2025], 271, 0.58)),
+  slingDraw: draw(224, 126),
+  slingHum: sustained('field', 0.23, modes([64, 127, 194, 381], 1030), band(409, 1030, 0.53)),
+  grab: score('field', 0.68, sweep(610, 92, 313), modes([211, 422, 855], 291, 0.68, 55), band(1880, 155)),
+  strain: sustained('field', 0.24, modes([84, 89, 171, 259, 512], 913, 0.68), band(930, 913, 0.66, 0, 1, 4)),
+  gravSling: score('report', 0.86, sweep(304, 49, 388), band(362, 508, 1.15, 0, 43), sweep(147, 770, 321, 0.72), band(2090, 186, 0.67)),
+  slingDrop: score('field', 0.52, sweep(340, 61, 236), band(730, 215, 0.64)),
+  mortarDraw: draw(405, 183),
+  mortar: score('report', 0.96, sweep(220, 55, 339, 1.25), modes([175, 345, 917], 426, 0.76), band(644, 252), band(2570, 119, 0.79)),
+  mortarEject: mechanism(388, 124, 210),
+  mortarInsert: mechanism(294, 105, 266),
+  mortarLock: mechanism(575, 55, 157),
+  whistle: sustained('field', 0.32, modes([1130, 1141, 2268], 677, 0.55), band(1740, 677, 0.91, 0, 1, 7)),
+  bounce: score('field', 0.64, modes([792, 1306, 2289, 3210], 378), band(3450, 102, 1.1), sweep(341, 111, 126)),
+  fuse: score('field', 0.52, band(4320, 58), modes([1680, 3370], 124, 0.83)),
+  mortarBlast: score('blast', 0.75, grains(4570, 38, 467, 1.14), band(1250, 502), sweep(175, 52, 611)),
+  c4Throw: score('mechanism', 0.56, band(550, 334, 1, 0, 64), band(2500, 195, 0.66), modes([308, 710], 112, 0.55)),
+  stick: score('field', 0.63, sweep(324, 106, 194), grains(3900, 29, 156, 0.99), modes([406, 1190], 167, 0.57, 48)),
+  armed: score('field', 0.51, modes([1430, 2860, 4282], 135), band(5430, 58, 0.6), modes([1870, 3741], 153, 0.79, 94)),
+  detonator: mechanism(995, 32, 78),
+  detonate: score('blast', 0.88, sweep(126, 33, 899, 1.27, 31), band(266, 674, 1, 37), band(3360, 143, 1, 30), grains(1790, 24, 398, 0.72, 91)),
+  defuse: score('field', 0.47, sweep(1390, 280, 204), grains(5410, 9, 141)),
+  recharged: score('feedback', 0.42, modes([645, 1290], 188), band(2060, 62, 0.7), modes([966, 1936], 246, 0.64, 82)),
+};
+
+export const destruction = {
+  blastNear: score('blast', 1.12, sweep(159, 37, 1040, 1.38), band(119, 1150, 1.22), band(820, 636, 1.07), band(4390, 147), grains(2350, 33, 541, 0.71, 65)),
+  blastMiddle: score('blast', 1.04, band(1140, 380), band(165, 995, 1.17), sweep(136, 46, 893), band(780, 840, 0.83, 157), band(422, 940, 0.67, 298)),
+  blastFar: score('blast', 1.1, band(97, 2150, 1.24, 0, 88), band(376, 1540, 0.92, 43, 64), band(137, 1780, 0.88, 417, 164)),
+  breach: score('debris', 0.63, band(670, 250), grains(2420, 12, 255), sweep(243, 71, 227)),
+  crater: score('debris', 0.59, band(212, 603), grains(1330, 29, 583, 0.82), band(749, 481, 0.48, 113)),
+  brick: score('debris', 0.57, modes([387, 578, 979], 139, 0.71), band(1090, 248), grains(2860, 13, 322, 0.84)),
+  wood: score('debris', 0.59, modes([184, 479, 916], 226), band(1880, 107), grains(3650, 15, 215, 0.81)),
+  glass: score('debris', 0.56, modes([1730, 2781, 3589, 6280], 544, 0.79), grains(6700, 55, 697, 1.14), modes([2469, 4511, 7020], 359, 0.74, 144)),
+  steel: score('debris', 0.56, modes([582, 933, 1571, 2811, 5010], 617), band(4870, 105), band(810, 189, 0.74)),
+  stone: score('debris', 0.56, band(597, 261), sweep(230, 93, 189), grains(2040, 16, 291, 0.82)),
+  asphalt: score('debris', 0.47, band(372, 236), grains(3220, 17, 288), band(5940, 308, 0.72, 0, 41)),
+  warning: score('structure', 0.85, sweep(137, 59, 600, 0.97, 0, 248), band(217, 600, 1, 0, 204), sweep(303, 568, 433, 0.48, 45, 206), grains(2010, 17, 433, 0.74, 54), band(3580, 79, 1, 521)),
+  collapse: score('structure', 1, band(133, 1620, 1.33, 0, 134), grains(930, 85, 1310, 1.16), band(487, 1076), sweep(89, 34, 1233)),
+  falling: score('structure', 0.6, band(230, 904, 1, 0, 489), band(850, 850, 0.67, 0, 532), sweep(190, 77, 844, 0.56, 0, 413)),
+  slam: score('structure', 1.03, sweep(126, 36, 811, 1.36), band(152, 878, 1.23), band(573, 423), grains(1755, 33, 531, 0.92)),
+  settle: score('debris', 0.52, grains(719, 49, 1121, 0.89), grains(2440, 36, 976, 0.79), band(384, 998, 0.77)),
+  hydrant: score('structure', 0.78, modes([429, 1052, 2189], 427), band(2840, 687), sweep(216, 67, 413), grains(5280, 20, 488)),
+  geyser: sustained('traffic', 0.42, band(1540, 1587), band(5200, 1587, 0.85), band(230, 1587, 0.44)),
+};
+export const movement = {
+  stepAsphalt: step(85, 1210, grains(3560, 7, 157, 0.46)),
+  stepStone: step(107, 1840, modes([324, 811], 139, 0.46)),
+  stepWood: step(128, 798, modes([172, 459, 808], 234, 0.81)),
+  stepMetal: step(99, 2770, modes([471, 823, 1630], 335, 0.69)),
+  stepRubble: step(77, 1342, grains(1940, 21, 211, 0.95)),
+  splash: step(96, 2103, grains(4750, 32, 277, 0.91)),
+  sprint: score('boot', 0.32, band(612, 186, 1, 0, 46), grains(3740, 7, 142, 0.69)),
+  jump: score('travel', 0.45, sweep(117, 201, 263, 0.79, 0, 36), band(625, 269, 0.9, 0, 43, 3), band(1510, 226, 0.66, 0, 36, 3), grains(4400, 8, 144, 0.49)),
+  landSoft: score('boot', 0.51, sweep(153, 72, 211), band(680, 215), band(2120, 155, 0.49, 44)),
+  landHeavy: score('travel', 0.84, sweep(190, 41, 398, 1.17), band(260, 352), band(1770, 154), grains(2870, 13, 290, 0.73)),
+  slide: score('travel', 0.56, band(1510, 273), sweep(264, 76, 212), grains(4540, 17, 240, 0.79)),
+  slideAsphalt: sustained('travel', 0.33, band(640, 723), band(3140, 723, 0.76), grains(4750, 64, 723, 0.47)),
+  slideWood: sustained('travel', 0.34, band(392, 775), band(1820, 775, 0.78), modes([143, 378], 775, 0.34)),
+  slideStone: sustained('travel', 0.33, band(966, 728), grains(2750, 72, 728, 0.63), band(4870, 728, 0.51)),
+  slideHop: score('travel', 0.63, sweep(97, 327, 270), band(970, 424, 1, 0, 73), band(2920, 158)),
+  wallrun: step(114, 2380, band(692, 135, 0.87, 28)),
+  wallKick: score('travel', 0.71, sweep(286, 61, 284), band(926, 193), grains(3230, 13, 177)),
+  mantle: score('travel', 0.46, band(1080, 232), band(490, 289, 1, 137), grains(2840, 11, 318)),
+  lurch: score('travel', 0.39, band(1370, 225, 1, 0, 55), band(520, 248, 0.78, 0, 61)),
+  grappleLaunch: score('travel', 0.64, sweep(2320, 580, 342), band(3650, 220), band(620, 164)),
+  anchor: score('travel', 0.77, modes([706, 1143, 1950, 3259], 391, 1, 61), band(3900, 110, 1, 59)),
+  reel: sustained('travel', 0.32, band(2860, 739, 0.94), modes([294, 587, 1182], 739, 0.49), grains(3460, 54, 739, 0.65)),
+  release: score('travel', 0.59, sweep(1300, 230, 170), band(4470, 116), modes([871, 2430], 181, 0.51, 32)),
+  wind: sustained('travel', 0.44, band(183, 1311), band(931, 1311, 0.57), band(3830, 1311, 0.28)),
+  dunk: score('travel', 0.83, band(330, 921, 1, 0, 42), band(2740, 679), grains(5080, 51, 765, 0.95), sweep(269, 55, 677)),
+};
+export const city = {
+  motor: sustained('traffic', 0.23, modes([142, 284, 571, 1135], 1243, 0.57), band(713, 1243, 0.46, 0, 1, 3)),
+  tires: sustained('traffic', 0.28, band(473, 1377), band(3200, 1377, 0.84), band(6100, 1377, 0.51)),
+  brake: score('traffic', 0.59, sweep(1630, 673, 659, 0.67, 0, 64), band(1330, 684, 1, 0, 59, 4), band(5050, 448, 0.71)),
+  dent: score('debris', 0.57, modes([933, 1862, 3061, 5470], 316), band(3140, 96), sweep(451, 174, 121)),
+  wreck: score('traffic', 0.88, sweep(180, 47, 572), modes([227, 561, 1186], 557, 0.64), grains(3140, 47, 701), band(607, 604)),
+  railClatter: score('traffic', 0.53, modes([251, 588, 1261], 241), band(1730, 144), modes([266, 602, 1280], 228, 0.83, 115), band(1910, 151, 0.8, 117)),
+  cableBell: score('traffic', 0.67, modes([760, 1216, 2074, 761.6, 3651], 1967), band(4730, 111, 0.86), modes([380, 1522], 849, 0.5, 13)),
+  derail: score('traffic', 0.82, sweep(1940, 544, 1035, 0.7, 0, 186), band(2910, 955, 1, 0, 146, 3), modes([338, 836, 1640], 681, 0.72, 234)),
+  railCrash: score('structure', 0.97, sweep(133, 34, 775, 1.2, 196), band(497, 880, 1, 203), grains(1610, 67, 1031, 1, 161), modes([207, 516, 1399], 816, 0.79, 219)),
+  hoodThump: score('traffic', 0.62, sweep(313, 72, 301), band(676, 155), modes([178, 475], 316, 0.7)),
+  foghorn: score('bed', 0.39, modes([107, 108, 214, 322, 427], 2510, 0.83, 0, 390), band(337, 2230, 0.54, 0, 333, 4)),
+  gull: score('bed', 0.34, sweep(654, 1332, 378, 0.7, 0, 133), sweep(1332, 815, 589, 0.72, 199, 54), band(2630, 558, 0.46, 0, 155, 5)),
+  breeze: sustained('bed', 0.12, band(236, 2188), band(1080, 2188, 0.7), band(4560, 2188, 0.31)),
+};
+export const feedback = {
+  hit: score('feedback', 0.61, band(4630, 94), modes([1290, 2583, 4120], 117, 0.81), sweep(624, 242, 82)),
+  headshot: score('feedback', 0.77, modes([1460, 2918, 4380, 7290], 261), grains(6110, 16, 150), band(1780, 125), sweep(374, 92, 159)),
+  shieldBreak: score('feedback', 0.78, sweep(1720, 181, 299), grains(6700, 33, 414), modes([1311, 2223, 4120], 377, 0.91)),
+  recharge: score('feedback', 0.44, sweep(241, 776, 716, 0.76, 0, 270), band(1910, 687, 0.73, 0, 310), modes([776, 1552], 463, 0.54, 391)),
+  heartbeat: score('feedback', 0.64, sweep(105, 43, 324), band(133, 278, 0.74), sweep(91, 49, 293, 0.79, 158), band(181, 223, 0.61, 154)),
+  damage: score('feedback', 0.75, sweep(193, 53, 343), band(474, 298), band(2100, 112, 0.61)),
+  elimination: knockout(228, 294, modes([587, 881, 1174], 465), band(2480, 131)),
+  airshot: knockout(297, 494, sweep(324, 1481, 464), modes([988, 1481, 1976], 583, 0.71, 85)),
+  wallSlam: knockout(173, 220, band(245, 417), grains(1560, 19, 320)),
+  bayDunk: knockout(271, 196, sweep(893, 124, 418), grains(3420, 32, 540)),
+  cabCrush: knockout(151, 247, modes([377, 997, 2030], 459), band(1520, 366)),
+  facadeCrush: knockout(131, 147, grains(1100, 48, 612), band(228, 667)),
+  cableCrush: knockout(198, 380, modes([760, 1216, 2074], 661), grains(2310, 24, 433)),
+  hover: score('menu', 0.4, band(3370, 84), modes([831, 1659], 108, 0.66)),
+  pick: score('menu', 0.45, band(2600, 108), modes([631, 946, 1262], 198), sweep(311, 140, 81)),
+  lock: score('menu', 0.63, modes([392, 588, 784], 349), modes([784, 1176], 254, 0.81, 79), band(3470, 74), sweep(289, 86, 194)),
+  matchFound: score('menu', 0.6, sweep(214, 553, 354), modes([553, 831, 1106], 540, 0.78, 104), band(1700, 213, 0.72)),
+  countdown: score('menu', 0.61, modes([702, 1405], 249), band(3650, 103), sweep(242, 105, 123)),
+  horn: score('result', 0.78, modes([196, 293, 392, 589], 927, 0.88, 0, 50), band(975, 363), sweep(211, 69, 440)),
+  victory: score('result', 0.83, sweep(155, 52, 647), band(871, 448), modes([294, 440, 587], 744), modes([440, 659, 881], 713, 0.84, 141), modes([587, 881, 1174], 881, 0.79, 291)),
+  defeat: score('result', 0.75, sweep(264, 41, 874), band(674, 647), modes([311, 466, 622], 650), modes([233, 349, 466], 743, 0.81, 184), modes([147, 220, 294], 996, 0.74, 363)),
+};
+
+export const registry = { ...weapons, ...destruction, ...movement, ...city, ...feedback };
+export type Cue = keyof typeof registry;
