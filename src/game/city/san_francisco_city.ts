@@ -6,13 +6,14 @@ import { SF_WORLD_BOUNDS, VOXEL_SIZE_M, VoxelMat, type Vec3, type VoxelCarveOp }
 import type { CityDefinition } from '../../sim/v4/simulation.ts';
 import type { CityLayout, SpawnPoint, TerrainProfile } from '../../sim/v4/terrain.ts';
 import { CraterField, GRID_DIM_X, GRID_DIM_Y, GRID_DIM_Z, VoxelField, chunkKeyOf, type StructuralMemberDef } from '../../sim/v4/voxel_field.ts';
-import { cabCircuit, onRail, openings, ORIGIN_X, ORIGIN_Z, point, street, surfaceElevation, tramCircuit, water } from '../../voxel/city_survey.ts';
+import { cabCircuit, constrainStreet, onRail, openings, ORIGIN_X, ORIGIN_Z, point, street, surfaceElevation, tramCircuit, water } from '../../voxel/city_survey.ts';
 import { BAY_WATER_Y, type SanFranciscoCityLayout } from '../../voxel/city_layout.ts';
 import type { VoxelWorld } from '../../voxel/world.ts';
 import { SanFranciscoStructures } from './san_francisco_structures.ts';
 import { SharedVoxelStore } from './shared_voxel_store.ts';
 
 export const SAN_FRANCISCO_TERRAIN: TerrainProfile = {
+  constrainStreet,
   elevationAt: (x, z) => surfaceElevation(x - ORIGIN_X, z - ORIGIN_Z),
   waterAt: (x, z) => water(x - ORIGIN_X, z - ORIGIN_Z),
   gradeAt: () => 0,

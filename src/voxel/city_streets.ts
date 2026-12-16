@@ -10,6 +10,8 @@ import {
   CROSSWALKS,
   CURB_WIDTH,
   DEPTH,
+  EAST_FRONTAGE_END,
+  SOUTH_FRONTAGE_END,
   hydrants,
   onRail,
   openings,
@@ -101,6 +103,11 @@ export function buildExchangeStreets(b: CityBuilder) {
         if (tramRoad && onRail(track)) top = steel;
       } else if (track < TRAM_ROAD_HALF_WIDTH + CURB_WIDTH || lane < CAB_ROAD_HALF_WIDTH + CURB_WIDTH || crest(CURB_WIDTH)) top = stone;
       put(y - 1, top);
+      // Concrete barriers with a striped cap meet the non-playable cross streets.
+      if (i < 2 || k < 2 || (i >= WIDTH * 5 - 2 && z < EAST_FRONTAGE_END) ||
+          (k >= DEPTH * 5 - 2 && x < SOUTH_FRONTAGE_END)) {
+        for (let j = y; j < y + 5; j++) put(j, j === y + 4 ? ((i + k) % 8 < 4 ? VoxelMat.LaneYellow : iron) : concrete);
+      }
     }
 }
 

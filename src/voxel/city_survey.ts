@@ -12,6 +12,21 @@ export const STREET_PROFILE = { level: 5.2, west: 60, westRun: 50, westGrade: 0.
 const { level, west, westRun, westGrade, east, eastRun, eastGrade } = STREET_PROFILE;
 export const street = (x: number) => level + Math.max(0, Math.min(westRun, west - x)) * westGrade - Math.min(eastRun, Math.max(0, x - east)) * eastGrade;
 export const shoreline = (z: number) => (z < 60 ? WIDTH : z < 74 ? 160 + ((74 - z) * 32) / 14 : Math.max(148, Math.min(160, 316 - z)));
+// Cross streets beyond these four frontages are scenery. The rest of the edge is open bay.
+export const EAST_FRONTAGE_END = 60;
+export const SOUTH_FRONTAGE_END = shoreline(DEPTH);
+export function constrainStreet(position: Vec3, velocity: Vec3, radius: number) {
+  const x = position[0] - ORIGIN_X, z = position[2] - ORIGIN_Z;
+  const stop = (axis: 0 | 2, limit: number, sign: number) => {
+    if ((position[axis] - limit) * sign <= 0) return;
+    position[axis] = limit;
+    if (velocity[axis] * sign > 0) velocity[axis] = 0;
+  };
+  stop(0, ORIGIN_X + radius, -1);
+  stop(2, ORIGIN_Z + radius, -1);
+  if (z < EAST_FRONTAGE_END) stop(0, ORIGIN_X + WIDTH - radius, 1);
+  if (x < SOUTH_FRONTAGE_END) stop(2, ORIGIN_Z + DEPTH - radius, 1);
+}
 export const water = (x: number, z: number) => x >= shoreline(z) || z < 0 || z >= DEPTH;
 export const basement = (x: number, z: number) => (x >= 93 && x < 99 && z >= 92 && z < 128) || (x >= 86 && x < 106 && z >= 128 && z < 150);
 export const substrate = (x: number, z: number) => (water(x, z) ? -3.6 : basement(x, z) ? 0.8 : street(x));

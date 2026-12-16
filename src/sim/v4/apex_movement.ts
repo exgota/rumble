@@ -155,6 +155,7 @@ export interface AnchorRayHit extends SolidRayHit {
 
 /** What the movement controller needs from the world. */
 export interface MovementEnvironment {
+  constrainStreet?(position: Vec3, velocity: Vec3, radius: number): void;
   islandContact?(x: number, y: number, z: number, height: number): { depth: number; normal: Vec3 } | null;
   islandSupport?(x: number, y: number, z: number, drop: number): number;
   isSolidVoxel(ix: number, iy: number, iz: number): boolean;
@@ -527,6 +528,7 @@ export function stepApexMovement(mover: ApexMover, input: MovementInput, env: Mo
   } else {
     stepControlled(mover, input, env, dt, report);
   }
+  env.constrainStreet?.(mover.position, mover.velocity, T.halfWidth);
   const speed = horizontalSpeed(mover);
   if (speed > mover.stats.maxHorizontalSpeed) mover.stats.maxHorizontalSpeed = speed;
   updateEyeHeight(mover);

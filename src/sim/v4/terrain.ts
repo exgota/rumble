@@ -32,6 +32,7 @@ const STREET_PROFILE: readonly (readonly [number, number])[] = [
  * city with its own voxel geometry installs its own profile before the simulation is built.
  */
 export interface TerrainProfile {
+  constrainStreet?(position: Vec3, velocity: Vec3, radius: number): void;
   /** Pristine ground surface (meters), bay floor beyond the seawall. */
   elevationAt(x: number, z: number): number;
   /** dY/dZ of that surface. */

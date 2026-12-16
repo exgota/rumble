@@ -307,6 +307,7 @@ export class V4Simulation implements CombatHost, MatchHost {
     }
     this.trafficEmitter = { tick: 0, emit: (event) => this.pushEvent(event) };
     this.movementEnvironment = {
+      constrainStreet: city?.terrain.constrainStreet,
       islandContact: (x, y, z, height) => {
         const player = this.players[this.movingPlayer];
         const held = player && this.combat.heldBody(player);
@@ -1133,6 +1134,7 @@ export class V4Simulation implements CombatHost, MatchHost {
         if (into < 0) mover.velocity = addScaledVec3(mover.velocity, normal, -into);
       }
       if (player.pendingKo) continue;
+      this.movementEnvironment.constrainStreet?.(mover.position, mover.velocity, APEX_TUNING.halfWidth);
       const feet = mover.position;
       // In the bay once the hips are under the surface.
       if (isBayWater(feet[0], feet[2]) && feet[1] + bodyHeight(mover) / 2 < BAY_WATER_SURFACE_Y) {
