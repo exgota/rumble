@@ -1,5 +1,5 @@
 /**
- * Rapier ground for v4: 8 m heightfield tiles that follow the street profile and are rebuilt
+ * Rapier ground for v4: 4 m heightfield tiles that follow the street profile and are rebuilt
  * when craters change them, so debris, derailed cable cars and wrecked Cybercabs fall into
  * real craters. The bay floor and the Embarcadero seawall face are plain cuboids.
  */
@@ -9,8 +9,8 @@ import { ColliderRegistry, GROUND_GROUPS } from './physics_registry.ts';
 import { BAY_SEABED_Y, BAY_SEAWALL_Z, PROMENADE_ELEVATION_Y } from './terrain.ts';
 import type { CraterField } from './voxel_field.ts';
 
-const TILE_SIZE_M = 8;
-const TILE_CELLS = 20; // 0.4 m resolution
+const TILE_SIZE_M = 4;
+const TILE_CELLS = 10; // 0.4 m resolution
 const TILE_ORIGIN_X = SF_WORLD_BOUNDS.minX;
 const TILES_X = Math.ceil((SF_WORLD_BOUNDS.maxX - SF_WORLD_BOUNDS.minX) / TILE_SIZE_M);
 
@@ -68,9 +68,15 @@ export class GroundPhysics {
         this.heights[row + column * (TILE_CELLS + 1)] = this.craters.groundHeightAt(x, z);
       }
     }
+    // A level tile needs one contact face, not 800 triangles under a fallen slab.
+    // Excavation rebuilds it as a heightfield as soon as any sample differs.
+    const height = this.heights[0];
+    const flat = this.heights.every(value => value === height);
+    const shape = flat
+      ? R.ColliderDesc.cuboid(TILE_SIZE_M / 2, 0.1, TILE_SIZE_M / 2)
+      : R.ColliderDesc.heightfield(TILE_CELLS, TILE_CELLS, this.heights.slice(), { x: TILE_SIZE_M, y: 1, z: TILE_SIZE_M });
     const collider = this.world.createCollider(
-      R.ColliderDesc.heightfield(TILE_CELLS, TILE_CELLS, this.heights.slice(), { x: TILE_SIZE_M, y: 1, z: TILE_SIZE_M })
-        .setTranslation(x0 + TILE_SIZE_M / 2, 0, z0 + TILE_SIZE_M / 2)
+      shape.setTranslation(x0 + TILE_SIZE_M / 2, flat ? height - 0.1 : 0, z0 + TILE_SIZE_M / 2)
         .setCollisionGroups(GROUND_GROUPS)
         .setFriction(0.9)
     );

@@ -1688,20 +1688,57 @@ export class FractureSystem {
     return invalid;
   }
 
-  /** True while any of the island's boxes overlaps static structure or another island. */
+  /** Re-test a known obstruction at its current pose. Collider identities change on a recut. */
+  private readonly blockers = new WeakMap<VoxelIsland, { part: R.Collider; other: R.Collider }>();
+
   private overlapsSolid(island: VoxelIsland) {
-    for (let index = 0; index < island.colliders.length; index++) {
-      const collider = island.colliders[index];
-      const hit = this.world.intersectionWithShape(
-        collider.translation(),
-        collider.rotation(),
-        island.shapes[index],
-        undefined,
-        SOLID_OVERLAP_QUERY_GROUPS,
-        undefined,
-        island.body
-      );
-      if (hit) return true;
+    const previous = this.blockers.get(island);
+    if (previous) {
+      const index = island.colliders.indexOf(previous.part);
+      if (index >= 0 && previous.other.isValid() &&
+          previous.other.intersectsShape(island.shapes[index], previous.part.translation(), previous.part.rotation())) return true;
+      this.blockers.delete(island);
+    }
+    if (!island.colliders.length) return false;
+
+    // One broad phase per island. Circumscribed spheres enclose the boxes at every orientation.
+    let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+    const parts = island.colliders.map((part, index) => {
+      const center = part.translation();
+      const shape = island.shapes[index];
+      const half = shape.halfExtents;
+      const radius = Math.hypot(half.x, half.y, half.z);
+      x0 = Math.min(x0, center.x - radius);
+      y0 = Math.min(y0, center.y - radius);
+      z0 = Math.min(z0, center.z - radius);
+      x1 = Math.max(x1, center.x + radius);
+      y1 = Math.max(y1, center.y + radius);
+      z1 = Math.max(z1, center.z + radius);
+      return { part, shape, center, radius };
+    });
+    const candidates: R.Collider[] = [];
+    this.world.collidersWithAabbIntersectingAabb(
+      { x: (x0 + x1) / 2, y: (y0 + y1) / 2, z: (z0 + z1) / 2 },
+      { x: (x1 - x0) / 2, y: (y1 - y0) / 2, z: (z1 - z0) / 2 },
+      (other) => {
+        const groups = other.collisionGroups();
+        if (((groups >>> 16) & SOLID_OVERLAP_QUERY_GROUPS) && (groups & (SOLID_OVERLAP_QUERY_GROUPS >>> 16)) &&
+            other.parent() !== island.body) candidates.push(other);
+        return true;
+      }
+    );
+    candidates.sort((a, b) => a.handle - b.handle);
+    for (const other of candidates) {
+      const position = other.translation();
+      const half = other.halfExtents();
+      const extent = Math.hypot(half.x, half.y, half.z);
+      for (const { part, shape, center, radius } of parts) {
+        if ((position.x - center.x) ** 2 + (position.y - center.y) ** 2 + (position.z - center.z) ** 2 > (extent + radius) ** 2) continue;
+        if (other.intersectsShape(shape, center, part.rotation())) {
+          this.blockers.set(island, { part, other });
+          return true;
+        }
+      }
     }
     return false;
   }
