@@ -40,7 +40,7 @@ import {
 } from './city_construction';
 import { hash3 } from './noise';
 import { VoxelVolume } from './sculpt';
-import { point } from './city_survey';
+import { point, snap, type Parcel } from './city_survey';
 
 const CELLS = 15;
 const CELL = 1 / CELLS;
@@ -133,6 +133,8 @@ interface Placement {
   turn?: QuarterTurns;
   cullDistanceM?: number;
   shared?: boolean;
+  elevation?: number;
+  houseId?: number;
 }
 
 /** Place a template about a plan centre (survey metres); turn t takes u, d to world (X, Z) by
@@ -145,7 +147,8 @@ function place(b: CityBuilder, t: Template, kind: ArchitecturalKind, centre: [nu
   const [x, z] =
     turn === 0 ? [cx + t.u0, cz + t.d0] : turn === 1 ? [cx + t.d0, cz - u1] : turn === 2 ? [cx - u1, cz - d1] : [cx - d1, cz + t.u0];
   const lattice = (m: number) => Math.round(m * CELLS) / CELLS;
-  const detail: ArchitecturalDetail = { kind, origin: point(lattice(x), t.y0, lattice(z)), volume: t.volume };
+  const detail: ArchitecturalDetail = { kind, origin: point(lattice(x), t.y0 + (options.elevation ?? 0), lattice(z)), volume: t.volume };
+  if (options.houseId !== undefined) detail.houseId = options.houseId;
   if (turn) detail.quarterTurns = turn;
   if (options.cullDistanceM !== undefined) detail.cullDistanceM = options.cullDistanceM;
   if (options.shared) detail.shared = true;
@@ -662,6 +665,15 @@ function tramCanopy(width: number, depth: number) {
   return t;
 }
 
+// The plinth projects one fine cell past a roof corner. Keep the entire footprint
+// beyond both surveyed curbs, including the tangent arcs at the ends of the stops.
+export const TRAM_CANOPIES = [
+  [89, 58, 103, 65.4],
+  [89, 110.6, 103, 118],
+  [68.6, 81, 73.4, 95],
+  [118.6, 81, 123.4, 95],
+] as const;
+
 /** Fine Bell Hall: four clock faces, the copper spire, the finial, the arcade and the four tram canopies. */
 export function bellHallDetail(b: CityBuilder) {
   const plain = cached('tower-face', () => towerFace(false));
@@ -676,12 +688,13 @@ export function bellHallDetail(b: CityBuilder) {
   place(b, cached('tower-finial', finial), 'facade', BELL);
   const parapet = cached('terrace-parapet', terraceParapet);
   for (const turn of [1, 2, 3] as QuarterTurns[]) place(b, parapet, 'facade', BELL, { turn, shared: true });
-  const crosswise = cached('canopy-14', () => tramCanopy(14, 9.6));
-  const lengthwise = cached('canopy-16', () => tramCanopy(16, 7.6));
-  place(b, crosswise, 'district', [96, 62.8], { shared: true, cullDistanceM: CANOPY_CULL_M });
-  place(b, crosswise, 'district', [96, 113.2], { shared: true, cullDistanceM: CANOPY_CULL_M });
-  place(b, lengthwise, 'district', [71.8, 88], { turn: 1, shared: true, cullDistanceM: CANOPY_CULL_M });
-  place(b, lengthwise, 'district', [120.2, 88], { turn: 1, shared: true, cullDistanceM: CANOPY_CULL_M });
+  for (const [x, z, east, south] of TRAM_CANOPIES) {
+    const dx = snap(east - x), dz = snap(south - z);
+    const canopy = cached(`canopy-${dx}-${dz}`, () => tramCanopy(Math.max(dx, dz), Math.min(dx, dz)));
+    place(b, canopy, 'district', [(x + east) / 2, (z + south) / 2], {
+      turn: dx > dz ? 0 : 1, shared: true, cullDistanceM: CANOPY_CULL_M,
+    });
+  }
 }
 
 // ------------------------------------------------------------------------------------ cannery
@@ -1305,7 +1318,7 @@ function craneFrame(cab: boolean) {
   return t;
 }
 
-/** The walkway girder between the frames: Warren side trusses over the 20 cm chords, a checker plate deck,
+/** The walkway girder between the frames: Warren side trusses, riveted I beams, a checker plate deck,
  * rail beams onto both frames, and the trolley. Survey frame: u = x - 176, d = z. Expansion joints at
  * z 96, 106 and 116 separate the two link sections, which fall on their own, from the frame ends. */
 function craneGirder() {
@@ -1321,15 +1334,22 @@ function craneGirder() {
         let m = 0;
         const a = Math.abs(u);
         if (onLink) {
-          if (a < 1.2667 && y >= (a >= 0.9333 ? 10.1333 : 10.3333) && y < 10.8667) m = y >= 10.8 ? ((i + k) % 4 === 0 ? iron : steel) : a > 1.0 ? red : iron;
-          if (a >= 0.9333 && a < 1.2667) {
-            const bottom = y < 10.8667,
-              rail = y >= 11.5333 && y < 12.0667,
-              top = y >= 12.1333 && y < 12.6667;
-            const vertical = (z - 96) % 2 < 0.2667 || (z - 96) % 2 > 1.9333;
-            const phase = ((z - 96) % 2) / 2;
-            const diagonal = y >= 10.8667 && y < 12.1333 && Math.abs((y - 10.8667) / 1.2667 - (Math.floor((z - 96) / 2) % 2 ? 1 - phase : phase)) < 0.06;
-            if (bottom || rail || top || (vertical && y < 12.6667) || diagonal) m = (rail || top) && i % 2 === 0 && k % 6 === 0 ? brass : red;
+          const phase = (k - t.k(96)) % 30;
+          const upright = phase < 2 || phase === 29;
+          const flange = y < 10.2667 || (y >= 10.6667 && y < 10.8667);
+          if (a < 1.0667 && y >= 10.3333 && y < 10.8667) m = y < 10.8 ? iron : k % 4 === 0 ? iron : steel;
+          if (a >= 0.9333 && a < 1.3333) {
+            const web = a >= 1.0667 && a < 1.2;
+            if (y < 10.8667 && (flange || web || upright)) m = flange ? red : iron;
+            if ((j === 2 || j === 7) && phase % 5 === 2 && a < 1.2667) m = brass;
+            // Slender diagonals carry the upper running rails. The outer plates
+            // span the full flange width only at panel points.
+            const rise = (y - 10.8667) / 1.4;
+            const slope = Math.floor((z - 96) / 2) % 2 ? 1 - rise : rise;
+            const diagonal = rise >= 0 && rise <= 1 && Math.abs(slope - phase / 30) < 0.065;
+            const rail = (y >= 11.8 && y < 11.9333) || (y >= 12.2667 && y < 12.4667);
+            if (y >= 10.8667 && y < 12.4667 && ((web && (diagonal || rail)) || (upright && a >= 1 && a < 1.2667))) m = red;
+            if (y >= 12.4667 && y < 12.6 && a >= 1 && a < 1.2667) m = steel;
           }
           // Trolley on the top chords.
           if (z >= 102.9333 && z < 105.9333 && a < 1.6667 && y >= 11.9333 && y < 12.7333) {
@@ -1372,4 +1392,173 @@ export function pierDetail(b: CityBuilder) {
   place(b, cached('crane-frame-cab', () => craneFrame(true)), 'district', [176, 118], { cullDistanceM: CRANE_CULL_M });
   place(b, craneGirder(), 'district', [176, 0], { cullDistanceM: CRANE_CULL_M });
   place(b, craneHook(), 'prop', [176, 104.6], { cullDistanceM: CRANE_CULL_M });
+}
+
+// ------------------------------------------------------------------------ freight buildings
+
+/** The masonry shell has a 40 cm wall, with openings spaced at roughly three metres.
+ * Use the original bay centres (including the off-centre door on even bay counts).
+ * The inner wall and recessed glazing remain part of the destructible structure. */
+export function industrialFacade(b: CityBuilder, lot: Parcel) {
+  const { x, z, east, south, base, floors, roof, purpose } = lot;
+  // Clip the last standing-seam sheet to the eave before replacing the old
+  // projecting cornice that carried its overhang.
+  if (purpose !== 'loft') b.box(east, roof, z, x + Math.ceil((east - x) / 1.6) * 1.6, roof + 0.2, south, 0);
+  const faces = [
+    [x, south, east - x, 0],
+    [east, south, south - z, 1],
+    [east, z, east - x, 2],
+    [x, z, south - z, 3],
+  ] as const;
+  for (const [a, c, length, turn] of faces) {
+    const reverse = turn === 1 || turn === 2;
+    const count = Math.max(2, Math.floor(length / 3));
+    const spacing = length / count;
+    const half = snap(spacing / 2 - 0.6);
+    const entry = Math.floor(count / 2);
+    const centre = (bay: number) => snap((bay + 0.5) * spacing);
+    // Replace the projecting belts, sills and outer bars. Keep the steps, floors
+    // and the strip of masonry behind every pilaster and lintel.
+    const strip = (start: number, bottom: number, end: number, top: number, depth: number) => {
+      if (turn === 0) b.box(x + start, bottom, south + depth, x + end, top, south + 0.4, 0);
+      if (turn === 1) b.box(east + depth, bottom, z + start, east + 0.4, top, z + end, 0);
+      if (turn === 2) b.box(x + start, bottom, z - 0.4, x + end, top, z - depth, 0);
+      if (turn === 3) b.box(x - 0.4, bottom, z + start, x - depth, top, z + end, 0);
+    };
+    strip(0, base, length, roof + 0.8, 0);
+    for (let level = 0; level < floors; level++) {
+      for (let bay = 0; bay < count; bay++) {
+        if (!level && bay === entry) continue;
+        const mid = centre(bay);
+        strip(mid - half, base + level * 4 + 1, mid + half, base + level * 4 + 3, -0.2);
+      }
+    }
+    const key = [purpose, length, floors, count % 2 === 0 && reverse, lot.id % 2].join('-');
+    const wall = cached(key, () => {
+      const height = floors * 4;
+      const t = Template.span(0, length, 0, height + 1, -CELL, 7 * CELL);
+      const waterfront = purpose !== 'loft';
+      const accent = purpose === 'fish' ? mint : purpose === 'sail' ? red : lot.id % 2 ? walnut : iron;
+      const masonry = (i: number, j: number) => {
+        if (purpose === 'sail') return j % 5 === 0 ? stone : cream;
+        if (purpose === 'fish') return j % 8 === 0 ? concrete : stone;
+        return brickTone(i, j, length);
+      };
+      for (let i = 0; i < t.sx; i++) {
+        const along = reverse ? length - t.u(i) : t.u(i);
+        const bay = Math.floor(along / spacing);
+        const distance = Math.abs(along - centre(bay));
+        const pier = Math.min(along % spacing, spacing - (along % spacing));
+        for (let j = 0; j < t.sy; j++) {
+          const level = Math.floor(j / 60);
+          const row = j % 60;
+          const door = !level && bay === entry;
+          let m = masonry(i, j), depth = 1;
+          if (level === floors) {
+            // Corbel table, recessed parapet panels and limestone coping.
+            if (row < 3) [m, depth] = [accent, 7];
+            else if (row < 5) [m, depth] = [stone, 5];
+            else if (row >= 12) [m, depth] = [row === 12 ? accent : trim, row === 12 ? 4 : 5];
+            else if (pier < 0.32 || row === 5 || row === 11) [m, depth] = [stone, 3];
+          } else if (pier < 0.23) {
+            [m, depth] = row < 9 || row >= 49 ? [stone, 5] : [waterfront ? accent : masonry(i, j), 3];
+          } else if (row >= 51) {
+            [m, depth] = row < 55 && i % 6 < 3 ? [stone, 4] : row === 55 || row >= 58 ? [trim, 5] : [accent, 3];
+          } else if (door && distance < 1.2 && row < 42) {
+            continue;
+          } else if (door && distance < 1.4 && row < 47) {
+            [m, depth] = row === 43 && i % 5 === 0 ? [brass, 5] : [accent, 4];
+          } else if (!door && distance < half && row >= 15 && row < 45) {
+            // Steel factory lights in three rows, with a paired centre stile.
+            const bar = distance < CELL || Math.abs(distance - half / 2) < CELL / 2;
+            const frame = distance > half - CELL || row === 15 || row === 44;
+            if (frame || bar || row === 25 || row === 35) [m, depth] = [accent, frame ? 3 : 1];
+            else [m, depth] = [(level + bay) % 3 ? glass : warm, 0];
+          } else if (!door && distance < half + 0.2 && row >= 12 && row < 49) {
+            if (row < 15) [m, depth] = [trim, row === 12 ? 3 : 5];
+            else if (row >= 45) [m, depth] = [distance < 0.13 ? trim : stone, distance < 0.13 ? 5 : 3];
+            else [m, depth] = [accent, 2];
+          } else if (row < 6) [m, depth] = [row === 5 ? accent : stone, 2];
+          for (let k = 0; k <= depth; k++) t.set(i, j, k, m);
+        }
+      }
+      return t;
+    });
+    place(b, wall, 'facade', [a, c], { turn, shared: true, elevation: base, houseId: lot.id, cullDistanceM: 70 });
+  }
+}
+
+// ------------------------------------------------------------------------ service crossings
+
+/** Projecting ashlar corbels with steel bearing pads under the studio links.
+ * The points of support are set into the walls, beneath the studio deck cut. */
+export function bridgeBearings(b: CityBuilder, x: number, z: number, length: number, width: number, y: number, top: number, horizontal: boolean) {
+  const t = Template.span(-0.2, length + 0.2, Math.min(y, top) - 2, Math.max(y, top) - 0.4, -width / 2 - 0.2, width / 2 + 0.2);
+  for (const far of [false, true]) {
+    const height = far ? top : y;
+    for (const sign of [-1, 1]) {
+      const centre = sign * (width / 2 - 0.2);
+      for (let row = 0; row < 18; row++) {
+        const reach = (6 + Math.floor(row / 3) * 2) * CELL;
+        const level = height - 1.8 + row * CELL;
+        const radius = row >= 15 ? 0.4 : 0.3333;
+        t.box(far ? length - reach : -0.2, level, centre - radius, far ? length + 0.2 : reach, level + CELL, centre + radius,
+          row >= 16 ? iron : row === 15 ? trim : row % 3 === 0 ? concrete : stone);
+      }
+    }
+  }
+  place(b, t, 'district', [x, z], { turn: horizontal ? 0 : 3 });
+}
+
+/** Steel stringers, transverse sleepers and open lattice sides. Local u follows the
+ * span. The oak wear course and the soffit both clear the snapped supporting slab. */
+export function serviceBridge(b: CityBuilder, x: number, z: number, length: number, width: number, y: number, top: number, horizontal: boolean) {
+  const half = width / 2;
+  const t = Template.span(0, length, Math.min(y, top) - 2, Math.max(y, top) + 1.4, -half - 0.2, half + 0.2);
+  for (let i = 0; i < t.sx; i++) {
+    const u = t.u(i);
+    const edge = Math.min(i, t.sx - 1 - i);
+    const line = y + (top - y) * u / length;
+    const deck = Math.round(line * CELLS) / CELLS;
+    const phase = i % 30;
+    const upright = phase < 2 || edge < 2;
+    const crossbeam = phase < 3 || edge < 3;
+    const slice = (low: number, left: number, high: number, right: number, material: number) =>
+      t.box(u - CELL / 2, deck + low, left, u + CELL / 2, deck + high, right, material);
+    // Three cells of tread and a closed soffit keep the coarse slab inside on a grade.
+    slice(-CELL, -half, 2 * CELL, half, i % 4 === 0 ? walnut : oak);
+    slice(-0.6, -half, -0.4, half, iron);
+    if (crossbeam) slice(-0.7333, -half, -0.6, half, steel);
+    for (const side of [-1, 1]) {
+      const beam = side * (half - CELL);
+      const member = (bottom: number, upper: number, radius: number, material: number) =>
+        slice(bottom * CELL, beam - radius * CELL, upper * CELL, beam + radius * CELL, material);
+      // Rolled I section, bolted splice plates and cap angles.
+      member(-11, -9, 3, steel);
+      member(-9, 0, crossbeam ? 2 : 1, iron);
+      member(0, 3, 3, steel);
+      if (phase === 0 || phase === 2 || phase % 6 === 3) {
+        for (const row of [-8, -2]) member(row, row + 1, crossbeam ? 3 : 2, brass);
+      }
+      // Open diamond lattice in two-metre bays, capped with a varnished rail.
+      member(3, 5, 1, iron);
+      member(17, 19, 2, iron);
+      member(19, 20, 2, walnut);
+      if (upright) member(3, 19, 2, steel);
+      else {
+        const rise = (phase % 15) * 12 / 15;
+        for (const diagonal of [rise, 12 - rise]) member(4 + diagonal, 6 + diagonal, 1, steel);
+      }
+      // Stepped bearing stones lock the outer web into the end wall. The
+      // triangular steel knee reaches out to the second floor beam.
+      if (edge < 17) {
+        member(-13, -11, 4, stone);
+        member(-14, -13, 4, trim);
+        member(-29 + edge, -13, 2, iron);
+        if (edge < 7) member(-30, -14, 4, edge < 5 ? stone : steel);
+        if (edge % 4 === 1) member(-12, -11, 4, brass);
+      }
+    }
+  }
+  place(b, t, 'district', [x, z], { turn: horizontal ? 0 : 3 });
 }

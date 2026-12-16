@@ -1,53 +1,189 @@
-import { VoxelMat, type Vec3 } from '../../shared/v4_protocol';
-import { VoxelVolume } from '../../voxel/sculpt';
+import { VoxelMat } from '../../shared/v4_protocol';
+import { Sculptor, VoxelVolume } from '../../voxel/sculpt';
 import type { RumbleV4Renderer } from '../../render/v4/renderer';
-import { point } from '../../voxel/city_survey';
+import { DEPTH, point, shoreline, street, WIDTH } from '../../voxel/city_survey';
 
 /**
  * Outside the play boundary each horizon block is one 20 cm massing volume (granite podium and the
  * buildings on it) with a 1/15 m street wall in front of it, the side that faces the city. All blocks
- * share the two volumes, so the horizon costs two meshes and two rows per block.
+ * share their templates, including identical stretches of cross street.
  */
 export function extendCityView(renderer: RumbleV4Renderer) {
-  const bay = new VoxelVolume(960, 1, 960, 0.2);
+  // Uniform water only needs one sample per 40 cm. Join each north/south
+  // pair at the original top datum, two centimetres below the analytic water surface.
+  const bay = new VoxelVolume(480, 1, 960, 0.4);
   bay.data.fill(VoxelMat.WaterBay);
-  for (const [x, z] of [
-    [0, 0],
-    [192, 0],
-    [0, 192],
-    [192, 192],
-    [-192, 0],
-    [-192, 192],
-  ]) {
-    renderer.addVoxelEntity(bay, { position: [x, -1.42, z], castsShadow: false });
+  for (const x of [-192, 0, 192]) {
+    renderer.addVoxelEntity(bay, { position: [x, -1.22 - bay.voxelSizeM, 96], castsShadow: false });
   }
-  const massing = horizonMassing();
-  const street = horizonStreetWall();
-  function place(position: Vec3, yaw: number) {
+  const facades = new Map<number, [VoxelVolume, VoxelVolume]>();
+  const streets = new Map<string, VoxelVolume>();
+  // Local +Z points back into the arena. On the steep hill the frontage
+  // steps down in pairs of houses while the cross street follows the grade.
+  function frontage(x: number, z: number, yaw: number, length: number, returnOnly = false) {
+    const dx = Math.round(Math.cos(yaw)), dz = -Math.round(Math.sin(yaw));
     const rotation: [number, number, number, number] = [0, Math.sin(yaw / 2), 0, Math.cos(yaw / 2)];
-    renderer.addVoxelEntity(massing, { position: [position[0], position[1] - PODIUM_M, position[2]], rotation, castsShadow: false });
-    // The street wall's back cell sits one cell inside the massing's front face.
-    const front = HORIZON_DEPTH_M / 2;
-    renderer.addVoxelEntity(street, {
-      position: [position[0] + front * Math.sin(yaw), position[1], position[2] + front * Math.cos(yaw)],
-      pivot: [street.sx / 2, STREET_WALL_BELOW_M * FINE, 1],
-      rotation,
-      castsShadow: false,
-    });
+    const grade = (along: number) => street(x + dx * along);
+    const origin = (along: number, height: number, setback: number) =>
+      point(x + dx * along + dz * setback, height, z + dz * along - dx * setback);
+    if (!returnOnly) {
+      const low = Math.min(grade(0), grade(length));
+      const profile = (along: number) => Math.round((grade(along) - low) * 10);
+      const key = [length, profile(0), profile(length)].join('/');
+      if (!streets.has(key)) streets.set(key, crossStreet(length, profile));
+      const road = streets.get(key)!;
+      renderer.addVoxelEntity(road, {
+        position: origin(0, low - 0.4, SETBACK_M), pivot: [0, 0, 0], rotation, castsShadow: false,
+      });
+    }
+    for (let start = 0; start < length;) {
+      const run = length - start >= 60 && grade(start) === grade(start + 60) ? 60 : 15;
+      const variant = run === 60 ? -1 : Math.floor(start / 15) % 2;
+      if (!facades.has(variant)) {
+        const lots = variant < 0 ? LOTS : LOTS.slice(2 * variant, 2 * variant + 2);
+        facades.set(variant, [horizonMassing(lots, run), horizonStreetWall(lots, run)]);
+      }
+      const [building, face] = facades.get(variant)!;
+      const middle = start + run / 2;
+      const height = grade(middle) + 0.1;
+      renderer.addVoxelEntity(building, {
+        position: origin(middle, height - PODIUM_M, SETBACK_M + HORIZON_DEPTH_M / 2), rotation, castsShadow: false,
+      });
+      renderer.addVoxelEntity(face, {
+        position: origin(middle, height, SETBACK_M), pivot: [face.sx / 2, STREET_WALL_BELOW_M * FINE, 0], rotation, castsShadow: false,
+      });
+      start += run;
+    }
   }
-  // Every block turns its street wall toward the city.
-  for (let i = 0; i < 3; i++) {
-    place(point(30 + 60 * i, i === 0 ? 10 : 4.8, -12), 0);
-    place(point(-12, 13.8, 29 + 60 * i), Math.PI / 2);
+  // The north and south streets extend past the corners to meet the side returns.
+  frontage(-15, 0, 0, 15);
+  for (const x of [0, 60, 120]) frontage(x, 0, 0, 60);
+  frontage(180, 0, 0, 30);
+  // Wrap the shopfronts across the ends of the side streets. The intersecting
+  // north and south pavements already cover these three corner lots.
+  frontage(0, 0, Math.PI / 2, 15, true);
+  frontage(0, 195, Math.PI / 2, 15, true);
+  frontage(192, -15, -Math.PI / 2, 15, true);
+  for (const z of [180, 120, 60]) frontage(0, z, Math.PI / 2, 60);
+  frontage(192, 0, -Math.PI / 2, 60);
+  frontage(150, DEPTH, Math.PI, 30);
+  for (const x of [120, 60]) frontage(x, DEPTH, Math.PI, 60);
+  frontage(0, DEPTH, Math.PI, 15);
+  // Close the two cross streets visible from the bay. Local X runs across
+  // the road and +Z points out over the water.
+  renderer.addVoxelEntity(quayReturn(0), {
+    position: point(WIDTH, street(WIDTH), 60), pivot: [0, 50, 0], castsShadow: false,
+  });
+  renderer.addVoxelEntity(quayReturn(150 - shoreline(DEPTH)), {
+    position: point(150, street(150), DEPTH + SETBACK_M), pivot: [0, 50, (150 - shoreline(DEPTH)) * 10],
+    rotation: [0, Math.SQRT1_2, 0, Math.SQRT1_2], castsShadow: false,
+  });
+}
+
+const SETBACK_M = 9.6;
+
+/** A bonded granite seawall, coping and iron guardrail. The short return at
+ * the southern slip wraps the two metres between the quay and the last lot. */
+function quayReturn(returnM: number) {
+  const width = SETBACK_M * 10;
+  const volume = new VoxelVolume(width, 66, returnM * 10 + 4, 0.1);
+  const brush = new Sculptor(volume);
+  const iron = VoxelMat.MetalGunmetal, granite = VoxelMat.TransamericaStone;
+  const wall = (i: number, j: number, k: number) =>
+    j < 10 ? VoxelMat.RoofSlate : j % 5 === 0 || (i + k + Math.floor(j / 5) * 4) % 10 === 0 ? VoxelMat.Sidewalk : granite;
+  const end = volume.sz - 4;
+  brush.box(0, 0, end, width, 51, end + 4, wall);
+  if (returnM) brush.box(width - 3, 0, 0, width, 51, volume.sz, wall);
+  brush.box(0, 51, end, width, 53, end + 4, granite);
+  for (let i = 3; i < width; i += 10) {
+    brush.box(i - 1, 53, end + 1, i + 1, 65, end + 3, iron);
+    brush.box(i - 1, 64, end + 1, i + 1, 65, end + 3, VoxelMat.MetalBrass);
   }
-  place(point(30, 10, 191.2), Math.PI);
-  place(point(90, 4.8, 191.2), Math.PI);
-  place(point(204, 2.4, 30), -Math.PI / 2);
+  for (const y of [56, 62]) brush.box(2, y, end + 1, width - 2, y + 1, end + 3, iron);
+  brush.box(33, 56, end, 64, 63, end + 1, (i, j) => (Math.abs(i - 48) + j) % 8 < 4 ? VoxelMat.LaneYellow : iron);
+  return volume;
+}
+
+/** Ten-centimetre grade samples across two granite curbs, a loading lane and
+ * a pedestrian apron. The near bollards are on the outside of the play limit. */
+function crossStreet(length: number, profile: (along: number) => number) {
+  const width = length * 10;
+  const volume = new VoxelVolume(width, Math.max(profile(0), profile(length)) + 30, SETBACK_M * 10, 0.1);
+  const brush = new Sculptor(volume);
+  const iron = VoxelMat.MetalGunmetal, stone = VoxelMat.TransamericaStone, red = VoxelMat.CableCarVermilion;
+  const pavement = (i: number) => profile((i + 0.5) / 10) + 5;
+  for (let i = 0; i < width; i++) {
+    const h = pavement(i);
+    for (let k = 0; k < volume.sz; k++) {
+      const curb = (k >= 26 && k < 29) || (k >= 77 && k < 80);
+      const lane = k >= 29 && k < 77;
+      const top = h - (lane ? 2 : 0);
+      let m: number = VoxelMat.Sidewalk;
+      if (lane) m = k === 29 || k === 76 ? VoxelMat.RoofSlate : VoxelMat.Asphalt;
+      else if (curb) m = i % 15 === 0 ? VoxelMat.Sidewalk : stone;
+      else if (i % 18 === 0 || k === 13 || k === 83) m = stone;
+      if (lane && k > 49 && k < 52 && i % 60 < 26) m = VoxelMat.LaneYellow;
+      brush.box(i, top - 3, k, i + 1, top, k + 1, m);
+    }
+  }
+  for (let i = 10; i < width; i += 20) {
+    if ((i % 150 >= 14 && i % 150 <= 46) || (width >= 300 && Math.abs(i % 300 - 100) < 14)) continue;
+    const h = pavement(i);
+    brush.box(i - 2, h - 2, 88, i + 2, h + 2, 92, iron);
+    brush.box(i - 1, h, 89, i + 1, h + 10, 91, iron);
+    brush.box(i - 1, h + 7, 89, i + 1, h + 8, 91, VoxelMat.MetalBrass);
+    brush.box(i - 2, h + 8, 88, i + 2, h + 9, 92, iron);
+  }
+  for (let start = 0; start < width; start += 150) {
+    // Raised cedar planters with a stone lip and clipped evergreen planting.
+    for (const k of [17, 81]) {
+      const left = start + (k === 17 ? 78 : 16);
+      for (let i = left; i < left + 29; i++) {
+        const h = pavement(i);
+        brush.box(i, h - 1, k, i + 1, h + 7, k + 8, (_, j) => j === h + 6 ? stone : (i - left) % 13 === 1 ? iron : VoxelMat.WoodPlank);
+        for (let d = 1; d < 7; d++) {
+          const leaf = hash(i, k, d);
+          brush.box(i, h + 7, k + d, i + 1, h + 10 + Math.floor(leaf * 4), k + d + 1, leaf < 0.6 ? VoxelMat.FoliageDeep : VoxelMat.FoliageOlive);
+        }
+      }
+    }
+    if (start % 300 === 0 && width >= 300) {
+      // A removable red and cream striped barricade between the iron posts.
+      const centre = start + 100, h = pavement(centre);
+      for (const i of [centre - 7, centre + 7]) {
+        brush.box(i - 1, pavement(i) - 1, 85, i + 1, pavement(i) + 1, 94, iron);
+        brush.box(i - 1, pavement(i), 88, i + 1, h + 12, 90, iron);
+      }
+      for (const j of [4, 9]) brush.box(centre - 12, h + j, 90, centre + 12, h + j + 3, 92,
+        (i, y) => (i + y) % 8 < 4 ? red : VoxelMat.CableCarCream);
+    }
+    // Parallel parking beyond the loading lane, with wheel wells, bumpers,
+    // split lights and a stepped roofline. Keep the hill clear for through traffic.
+    const c = start + (start % 300 ? 109 : 40);
+    if (width < 300 || pavement(c - 22) !== pavement(c + 22)) continue;
+    const y = pavement(c) - 2;
+    const paint = start % 300 ? VoxelMat.PlasterSlate : VoxelMat.PlasterCream;
+    for (const hub of [c - 14, c + 14]) for (const k of [32, 47]) {
+      for (let i = -3; i <= 3; i++) for (let j = -3; j <= 3; j++) {
+        const r = Math.hypot(i, j);
+        if (r < 3.5) brush.box(hub + i, y + 3 + j, k, hub + i + 1, y + 4 + j, k + 3, r < 2 ? iron : VoxelMat.DummyBlack);
+      }
+    }
+    brush.box(c - 22, y + 2, 35, c + 22, y + 8, 47, iron);
+    brush.box(c - 22, y + 5, 33, c + 22, y + 9, 49, paint);
+    for (let j = 0; j < 6; j++) brush.box(c - 15 + j, y + 9 + j, 34, c + 16 - j, y + 10 + j, 48,
+      (i) => j === 5 ? paint : Math.abs(i - c) <= 1 ? iron : VoxelMat.CybercabGlass);
+    for (const k of [34, 44]) {
+      brush.box(c - 23, y + 6, k, c - 22, y + 8, k + 4, red);
+      brush.box(c + 22, y + 6, k, c + 23, y + 8, k + 4, VoxelMat.WoodTrim);
+    }
+  }
+  return volume;
 }
 
 const FINE = 15;
 const PODIUM_M = 15.6;
-const HORIZON_DEPTH_M = 24;
+const HORIZON_DEPTH_M = 18;
 const STREET_WALL_BELOW_M = 2;
 /** Eight buildings of 7.6 and 7.4 m across each 60 m block: storeys above the shopfront, wall colour, fire escape. */
 const LOTS: { width: number; storeys: number; colour: number; escape: boolean; pediment: boolean }[] = [
@@ -81,16 +217,16 @@ function hash(a: number, b: number, c: number) {
 
 /** 20 cm massing: a rusticated granite podium, then each building's walls with sash windows on the
  * sides and back, a parapet and roof furniture. The street side is covered by the street wall. */
-function horizonMassing() {
-  const sx = 298,
-    sy = Math.round((PODIUM_M + cornice(3)) * 5),
+function horizonMassing(lots: typeof LOTS, width: number) {
+  const sx = width * 5,
+    sy = Math.round((PODIUM_M + cornice(3)) * 5) + 22,
     sz = HORIZON_DEPTH_M * 5;
   const volume = new VoxelVolume(sx, sy, sz, 0.2);
   const { data } = volume;
   const podium = PODIUM_M * 5;
   const set = (x: number, y: number, z: number, m: number) => (data[x + sx * (y + sy * z)] = m);
-  let start = -1;
-  for (const [n, lot] of LOTS.entries()) {
+  let start = 0;
+  for (const [n, lot] of lots.entries()) {
     const x0 = Math.max(0, start),
       x1 = Math.min(sx, Math.round(start + lot.width * 5));
     start += lot.width * 5;
@@ -100,6 +236,11 @@ function horizonMassing() {
         const shell = x === 0 || x === sx - 1 || z === 0 || z === sz - 1;
         const along = x === 0 || x === sx - 1 ? z : x;
         for (let y = 0; y < top; y++) {
+          // A sealed perimeter, party walls and a roof deck under the light wells.
+          // Empty space inside the envelope does not need GPU brick storage.
+          const party = (x === x0 || x === x1 - 1) && y >= podium + Math.round((cornice(2) - 0.8) * 5);
+          const well = x >= x1 - 11 && x < x1 && z >= 23 && z < 39 && y >= top - 10;
+          if (!shell && !party && !well && y !== top - 1) continue;
           let m: number = VoxelMat.TransamericaStone;
           if (y < podium) {
             // Rusticated courses, with arched vaults on the bay sides.
@@ -113,7 +254,8 @@ function horizonMassing() {
             const inStorey = (level - SHOPFRONT_M * 5) % (STOREY_M * 5);
             if (shell && level >= SHOPFRONT_M * 5 && storey < lot.storeys && inStorey >= 4 && inStorey < 14 && along % 9 >= 3 && along % 9 < 7)
               m = hash(along, y >> 3, lot.colour) < 0.2 ? VoxelMat.GlassWarmLit : VoxelMat.GlassDark;
-            if (shell && level < SHOPFRONT_M * 5) m = level < 3 ? VoxelMat.TransamericaStone : along % 12 < 9 && level < 18 ? VoxelMat.GlassDark : VoxelMat.WoodPlank;
+            if (shell && level < SHOPFRONT_M * 5) m = level < 3 ? VoxelMat.TransamericaStone : VoxelMat.WoodPlank;
+            if (z === sz - 1 && y < top - 2) m = VoxelMat.WoodPlank;
             if (y >= top - 2 && shell) m = VoxelMat.WoodTrim;
             if (y === top - 1 && !shell && x > x0 && x < x1 - 1 && z > 0 && z < sz - 1) m = roofCover(n, x - x0, z);
           }
@@ -130,7 +272,7 @@ function horizonMassing() {
           set(x, top, z, rx === 6 || rx === lotWidth - 15 || z === 62 || z === 73 || (z - 62) % 4 === 0 ? VoxelMat.MetalGunmetal : VoxelMat.GlassDark);
         const bulkhead = rx >= 8 && rx < 18 && z >= 40 && z < 52;
         if (bulkhead) for (let y = top; y < top + 12; y++) set(x, y, z, y > top + 10 ? VoxelMat.MetalGunmetal : VoxelMat.BrickRed);
-        if (lot.storeys === 3 && Math.hypot(rx - 24, z - 80) < 5)
+        if (lot.storeys === 3 && n % 3 === 2 && Math.hypot(rx - 24, z - 80) < 5)
           for (let y = top; y < Math.min(sy, top + 22); y++) {
             const r = Math.hypot(rx - 24, z - 80);
             if (y < top + 8 ? Math.abs(rx - 24) > 3 && Math.abs(z - 80) > 3 ? false : (rx - 24) % 3 === 0 || (z - 80) % 3 === 0 : r < 4.6)
@@ -143,8 +285,8 @@ function horizonMassing() {
 
 /** The street side of a horizon block at 1/15 m: granite base, cast-iron shopfronts with transoms and
  * signboards, canted bay windows, hooded sash windows, bracketed cornices, pediments and fire escapes. */
-function horizonStreetWall() {
-  const sx = 60 * FINE,
+function horizonStreetWall(lots: typeof LOTS, width: number) {
+  const sx = width * FINE,
     sy = (STREET_WALL_BELOW_M + cornice(3) + 0.8) * FINE,
     sz = 15;
   const volume = new VoxelVolume(sx, Math.round(sy), sz, 1 / FINE);
@@ -165,7 +307,7 @@ function horizonStreetWall() {
     wood = VoxelMat.WoodPlank,
     stone = VoxelMat.TransamericaStone;
   let start = 0;
-  LOTS.forEach((lot, n) => {
+  lots.forEach((lot, n) => {
     const w = Math.round(lot.width * FINE),
       x0 = start;
     start += w;
@@ -190,7 +332,7 @@ function horizonStreetWall() {
           else if (level < 51) {
             const door = i >= 10 && i < 28;
             if (door) [front, m] = level < 45 ? [1, level > 21 && i > 12 && i < 26 ? glass : wood] : [2, trim];
-            else [front, m] = i % 20 === 0 ? [3, iron] : [2, hash(x, n, 3) < 0.3 ? lit : glass];
+            else [front, m] = i % 20 === 0 ? [3, iron] : [2, hash(Math.floor(i / 20), n, 3) < 0.3 ? lit : glass];
           } else if (level < 60) [front, m] = i % 8 === 0 || level === 51 ? [4, iron] : [3, glass];
           else [front, m] = level === 60 || level === 68 ? [7, trim] : [6, Math.abs(level - 64) < 2 && i % 4 < 3 && i > 30 && i < w - 30 ? trim : VoxelMat.WoodPlank];
         } else if (level < top - 18) {
@@ -202,7 +344,7 @@ function horizonStreetWall() {
           const fi = i - flat;
           if (fi >= -2 && fi < 19 && inFloor >= 10 && inFloor < 46) {
             if (fi < 0 || fi >= 17 || inFloor < 12 || inFloor >= 44) [front, m] = [6, trim];
-            else [front, m] = inFloor === 28 || fi === 8 ? [4, trim] : [2, hash(x, floor, 7) < 0.25 ? lit : glass];
+            else [front, m] = inFloor === 28 || fi === 8 ? [4, trim] : [2, hash(n, floor, 7) < 0.25 ? lit : glass];
           }
           if (fi >= -4 && fi < 21 && inFloor >= 46 && inFloor < 50) [front, m] = [inFloor > 47 ? 8 : 7, trim];
           if (fi >= -3 && fi < 20 && inFloor >= 8 && inFloor < 10) [front, m] = [7, trim];
@@ -216,7 +358,7 @@ function horizonStreetWall() {
             const window = inFloor >= 10 && inFloor < 44 && (bi < 12 || (bi > 15 && bi < 21));
             if (window) {
               const edge = inFloor < 12 || inFloor >= 42 || (bi < 14 && (face < 2 || face > 24));
-              bm = edge ? trim : inFloor === 27 ? trim : hash(x, floor, 11) < 0.25 ? lit : glass;
+              bm = edge ? trim : inFloor === 27 ? trim : hash(n, floor, 11) < 0.25 ? lit : glass;
               bf = edge ? depth : depth - 1;
             }
             if (inFloor < 4 || inFloor >= 50) bm = trim;
@@ -247,7 +389,26 @@ function horizonStreetWall() {
           if (Math.abs(i - w / 2) > reach) continue;
           [front, m] = Math.abs(i - w / 2) > reach - 3 || p < 2 ? [6, trim] : [4, lot.colour];
         }
-        column(x, j, front, m);
+        // Pane colour is constant across a light. A continuous opaque lining
+        // behind the glass includes the one-cell recessed door and transoms.
+        if (m === glass || m === lit) {
+          front = Math.max(2, front);
+          column(x, j, front - 1, wood);
+          set(x, j, front - 1, m);
+          if (level > 8 && level < 51 && i >= 28) {
+            const blind = 34 + (n * 7) % 14;
+            if (level >= blind) set(x, j, front - 1, level === blind ? iron : level % 4 === 0 ? stone : trim);
+            if (level === 27) set(x, j, front, iron);
+          }
+        } else column(x, j, front, m);
+        // A striped projecting canvas shade, with a scalloped front valance.
+        if (n % 3 !== 1 && i > 5 && i < w - 6 && level >= 45 && level <= 52) {
+          const cloth = Math.floor(i / 7) % 2 === 0 ? trim : n % 2 ? VoxelMat.CableCarVermilion : VoxelMat.FoliageDeep;
+          if (level >= 48) {
+            const reach = 3 + (52 - level) * 2;
+            for (let d = reach; d <= reach + 3; d++) set(x, j, d, cloth);
+          } else if (level > 45 || i % 7 !== 0) set(x, j, 14, cloth);
+        }
       }
     }
   });

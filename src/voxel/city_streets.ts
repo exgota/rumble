@@ -22,6 +22,7 @@ import {
   water,
   WIDTH,
 } from './city_survey';
+import { TRAM_CANOPIES } from './fine_bell_waterfront';
 import { buildFineLampPost } from './fine_lamps';
 
 /** The surveyed street grade, which falls along x only, laid continuously over the voxel ground.
@@ -188,12 +189,7 @@ export function dressExchangeStreets(b: CityBuilder, seed: number) {
   ]) {
     tree(b, x, snap(street(x)), z, 0.8);
   }
-  for (const [x, z, east, south] of [
-    [89, 58, 103, 67.6],
-    [89, 108.4, 103, 118],
-    [68, 80, 75.6, 96],
-    [116.4, 80, 124, 96],
-  ]) {
+  for (const [x, z, east, south] of TRAM_CANOPIES) {
     const y = 5.2;
     for (const a of [x + 0.4, east - 0.4]) for (const c of [z + 0.4, south - 0.4]) b.post(a, y, c, y + 3, 0.4, iron);
     b.box(x, y + 2.8, z, east, y + 3, south, steel);

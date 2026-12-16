@@ -1,8 +1,7 @@
 import { CityBuilder, air, brass, brick, glass, iron, mint, oak, red, slate, smoked, steel, terracotta, trim, walnut } from './city_construction';
-import { planter } from './city_furniture';
 import { masonry } from './city_blocks';
-import { links, snap, type Parcel } from './city_survey';
-import { GALLERY_COLUMNS, PIER_CRATES, PIER_DECKS, canneryDetail, onHingedLeaf, pierDetail } from './fine_bell_waterfront';
+import { links, parcels, snap, type Parcel } from './city_survey';
+import { GALLERY_COLUMNS, PIER_CRATES, PIER_DECKS, bridgeBearings, canneryDetail, industrialFacade, onHingedLeaf, pierDetail, serviceBridge } from './fine_bell_waterfront';
 
 export function cannery(b: CityBuilder, lot: Parcel) {
   masonry(b, lot, brick, iron);
@@ -109,44 +108,38 @@ export function piers(b: CityBuilder) {
   pierDetail(b);
 }
 
-/** Decks with separate four-metre truss bays and end seats. */
+/** The block shells are complete by this point. Fit their masonry before the links land. */
 export function crossings(b: CityBuilder) {
+  for (const lot of parcels) {
+    if (lot.purpose === 'loft' || lot.purpose === 'fish' || lot.purpose === 'sail') industrialFacade(b, lot);
+  }
   for (const [x, z, east, south, y, top, width, style] of links) {
-    const horizontal = east !== x,
-      length = horizontal ? east - x : south - z;
-    const finish = style === 'crane' ? terracotta : style === 'glass' ? steel : iron;
-    const section = (a: number, h: number, side: number): [number, number, number] => [
-      x + (horizontal ? a : side),
-      snap(y + ((top - y) * a) / length) + h,
-      z + (horizontal ? side : a),
-    ];
-    const transform = (a: number, h: number, side: number, c: number, k: number, end: number, m: number) => {
-      const from = section(a, h, side),
-        to = section(c, k, end);
-      b.box(...from, ...to, m);
-    };
-    for (let i = 0; i < length * 5; i++) {
-      const t = i * 0.2;
-      transform(t, -0.4, -width / 2, t + 0.2, 0, width / 2, style === 'garden' ? oak : steel);
-      for (const side of [-width / 2, width / 2 - 0.2]) {
-        transform(t, -0.6, side, t + 0.2, 0, side + 0.2, finish);
-        transform(t, 0.8, side, t + 0.2, 1.2, side + 0.2, finish);
-        if (style === 'glass') {
-          if (i % 10 < 2) transform(t, 0, side, t + 0.2, 2.6, side + 0.2, smoked);
-          transform(t, 2.2, side, t + 0.2, 2.6, side + 0.2, steel);
-        }
-        if (style === 'crane') transform(t, 1.4, side, t + 0.2, 1.8, side + 0.2, finish);
-      }
-      if (style === 'glass') transform(t, 2.4, -width / 2, t + 0.2, 2.8, width / 2, smoked);
+    const horizontal = east !== x;
+    const length = horizontal ? east - x : south - z;
+    // lowerHall installs the fine planted walk and both glazed spans with
+    // their cores. Land their outer girders on the same masonry as the iron links.
+    if (style === 'garden' || style === 'glass') {
+      bridgeBearings(b, x, z, length, width, y, top, horizontal);
+      continue;
     }
-    for (let t = 0; t < length; t += 2) {
-      for (const side of [-width / 2 + 0.1, width / 2 - 0.1]) {
-        // The gantry walkway's Warren diagonals are fine detail.
-        if (style !== 'crane') b.beam(section(t, t % 4 ? 1.2 : 0, side), section(t + 2, t % 4 ? 0 : 1.2, side), 0.2, finish);
-        b.beam(section(t, -0.4, side), section(t, style === 'glass' ? 2.8 : 1.2, side), 0.2, finish);
-      }
-      if (style === 'glass') b.beam(section(t, 2.6, -width / 2), section(t, 2.6, width / 2), 0.2, steel);
+    // Carry the deck on a continuous slab inside the finished girder. Extend the
+    // gantry core onto its two steel crossheads, under the fine expansion joints.
+    const seat = style === 'crane' ? 2 : 0;
+    const half = width / 2 - 0.2;
+    for (let i = -seat * 5; i < (length + seat) * 5; i++) {
+      const a = i / 5;
+      const h = snap(y + ((top - y) * (a + 0.1)) / length);
+      if (horizontal) b.box(x + a, h - 0.4, z - half, x + a + 0.2, h, z + half, steel);
+      else b.box(x - half, h - 0.4, z + a, x + half, h, z + a + 0.2, steel);
     }
-    if (style === 'garden') for (const edge of [94, 97]) for (let i = 0; i < 5; i++) planter(b, edge, 13.2, 102 + 4 * i, 1, 3.8);
+    if (style === 'iron') {
+      // The fine facades occupy the outer 20 cm of each wall. Socket the
+      // steel ledger into the inner wythe at both ends of the span.
+      for (const [a, c, h] of [[x, z, y], [east, south, top]]) {
+        if (horizontal) b.box(a - 0.4, h - 0.4, c - half, a + 0.4, h, c + half, steel);
+        else b.box(a - half, h - 0.4, c - 0.4, a + half, h, c + 0.4, steel);
+      }
+      serviceBridge(b, x, z, length, width, y, top, horizontal);
+    }
   }
 }
