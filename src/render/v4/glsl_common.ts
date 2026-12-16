@@ -114,6 +114,7 @@ layout(std140) uniform FrameBlock {
   vec4 smokeCarves[${C.maxSmokeCarves * 2}];
   mat4 meshShadowViewProj;
   vec4 meshShadowInfo;
+  vec4 portals[${C.maxPortals * C.portalVectors}];
 } frame;
 
 layout(std140) uniform PaletteBlock {

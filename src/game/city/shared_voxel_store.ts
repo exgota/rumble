@@ -229,7 +229,13 @@ export class SharedVoxelStore {
 
   /** Fine craters and soot for a carve the 20 cm cells have already received. */
   finishCarve(op: VoxelCarveOp) {
-    this.refreshFine(carveArchitecturalDetails(this.world, op, this.takeClearedFine()).changed);
+    const fine = carveArchitecturalDetails(this.world, op, this.takeClearedFine());
+    this.refreshFine(fine.changed);
+    // Fine chips fly as rubble too, so a bullet pock in trim or plaster throws its own pieces.
+    for (const sample of fine.samples) {
+      if (this.removedSamples.length >= REMOVED_SAMPLE_LIMIT) break;
+      this.removedSamples.push(sample);
+    }
     if (op.kind === 'sphere' && op.strength >= 1.5) this.scorch(op.center, op.radiusM * 1.45, op.seed);
   }
 

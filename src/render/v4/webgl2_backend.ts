@@ -63,7 +63,7 @@ interface TimerFrame {
 /** Fixed texture units per sampler name, shared by every program. */
 const SAMPLER_UNITS: Record<string, number> = {
   uChunkTable: 0,
-  uTurbulence: 0,
+  uTurbulence: 12,
   uSubBricks: 1,
   uPool: 2,
   uEntities: 3,
@@ -159,6 +159,7 @@ type ProgramName =
   | 'sunVisibility'
   | 'indirect'
   | 'composite'
+  | 'compositePortals'
   | 'threshold'
   | 'downsample'
   | 'upsample'
@@ -428,7 +429,8 @@ export class WebGl2Backend implements RenderBackend {
       shadowEntity: [shadowVertexShader(o, true), depthOnlyFragmentShader(o)],
       sunVisibility: [fullscreen, sunVisibilityShader(o)],
       indirect: [fullscreen, indirectShader(o, INDIRECT_BUDGET)],
-      composite: [fullscreen, compositeShader(o)],
+      composite: [fullscreen, compositeShader(o, false)],
+      compositePortals: [fullscreen, compositeShader(o, true)],
       threshold: [fullscreen, postShader(o, 'threshold')],
       downsample: [fullscreen, postShader(o, 'downsample')],
       upsample: [fullscreen, postShader(o, 'upsample')],
@@ -1109,7 +1111,7 @@ export class WebGl2Backend implements RenderBackend {
     this.bindTexture(SAMPLER_UNITS.uGi, gl.TEXTURE_2D, t.gi[p]);
     this.bindTexture(SAMPLER_UNITS.uRefl, gl.TEXTURE_2D, t.refl[p]);
     this.bindTexture(SAMPLER_UNITS.uShadowMap, gl.TEXTURE_2D, this.shadowMap);
-    this.fullscreen(t.hdrFbo, t.width, t.height, 'composite');
+    this.fullscreen(t.hdrFbo, t.width, t.height, s.drawPortals ? 'compositePortals' : 'composite');
 
     if (isolated) yield gl.endQuery(timer.TIME_ELAPSED_EXT);
     beginPass('temporal-resolve');

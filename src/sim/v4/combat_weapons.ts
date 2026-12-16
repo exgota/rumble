@@ -11,7 +11,6 @@
 import R from '@dimforge/rapier3d-compat';
 import {
   VOXEL_SIZE_M,
-  VoxelMat,
   WEAPON_CATALOG,
   type HitmarkerKind,
   type KoCause,
@@ -19,6 +18,7 @@ import {
   type V4C4Event,
   type V4C4EventKind,
   type V4MatchMode,
+  type Quat,
   type V4WeaponId,
   type Vec3,
 } from '../../shared/v4_protocol.ts';
@@ -50,11 +50,25 @@ import {
   type TrafficEvent,
   type TrafficSystem,
 } from './traffic_ragdoll.ts';
-import { voxelCenterX, voxelCenterY, voxelCenterZ, voxelIndexX, voxelIndexY, voxelIndexZ, voxelMinX, voxelMinY, voxelMinZ, type CraterField, type VoxelField } from './voxel_field.ts';
+import {
+  MATERIAL_PROPERTIES,
+  voxelCenterX,
+  voxelCenterY,
+  voxelCenterZ,
+  voxelIndexX,
+  voxelIndexY,
+  voxelIndexZ,
+  voxelMinX,
+  voxelMinY,
+  voxelMinZ,
+  type CraterField,
+  type VoxelField,
+} from './voxel_field.ts';
 import {
   FIXED_STEP_SEC,
   TICKS_PER_SECOND,
   addScaledVec3,
+  addVec3,
   clamp,
   copyVec3,
   crossVec3,
@@ -66,6 +80,8 @@ import {
   lerpVec3,
   normalizeVec3,
   pointSegmentDistance,
+  quatMultiply,
+  quatNormalize,
   rayIntersectsBox,
   rotateVec3,
   scaleVec3,
@@ -90,8 +106,35 @@ export const WEAPON_TUNING = {
   },
   /** Seconds continuously clear of ground, walls and mantles before a direct hit is an airshot KO. */
   airshot: { minAirborneSec: 0.2 },
-  carbine: { bodyDamage: 28, headDamage: 40, headHeightM: 0.32, range: 140, shieldBreakShove: 5, reloadSec: 1.35 },
-  cutter: { range: 9, damage: 20, pulseSec: 0.08, cutRadius: 0.13, depthM: 0.4, strength: 3.5, maxHeatSec: 1.6, coolLockSec: 1.2 },
+  carbine: {
+    bodyDamage: 28,
+    headDamage: 40,
+    headHeightM: 0.32,
+    range: 140,
+    shieldBreakShove: 5,
+    reloadSec: 1.35,
+    /** A round removes the 20 cm cell it strikes: this radius reaches that cell's centre and no neighbour's. */
+    holeRadiusM: 0.17,
+    /** Fine-cell chip and scorch left by a round that does not yet remove the cell. */
+    chipRadiusM: 0.12,
+    /** Material strength up to which one round holes a cell, and up to which two rounds do. Stronger only sparks. */
+    softStrength: 1.25,
+    toughStrength: 3.0,
+  },
+  cutter: {
+    range: 9,
+    damage: 20,
+    pulseSec: 0.08,
+    /** Wide enough to take every 20 cm cell the beam line passes through (half a cell diagonal is 0.141 m). */
+    cutRadius: 0.17,
+    depthM: 0.6,
+    strength: 3.5,
+    maxHeatSec: 1.6,
+    coolLockSec: 1.2,
+    /** Kerf spacing along a sweep between pulses, and the longest jump still cut as one slot. */
+    sweepStepM: 0.12,
+    sweepMaxM: 0.9,
+  },
   mortar: {
     speed: 24,
     gravity: 15.24,
@@ -107,7 +150,21 @@ export const WEAPON_TUNING = {
     lifetimeSec: 8,
     reloadSec: 1.65,
   },
-  portal: { range: 40, halfExtent: 1.5, exitScale: 1.15, reentryCooldownSec: 0.35, lifetimeSec: 12, creditSec: 4 },
+  portal: {
+    range: 40,
+    halfWidth: ORDNANCE_DIMENSIONS.portalAperture.halfWidthM,
+    halfHeight: ORDNANCE_DIMENSIONS.portalAperture.halfHeightM,
+    /** How far a footprint that overhangs an edge may slide onto solid wall, and the search step. */
+    slideM: 0.8,
+    slideStepM: 0.1,
+    /** Footprint test depths: solid this far behind the plane, open air this far in front. */
+    backingDepthM: 0.15,
+    clearanceM: 0.15,
+    exitScale: 1.15,
+    reentryCooldownSec: 0.35,
+    lifetimeSec: 12,
+    creditSec: 4,
+  },
   sling: {
     range: 14,
     minDistanceM: 2,
@@ -154,6 +211,20 @@ export const WEAPON_TUNING = {
   winch: { range: 40, stiffness: 6e4, maxForce: 6e5, lifetimeSec: 8, restFraction: 0.55, maxDeltaVPerTick: 1.5 },
   vortex: { range: 25, radius: 10, pullSec: 2.0, pullSpeed: 9, swirlSpeed: 6, flingSpeed: 26, flingLift: 6, damage: 15, maxRubble: 8 },
   airstrike: { range: 90, delaySec: 1.5, columnRadius: 3.2, beamRadius: 2.0, damage: 120, knockback: 22, blastRadius: 4.6 },
+  /** Cybercab and cable car damage from rounds and cutter pulses (blasts wreck at once). */
+  vehicle: {
+    bulletDamage: 1,
+    cutterDamage: 1.5,
+    cabWreckDamage: 8,
+    carDerailDamage: 30,
+    bulletDentM: 0.12,
+    cutterDentM: 0.17,
+    /** Speed a round or pulse adds to a loose wreck at the point struck. */
+    bulletShoveMps: 0.3,
+    cutterShoveMps: 0.15,
+    /** Spin (rad/s per unit blast strength at the blast centre) that tips a blasted Cybercab over. */
+    blastSpin: 1.4,
+  },
 } as const;
 
 const CATALOG_BY_ID = new Map(WEAPON_CATALOG.map((entry) => [entry.id, entry]));
@@ -167,10 +238,21 @@ export const WEAPON_RELOAD_SEC: Partial<Record<V4WeaponId, number>> = {
 };
 export const DRAW_SEC = 0.22;
 const DUMMY_MASS_KG = 70;
-const WOOD_AND_GLASS: ReadonlySet<number> = new Set<number>([VoxelMat.WoodTrim, VoxelMat.WoodStud, VoxelMat.WoodPlank, VoxelMat.GlassDark, VoxelMat.GlassWarmLit, VoxelMat.TransamericaGlass]);
 
 /** Seconds to ticks (rounded up, at least one). */
 export const ticksFor = (seconds: number) => Math.max(1, Math.ceil(seconds * TICKS_PER_SECOND - 1e-9));
+const copyQuat = (q: Quat): Quat => [q[0], q[1], q[2], q[3]];
+/**
+ * Footprint samples of a portal opening as (angle, fraction of the radius): the centre, an inner
+ * ring and the rim. Rim samples lie about 12 cm apart, closer than one 20 cm cell, so no gap in the
+ * backing can fall between two of them.
+ */
+const PORTAL_FOOTPRINT: readonly (readonly [number, number])[] = [
+  [0, 0],
+  ...Array.from({ length: 12 }, (_, k) => [(k * Math.PI) / 6, 0.6] as const),
+  ...Array.from({ length: 48 }, (_, k) => [(k * Math.PI) / 24, 0.97] as const),
+];
+const quatConjugate = (q: Quat): Quat => [-q[0], -q[1], -q[2], q[3]];
 
 export interface Projectile {
   id: number;
@@ -329,6 +411,10 @@ export class CombatSystem {
   /** Recent C4 events for HUD and audio (about the last second). */
   readonly c4Events: V4C4Event[] = [];
   private readonly boostedBodies = new Set<string>();
+  /** Carbine rounds taken by a tough 20 cm cell that still stands, keyed by cell. */
+  private readonly chipHits = new Map<number, number>();
+  /** Rounds and cutter pulses taken by each vehicle still on the road or rails, keyed by `thrownKey`. */
+  private readonly vehicleDamage = new Map<string, number>();
   private nextId = 1;
   explosions = 0;
   portalTraversals = 0;
@@ -345,6 +431,8 @@ export class CombatSystem {
     this.thrown.clear();
     this.c4Events.length = 0;
     this.boostedBodies.clear();
+    this.chipHits.clear();
+    this.vehicleDamage.clear();
     this.nextId = 1;
     this.explosions = 0;
     this.portalTraversals = 0;
@@ -676,7 +764,7 @@ export class CombatSystem {
   }
 
   /** Make a body dynamic and push it (wrecking cabs, derailing cars, launching dummies, waking rubble). */
-  private pushBody(ref: BodyRef, deltaV: Vec3, owner: number, reason: 'blast' | 'sling' | 'vortex' | 'impact') {
+  private pushBody(ref: BodyRef, deltaV: Vec3, owner: number, reason: 'blast' | 'sling' | 'vortex' | 'impact', spin: Vec3 = [0, 0, 0]) {
     const host = this.host;
     const env = host.trafficEmitter;
     const creditUntil = host.tick + ticksFor(WEAPON_TUNING.sling.creditSec);
@@ -695,7 +783,7 @@ export class CombatSystem {
       }
       case 'cybercab': {
         const cab = ref.cab!;
-        host.traffic.wreckCab(cab, deltaV, reason, env);
+        host.traffic.wreckCab(cab, deltaV, reason, env, spin);
         if (owner >= 0) {
           cab.creditPlayer = owner;
           cab.creditUntilTick = creditUntil;
@@ -943,20 +1031,28 @@ export class CombatSystem {
       const speed = (spec.strength * 4 * falloff * 600) / Math.max(600, island.desc.massKg * 0.5);
       this.pushBody({ kind: 'island', body: island.body, mass: island.desc.massKg, island }, [away[0] * speed, away[1] * speed + 2 * falloff, away[2] * speed], owner, 'blast');
     }
+    // Vehicles: distance to the body, not its centre, so a blast at either end of a car counts.
+    const vehicleSpin = WEAPON_TUNING.vehicle.blastSpin;
     for (const cab of host.traffic.cabs) {
-      const distance = distanceVec3(cab.position, origin);
-      if (distance > spec.blastRadius * 1.25) continue;
-      if (cab.mode === 'driving' && distance > spec.blastRadius) continue;
-      const falloff = clamp(1 - distance / (spec.blastRadius * 1.25), 0, 1);
+      const near = this.vehicleSurfacePoint(cab.position, cab.rotation, CYBERCAB_DIMENSIONS.lengthM, CYBERCAB_DIMENSIONS.widthM, CYBERCAB_DIMENSIONS.heightM, origin);
+      if (near.distance > spec.blastRadius * 1.25) continue;
+      if (cab.mode === 'driving' && near.distance > spec.blastRadius) continue;
+      const falloff = clamp(1 - near.distance / (spec.blastRadius * 1.25), 0, 1);
       const away = normalizeVec3(subtractVec3(cab.position, origin));
-      const speed = spec.strength * 3.2 * falloff;
-      this.pushBody({ kind: 'cybercab', body: cab.body, mass: CYBERCAB_DIMENSIONS.massKg, cab }, [away[0] * speed, Math.max(2, away[1] * speed + 3 * falloff), away[2] * speed], owner, 'blast');
+      const speed = spec.strength * 3.2 * (0.3 + 0.7 * falloff);
+      // Tip the cab over the side away from the blast.
+      const spin = scaleVec3(normalizeVec3(crossVec3([0, 1, 0], [away[0], 0, away[2]])), spec.strength * vehicleSpin * falloff);
+      const ref: BodyRef = { kind: 'cybercab', body: cab.body, mass: CYBERCAB_DIMENSIONS.massKg, cab };
+      this.pushBody(ref, [away[0] * speed, Math.max(2, away[1] * speed + 3 * falloff + 1.5), away[2] * speed], owner, 'blast', spin);
+      this.noteVehicleBlast('cybercab', cab.id, near.point, origin, spec, falloff);
     }
     for (const car of host.traffic.cableCars) {
-      const distance = distanceVec3(car.position, origin);
-      if (distance > spec.blastRadius) continue;
-      if (car.mode !== 'derailed' && spec.strength < 4) continue;
-      const falloff = clamp(1 - distance / spec.blastRadius, 0, 1);
+      const near = this.vehicleSurfacePoint(car.position, car.rotation, CABLE_CAR_DIMENSIONS.lengthM, CABLE_CAR_DIMENSIONS.widthM, CABLE_CAR_DIMENSIONS.heightM, origin);
+      if (near.distance > spec.blastRadius) continue;
+      const falloff = clamp(1 - near.distance / spec.blastRadius, 0, 1);
+      this.noteVehicleBlast('cable_car', car.index, near.point, origin, spec, falloff);
+      // A close rocket or any heavier charge throws a running car off its rails; a far one only scars it.
+      if (car.mode !== 'derailed' && spec.strength * falloff < 1.4 && spec.strength < 4) continue;
       const away = normalizeVec3(subtractVec3(car.position, origin));
       const speed = spec.strength * 1.1 * falloff;
       this.pushBody({ kind: 'cable_car', body: car.body, mass: CABLE_CAR_DIMENSIONS.massKg, car }, [away[0] * speed, 1.5 * falloff, away[2] * speed], owner, 'blast');
@@ -971,6 +1067,34 @@ export class CombatSystem {
     }
   }
 
+  /**
+   * The point of a vehicle's body nearest a blast: its long axis is a segment, its cross-section a
+   * box of the given width and height. `distance` is from the blast to that point.
+   */
+  private vehicleSurfacePoint(position: Vec3, rotation: Quat, length: number, width: number, height: number, origin: Vec3) {
+    const forward = rotateVec3(rotation, [0, 0, 1]);
+    const upward = rotateVec3(rotation, [0, 1, 0]);
+    const mid = addScaledVec3(position, upward, height / 2);
+    const half = Math.max(0, length / 2 - width / 2);
+    const a = addScaledVec3(mid, forward, -half),
+      b = addScaledVec3(mid, forward, half);
+    const { t } = pointSegmentDistance(origin, a, b);
+    const axis = lerpVec3(a, b, t);
+    const offset = subtractVec3(origin, axis);
+    const reach = lengthVec3(offset);
+    const skin = Math.min(width, height) / 2;
+    const point = reach > skin ? addScaledVec3(axis, offset, skin / reach) : copyVec3(origin);
+    return { point, distance: Math.max(0, reach - skin) };
+  }
+
+  /** Tell the client to tear and scorch a vehicle's body where a blast reached it. */
+  private noteVehicleBlast(vehicle: 'cybercab' | 'cable_car', id: number, point: Vec3, origin: Vec3, spec: ExplosionSpec, falloff: number) {
+    const direction = normalizeVec3(subtractVec3(point, origin));
+    // A blast tears a ragged hole but leaves the vehicle readable as itself.
+    const radius = Math.min(0.7, spec.craterRadius * (0.2 + 0.4 * falloff));
+    this.host.emitCombat({ kind: 'vehicle_hit', vehicle, id, point: copyVec3(point), direction: lengthVec3(direction) > 0.5 ? direction : [0, -1, 0], radius, cause: 'blast', tick: this.host.tick });
+  }
+
   private creditDestruction(owner: number, voxels: number) {
     const player = this.host.players[owner];
     if (player) player.stats.voxelsDestroyed += voxels;
@@ -980,13 +1104,20 @@ export class CombatSystem {
   private fireCarbine(player: V4PlayerRuntime, eye: Vec3, direction: Vec3) {
     const host = this.host;
     const t = WEAPON_TUNING.carbine;
-    const hit = this.raycastWorld(eye, direction, t.range, { ignorePlayer: player.index, ignoreAlliesOf: player.index });
-    const reach = hit ? hit.distance : t.range;
-    const defused = this.defuseAlong(eye, direction, reach, player.index);
-    const end = hit ? hit.point : addScaledVec3(eye, direction, t.range);
+    const options: RayQueryOptions = { ignorePlayer: player.index, ignoreAlliesOf: player.index };
+    const traced = this.traceThroughPortals(eye, direction, t.range, options);
+    const hit = traced.hit;
+    // Only the first leg can strike a charge: rounds through a portal are reported from the exit.
+    const firstLeg = traced.segments[0];
+    const defused = this.defuseAlong(eye, direction, distanceVec3(firstLeg.from, firstLeg.to), player.index);
     const struck = defused ? 'charge' : !hit || hit.type === 'water' ? 'none' : hit.type;
-    host.emitCombat({ kind: 'hitscan', player: player.index, weapon: 'kinetic_carbine', from: eye, to: end, hit: struck, tick: host.tick });
+    for (const [index, leg] of traced.segments.entries()) {
+      const last = index === traced.segments.length - 1;
+      host.emitCombat({ kind: 'hitscan', player: player.index, weapon: 'kinetic_carbine', from: leg.from, to: leg.to, hit: last ? struck : 'none', tick: host.tick });
+      if (defused) break;
+    }
     if (defused || !hit) return;
+    const shot = traced.direction;
     if (hit.type === 'player') {
       const victim = host.players[hit.playerIndex];
       if (!host.isEnemy(player.index, victim.index)) return;
@@ -995,26 +1126,58 @@ export class CombatSystem {
       host.damagePlayer(victim.index, critical ? t.headDamage : t.bodyDamage, player.index, 'ELIMINATION', eye, { critical });
       // Breaking the shield adds one shove along the shot.
       if (shieldBefore > 0 && victim.shield <= 0) {
-        applyKnockback(victim.mover, scaleVec3(direction, t.shieldBreakShove));
+        applyKnockback(victim.mover, scaleVec3(shot, t.shieldBreakShove));
         host.creditPlayer(victim.index, player.index);
       }
     } else if (hit.type === 'body') {
       const ref = this.bodyRef(hit.owner);
-      if (ref && ref.kind === 'dummy') this.pushBody(ref, scaleVec3(direction, 3), player.index, 'impact');
-      else if (ref && ref.body.bodyType() === R.RigidBodyType.Dynamic) ref.body.applyImpulseAtPoint({ x: direction[0] * 60, y: direction[1] * 60, z: direction[2] * 60 }, { x: hit.point[0], y: hit.point[1], z: hit.point[2] }, true);
-    } else if (hit.type === 'voxel' && WOOD_AND_GLASS.has(hit.material)) {
-      // One exposed 20 cm block of wood or glass per hit.
-      const inside = addScaledVec3(hit.point, hit.normal, -0.05);
-      const center: Vec3 = [voxelCenterX(voxelIndexX(inside[0])), voxelCenterY(voxelIndexY(inside[1])), voxelCenterZ(voxelIndexZ(inside[2]))];
-      const result = host.fracture.carveSphere({ kind: 'sphere', center, radiusM: 0.14, strength: 3, seed: (host.tick * 31 + player.index) | 0, exposeStuds: false }, 'carbine', player.index);
-      this.creditDestruction(player.index, result.voxelsRemoved);
+      if (ref && (ref.kind === 'cybercab' || ref.kind === 'cable_car')) this.strikeVehicle(ref, hit.point, shot, 'bullet', player.index);
+      else if (ref && ref.kind === 'dummy') this.pushBody(ref, scaleVec3(shot, 3), player.index, 'impact');
+      else if (ref && ref.body.bodyType() === R.RigidBodyType.Dynamic) ref.body.applyImpulseAtPoint({ x: shot[0] * 60, y: shot[1] * 60, z: shot[2] * 60 }, { x: hit.point[0], y: hit.point[1], z: hit.point[2] }, true);
+    } else if (hit.type === 'voxel') this.chipVoxel(player.index, hit, shot);
+  }
+
+  /**
+   * A carbine round on a destructible surface. Soft material (plaster, glass, slate, foliage) loses
+   * the 20 cm cell it struck at once; tough material (brick, timber, stone, paving) is pocked and
+   * scorched by the first round and loses the cell to the second. Fine 6.67 cm facade cells around
+   * the impact chip away on every round. Metal only sparks. A burst walks through a wall one cell
+   * at a time, so half a magazine opens a hole to see and shoot through.
+   */
+  private chipVoxel(owner: number, hit: WorldRayHit, direction: Vec3) {
+    const host = this.host;
+    const t = WEAPON_TUNING.carbine;
+    const inside = addScaledVec3(hit.point, direction, 0.05);
+    const ix = voxelIndexX(inside[0]),
+      iy = voxelIndexY(inside[1]),
+      iz = voxelIndexZ(inside[2]);
+    const material = host.field.get(ix, iy, iz) || hit.material;
+    const strength = MATERIAL_PROPERTIES[material]?.strength ?? 1;
+    const needed = strength <= t.softStrength ? 1 : strength <= t.toughStrength ? 2 : 0;
+    const key = ix + 4096 * (iy + 4096 * iz);
+    const count = (this.chipHits.get(key) ?? 0) + 1;
+    const seed = (host.tick * 31 + owner * 7 + count) | 0;
+    let removed = 0;
+    if (needed > 0 && count >= needed) {
+      this.chipHits.delete(key);
+      const center: Vec3 = [voxelCenterX(ix), voxelCenterY(iy), voxelCenterZ(iz)];
+      removed = host.fracture.carveSphere({ kind: 'sphere', center, radiusM: t.holeRadiusM, strength: Math.max(3, strength + 1), seed, exposeStuds: false, scorchRadiusM: t.holeRadiusM * 1.6 }, 'carbine', owner).voxelsRemoved;
+    } else {
+      if (needed > 0) this.chipHits.set(key, count);
+      // Below the cell's strength: the 20 cm cell stays, fine cells chip and the face is pocked.
+      const pock = needed > 0 ? Math.max(1.5, strength * 0.75) : 1.2;
+      removed = host.fracture.carveSphere({ kind: 'sphere', center: addScaledVec3(hit.point, direction, 0.02), radiusM: t.chipRadiusM, strength: pock, seed, exposeStuds: false, scorchRadiusM: t.chipRadiusM * 1.5 }, 'carbine', owner).voxelsRemoved;
     }
+    this.creditDestruction(owner, removed);
   }
 
   private updateCutter(player: V4PlayerRuntime, input: V4PlayerInput) {
     const t = WEAPON_TUNING.cutter;
     const cutter = player.cutter;
-    if (!input.fire || !player.triggerReady || cutter.lockTicks > 0) return;
+    if (!input.fire || !player.triggerReady || cutter.lockTicks > 0) {
+      cutter.lastCut = null;
+      return;
+    }
     player.spawnProtectionTicks = 0;
     cutter.heatSec += FIXED_STEP_SEC;
     cutter.contactSec += FIXED_STEP_SEC;
@@ -1025,63 +1188,194 @@ export class CombatSystem {
     if (cutter.heatSec >= t.maxHeatSec - 1e-9) {
       cutter.lockTicks = ticksFor(t.coolLockSec);
       cutter.contactSec = 0;
+      cutter.lastCut = null;
       this.host.emitCombat({ kind: 'cutter_overheated', player: player.index, tick: this.host.tick });
     }
   }
 
+  /**
+   * One cutter pulse: a molten capsule through the struck surface, `depthM` deep, wide enough to
+   * take every 20 cm cell the beam crosses. When the aim has moved along the same surface since the
+   * last pulse, the kerf between the two points is cut too, so a sweep leaves a continuous slot and
+   * tracing an outline drops a door out of a wall.
+   */
   private cutterPulse(player: V4PlayerRuntime) {
     const host = this.host;
     const t = WEAPON_TUNING.cutter;
     const eye = eyePosition(player.mover);
     const direction = viewDirection(player.mover.yaw, player.mover.pitch);
-    const hit = this.raycastWorld(eye, direction, t.range, { ignorePlayer: player.index, ignoreAlliesOf: player.index, water: false });
-    const defused = this.defuseAlong(eye, direction, hit ? hit.distance : t.range, player.index);
-    const end = hit ? hit.point : addScaledVec3(eye, direction, t.range);
-    host.emitCombat({ kind: 'hitscan', player: player.index, weapon: 'thermal_cutter', from: eye, to: end, hit: defused ? 'charge' : hit ? (hit.type === 'water' ? 'none' : hit.type) : 'none', tick: host.tick });
+    const traced = this.traceThroughPortals(eye, direction, t.range, { ignorePlayer: player.index, ignoreAlliesOf: player.index, water: false });
+    const hit = traced.hit;
+    const firstLeg = traced.segments[0];
+    const defused = this.defuseAlong(eye, direction, distanceVec3(firstLeg.from, firstLeg.to), player.index);
+    const struck = defused ? 'charge' : hit ? (hit.type === 'water' ? 'none' : hit.type) : 'none';
+    for (const [index, leg] of traced.segments.entries()) {
+      const last = index === traced.segments.length - 1;
+      host.emitCombat({ kind: 'hitscan', player: player.index, weapon: 'thermal_cutter', from: leg.from, to: leg.to, hit: last ? struck : 'none', tick: host.tick });
+      if (defused) break;
+    }
     player.shotsFired++;
+    const previous = player.cutter.lastCut;
+    player.cutter.lastCut = null;
     if (defused || !hit) return;
+    const beam = traced.direction;
     if (hit.type === 'player') {
       if (host.isEnemy(player.index, hit.playerIndex)) host.damagePlayer(hit.playerIndex, t.damage, player.index, 'ELIMINATION', eye);
       return;
     }
     if (hit.type === 'body') {
       const ref = this.bodyRef(hit.owner);
-      if (ref?.kind === 'cybercab' && ref.cab!.mode === 'driving') this.pushBody(ref, [0, 1, 0], player.index, 'impact');
+      if (ref && (ref.kind === 'cybercab' || ref.kind === 'cable_car')) this.strikeVehicle(ref, hit.point, beam, 'cutter', player.index);
       return;
     }
-    if (hit.type === 'voxel' || hit.type === 'ground') {
-      const start = addScaledVec3(hit.point, direction, -0.1);
-      const finish = addScaledVec3(hit.point, direction, t.depthM);
-      const result = host.fracture.carveBeam({ kind: 'beam', start, end: finish, radiusM: t.cutRadius, strength: t.strength }, 'cutter', player.index);
-      if (hit.type === 'ground') host.markGroundDirty(hit.point[0], hit.point[2], 1.5);
-      this.creditDestruction(player.index, result.voxelsRemoved);
+    if (hit.type !== 'voxel' && hit.type !== 'ground') return;
+    let removed = 0;
+    const cut = (point: Vec3) => {
+      const start = addScaledVec3(point, beam, -0.1);
+      const finish = addScaledVec3(point, beam, t.depthM);
+      removed += host.fracture.carveBeam({ kind: 'beam', start, end: finish, radiusM: t.cutRadius, strength: t.strength }, 'cutter', player.index).voxelsRemoved;
+    };
+    if (previous && hit.type === 'voxel' && dotVec3(previous.normal, hit.normal) > 0.9) {
+      const gap = distanceVec3(previous.point, hit.point);
+      if (gap > t.sweepStepM && gap <= t.sweepMaxM) {
+        const steps = Math.min(8, Math.ceil(gap / t.sweepStepM));
+        for (let step = 1; step < steps; step++) cut(lerpVec3(previous.point, hit.point, step / steps));
+      }
     }
+    cut(hit.point);
+    if (hit.type === 'ground') host.markGroundDirty(hit.point[0], hit.point[2], 1.5);
+    else player.cutter.lastCut = { point: copyVec3(hit.point), normal: copyVec3(hit.normal) };
+    this.creditDestruction(player.index, removed);
+  }
+
+  // ---------------------------------------------------------------- vehicles
+  /**
+   * A round or cutter pulse on a Cybercab or cable car: the client dents and burns its voxel body
+   * where it was struck; accumulated damage wrecks a driving cab or derails a running car, and a
+   * wreck already loose is shoved by each hit.
+   */
+  private strikeVehicle(ref: BodyRef, point: Vec3, direction: Vec3, cause: 'bullet' | 'cutter', owner: number) {
+    const host = this.host;
+    const t = WEAPON_TUNING.vehicle;
+    const cab = ref.kind === 'cybercab' ? ref.cab! : null;
+    const car = ref.kind === 'cable_car' ? ref.car! : null;
+    const key = cab ? thrownKey('cybercab', cab.id) : thrownKey('cable_car', car!.index);
+    const total = (this.vehicleDamage.get(key) ?? 0) + (cause === 'bullet' ? t.bulletDamage : t.cutterDamage);
+    this.vehicleDamage.set(key, total);
+    host.emitCombat({
+      kind: 'vehicle_hit',
+      vehicle: cab ? 'cybercab' : 'cable_car',
+      id: cab ? cab.id : car!.index,
+      point: copyVec3(point),
+      direction: copyVec3(direction),
+      radius: cause === 'bullet' ? t.bulletDentM : t.cutterDentM,
+      cause,
+      tick: host.tick,
+    });
+    const loose = cab ? cab.mode === 'wrecked' : car!.mode === 'derailed';
+    if (!loose) {
+      const limit = cab ? t.cabWreckDamage : t.carDerailDamage;
+      if (total >= limit) this.pushBody(ref, [direction[0] * 2.5, 1.5, direction[2] * 2.5], owner, cab ? 'impact' : 'blast');
+      return;
+    }
+    const shove = (cause === 'bullet' ? t.bulletShoveMps : t.cutterShoveMps) * ref.mass;
+    ref.body.applyImpulseAtPoint({ x: direction[0] * shove, y: direction[1] * shove, z: direction[2] * shove }, { x: point[0], y: point[1], z: point[2] }, true);
   }
 
   // ---------------------------------------------------------------- portals
+  /**
+   * Portal Ring shot. The whole elliptical opening must lie flat on solid backing with open air in
+   * front: nine points (centre and eight round the rim) are tested. A footprint that hangs past a
+   * roof edge or corner slides up to `slideM` onto the wall; one that cannot fit fizzles.
+   * Returns false only when the shot met nothing to strike.
+   */
   private placePortal(player: V4PlayerRuntime, eye: Vec3, direction: Vec3) {
+    const host = this.host;
     const hit = this.raycastWorld(eye, direction, WEAPON_TUNING.portal.range, { ignorePlayer: player.index, players: false, bodies: false, water: false });
-    if (!hit || (hit.type !== 'voxel' && hit.type !== 'ground')) return false;
-    return this.setPortal(player.index, player.nextPortal, hit.point, hit.normal) !== null;
+    if (!hit) return false;
+    const end = player.nextPortal;
+    const fitted = hit.type === 'voxel' || hit.type === 'ground' ? this.fitPortal(player, hit.point, hit.normal) : null;
+    if (!fitted) {
+      host.emitCombat({ kind: 'portal_rejected', player: player.index, end, position: copyVec3(hit.point), normal: copyVec3(hit.normal), tick: host.tick });
+      return true;
+    }
+    this.setPortal(player.index, end, fitted, hit.normal);
+    return true;
   }
 
-  /** Place one end of a player's portal pair on a surface (weapon use and tests). */
+  /** The in-plane axes of a portal on a surface with normal `n`: wall rings stand upright. */
+  private portalAxes(player: V4PlayerRuntime, n: Vec3) {
+    const reference: Vec3 = Math.abs(n[1]) > 0.7 ? viewDirection(player.mover.yaw, 0) : [0, 1, 0];
+    const right = normalizeVec3(crossVec3(reference, n));
+    const up = normalizeVec3(crossVec3(n, right));
+    return { right, up };
+  }
+
+  /** Lift a wall ring so its lower rim clears the street. */
+  private standOnStreet(center: Vec3, n: Vec3) {
+    if (Math.abs(n[1]) > 0.7) return center;
+    const half = WEAPON_TUNING.portal.halfHeight;
+    const ground = this.host.groundHeightAt(center[0], center[2]);
+    if (center[1] - half < ground + 0.02) center[1] = ground + half + 0.02;
+    return center;
+  }
+
+  /** A surface point (on the plane of the hit) where the whole opening fits, nearest first, or null. */
+  fitPortal(player: V4PlayerRuntime, point: Vec3, normal: Vec3): Vec3 | null {
+    const n = normalizeVec3(normal);
+    if (lengthVec3(n) < 0.5) return null;
+    const t = WEAPON_TUNING.portal;
+    const { right, up } = this.portalAxes(player, n);
+    const candidates: { du: number; dv: number; d2: number }[] = [];
+    const steps = Math.round(t.slideM / t.slideStepM);
+    for (let i = -steps; i <= steps; i++)
+      for (let j = -steps; j <= steps; j++) {
+        const du = i * t.slideStepM,
+          dv = j * t.slideStepM;
+        const d2 = du * du + dv * dv;
+        if (d2 <= t.slideM * t.slideM + 1e-9) candidates.push({ du, dv, d2 });
+      }
+    // Nearest first; ties prefer a vertical slide (off a roof edge) over a sideways one.
+    candidates.sort((a, b) => a.d2 - b.d2 || Math.abs(a.du) - Math.abs(b.du) || a.dv - b.dv || a.du - b.du);
+    for (const { du, dv } of candidates) {
+      const center = this.standOnStreet(addScaledVec3(addScaledVec3(point, right, du), up, dv), n);
+      if (this.portalFootprintClear(center, n, right, up)) return center;
+    }
+    return null;
+  }
+
+  /**
+   * The footprint test over `PORTAL_FOOTPRINT` (the nine-point grid of centre and rim octants,
+   * densified so a window or gap between samples is still found). Each point needs solid backing
+   * just behind the plane and open air just in front.
+   */
+  portalFootprintClear(center: Vec3, n: Vec3, right: Vec3, up: Vec3) {
+    const host = this.host;
+    const t = WEAPON_TUNING.portal;
+    const floor = n[1] > 0.7;
+    for (const [angle, reach] of PORTAL_FOOTPRINT) {
+      const s = addScaledVec3(addScaledVec3(center, right, Math.cos(angle) * t.halfWidth * reach), up, Math.sin(angle) * t.halfHeight * reach);
+      const behind = addScaledVec3(s, n, -t.backingDepthM);
+      const ahead = addScaledVec3(s, n, t.clearanceM);
+      const groundBehind = host.groundHeightAt(behind[0], behind[2]);
+      const backed = host.field.isSolidAt(behind[0], behind[1], behind[2]) || (floor && Math.abs(s[1] - host.groundHeightAt(s[0], s[2])) < 0.3) || behind[1] <= groundBehind;
+      if (!backed) return false;
+      if (host.field.isSolidAt(ahead[0], ahead[1], ahead[2]) || ahead[1] < host.groundHeightAt(ahead[0], ahead[2]) - 0.02) return false;
+    }
+    return true;
+  }
+
+  /** Place one end of a player's portal pair, centred at `point` on a surface (tests and the network). */
   setPortal(playerIndex: number, end: 0 | 1, point: Vec3, normal: Vec3): PortalEnd | null {
     const host = this.host;
     const player = host.players[playerIndex];
     const n = normalizeVec3(normal);
     if (lengthVec3(n) < 0.5) return null;
     const t = WEAPON_TUNING.portal;
-    const reference: Vec3 = Math.abs(n[1]) > 0.7 ? viewDirection(player.mover.yaw, 0) : [0, 1, 0];
-    const right = normalizeVec3(crossVec3(reference, n));
-    const up = normalizeVec3(crossVec3(n, right));
-    const center = addScaledVec3(point, n, 0.05);
-    // A wall ring stands on the street so that a Cybercab can drive straight through.
-    if (Math.abs(n[1]) <= 0.7) {
-      const ground = host.groundHeightAt(center[0], center[2]);
-      if (center[1] - t.halfExtent < ground + 0.02) center[1] = ground + t.halfExtent + 0.02;
-    }
-    const portal: PortalEnd = { center, normal: n, right, up, halfExtent: t.halfExtent, probe: addScaledVec3(point, n, -0.1), placedTick: host.tick };
+    const { right, up } = this.portalAxes(player, n);
+    // A wall ring stands on the street so that a player can walk straight through.
+    const center = this.standOnStreet(addScaledVec3(point, n, 0.05), n);
+    const portal: PortalEnd = { center, normal: n, right, up, halfWidth: t.halfWidth, halfHeight: t.halfHeight, probe: addScaledVec3(center, n, -0.15), placedTick: host.tick };
     player.portals[end] = portal;
     player.nextPortal = end === 0 ? 1 : 0;
     player.portalExpireTick = host.tick + ticksFor(t.lifetimeSec);
@@ -1105,15 +1399,60 @@ export class CombatSystem {
     }
   }
 
-  /** Exit velocity: the into-portal component leaves along the exit normal and tangential motion carries over. */
-  static portalExitVelocity(velocity: Vec3, inNormal: Vec3, outNormal: Vec3, scale: number) {
+  /**
+   * Carry a vector through a linked pair: coordinates in the entry's (right, up, normal) frame
+   * come out in the exit's frame turned half a turn about its up axis, so what goes into the
+   * entry's face leaves the exit's face. A proper rotation: lengths and handedness are kept.
+   */
+  static portalDirection(entry: PortalEnd, exit: PortalEnd, v: Vec3): Vec3 {
+    const x = dotVec3(v, entry.right),
+      y = dotVec3(v, entry.up),
+      z = dotVec3(v, entry.normal);
+    return addScaledVec3(addScaledVec3(scaleVec3(exit.right, -x), exit.up, y), exit.normal, -z);
+  }
+
+  /** A point near the entry plane, carried to the same place relative to the exit. */
+  static portalPoint(entry: PortalEnd, exit: PortalEnd, p: Vec3): Vec3 {
+    return addVec3(exit.center, CombatSystem.portalDirection(entry, exit, subtractVec3(p, entry.center)));
+  }
+
+  /** The rotation `portalDirection` applies, as a quaternion (for bodies). */
+  static portalRotation(entry: PortalEnd, exit: PortalEnd): Quat {
+    const c0 = CombatSystem.portalDirection(entry, exit, [1, 0, 0]),
+      c1 = CombatSystem.portalDirection(entry, exit, [0, 1, 0]),
+      c2 = CombatSystem.portalDirection(entry, exit, [0, 0, 1]);
+    // Columns c0, c1, c2 of the rotation matrix; element (row r, column c) is c<c>[r].
+    const m00 = c0[0], m01 = c1[0], m02 = c2[0];
+    const m10 = c0[1], m11 = c1[1], m12 = c2[1];
+    const m20 = c0[2], m21 = c1[2], m22 = c2[2];
+    const trace = m00 + m11 + m22;
+    let q: Quat;
+    if (trace > 0) {
+      const s = Math.sqrt(trace + 1) * 2;
+      q = [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, s / 4];
+    } else if (m00 > m11 && m00 > m22) {
+      const s = Math.sqrt(1 + m00 - m11 - m22) * 2;
+      q = [s / 4, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s];
+    } else if (m11 > m22) {
+      const s = Math.sqrt(1 + m11 - m00 - m22) * 2;
+      q = [(m01 + m10) / s, s / 4, (m12 + m21) / s, (m02 - m20) / s];
+    } else {
+      const s = Math.sqrt(1 + m22 - m00 - m11) * 2;
+      q = [(m02 + m20) / s, (m12 + m21) / s, s / 4, (m10 - m01) / s];
+    }
+    return quatNormalize(q);
+  }
+
+  /**
+   * Exit velocity: the velocity carried through the pair's frames, times `scale`. A grazing entry
+   * still leaves the exit face at a fifth of its speed or more, so it cannot skim back into the wall.
+   */
+  static portalExitVelocity(velocity: Vec3, entry: PortalEnd, exit: PortalEnd, scale: number) {
     const speed = lengthVec3(velocity);
-    if (speed < 1e-6) return { velocity: scaleVec3(outNormal, 0.5), speedIn: 0, speedOut: 0.5 };
-    const into = -dotVec3(velocity, inNormal);
-    const tangential = addScaledVec3(velocity, inNormal, into);
-    const projected = addScaledVec3(tangential, outNormal, -dotVec3(tangential, outNormal));
-    const along = Math.max(into, 0.2 * speed);
-    const direction = normalizeVec3(addScaledVec3(projected, outNormal, along));
+    if (speed < 1e-6) return { velocity: scaleVec3(exit.normal, 0.5), speedIn: 0, speedOut: 0.5 };
+    let direction = normalizeVec3(CombatSystem.portalDirection(entry, exit, velocity));
+    const along = dotVec3(direction, exit.normal);
+    if (along < 0.2) direction = normalizeVec3(addScaledVec3(direction, exit.normal, 0.2 - along));
     const speedOut = speed * scale;
     return { velocity: scaleVec3(direction, speedOut), speedIn: speed, speedOut };
   }
@@ -1128,9 +1467,23 @@ export class CombatSystem {
     return pairs;
   }
 
+  /** Inside the elliptical opening (grown by `margin` metres). */
   private insideOpening(point: Vec3, portal: PortalEnd, margin = 0) {
     const offset = subtractVec3(point, portal.center);
-    return Math.abs(dotVec3(offset, portal.right)) <= portal.halfExtent + margin && Math.abs(dotVec3(offset, portal.up)) <= portal.halfExtent + margin;
+    const u = dotVec3(offset, portal.right) / (portal.halfWidth + margin);
+    const v = dotVec3(offset, portal.up) / (portal.halfHeight + margin);
+    return u * u + v * v <= 1;
+  }
+
+  /** Keep an in-plane offset inside the opening, `inset` metres from its rim. */
+  private clampToOpening(offset: Vec3, portal: PortalEnd, inset: number): Vec3 {
+    const u = dotVec3(offset, portal.right),
+      v = dotVec3(offset, portal.up);
+    const a = Math.max(0.05, portal.halfWidth - inset),
+      b = Math.max(0.05, portal.halfHeight - inset);
+    const k = Math.hypot(u / a, v / b);
+    const s = k > 1 ? 1 / k : 1;
+    return addScaledVec3(scaleVec3(portal.right, u * s), portal.up, v * s);
   }
 
   private tryProjectilePortal(projectile: Projectile, direction: Vec3, length: number) {
@@ -1140,9 +1493,12 @@ export class CombatSystem {
       const s1 = s0 + dotVec3(direction, entry.normal) * length;
       if (!(s0 > 0 && s1 <= 0)) continue;
       const t = s0 / (s0 - s1);
-      if (!this.insideOpening(addScaledVec3(projectile.position, direction, length * t), entry)) continue;
-      const mapped = CombatSystem.portalExitVelocity(projectile.velocity, entry.normal, exit.normal, projectile.portalBoostSpent ? 1 : WEAPON_TUNING.portal.exitScale);
-      projectile.position = addScaledVec3(exit.center, exit.normal, 0.3);
+      const crossing = addScaledVec3(projectile.position, direction, length * t);
+      if (!this.insideOpening(crossing, entry)) continue;
+      const mapped = CombatSystem.portalExitVelocity(projectile.velocity, entry, exit, projectile.portalBoostSpent ? 1 : WEAPON_TUNING.portal.exitScale);
+      // The same spot of the opening, carried across; the remaining travel this tick is dropped.
+      projectile.position = addScaledVec3(CombatSystem.portalPoint(entry, exit, crossing), exit.normal, 0.3);
+      projectile.previousPosition = copyVec3(projectile.position);
       projectile.velocity = mapped.velocity;
       projectile.lastPortalTick = this.host.tick;
       projectile.portalBoostSpent = true;
@@ -1151,6 +1507,39 @@ export class CombatSystem {
       return true;
     }
     return false;
+  }
+
+  /**
+   * A hitscan ray (carbine, cutter) that enters a linked opening before it meets anything else
+   * continues from the exit. Returns the ray segments travelled and the final hit.
+   */
+  private traceThroughPortals(origin: Vec3, direction: Vec3, range: number, options: RayQueryOptions) {
+    let from = origin,
+      dir = direction,
+      left = range;
+    const segments: { from: Vec3; to: Vec3 }[] = [];
+    for (let pass = 0; pass < 3; pass++) {
+      const hit = this.raycastWorld(from, dir, left, options);
+      let through: { entry: PortalEnd; exit: PortalEnd; t: number } | null = null;
+      for (const { entry, exit } of this.portalPairs()) {
+        const facing = -dotVec3(dir, entry.normal);
+        if (facing <= 1e-4) continue;
+        const t = dotVec3(subtractVec3(from, entry.center), entry.normal) / facing;
+        if (t <= 1e-3 || t > (hit ? hit.distance + 0.06 : left) || (through && t >= through.t)) continue;
+        if (!this.insideOpening(addScaledVec3(from, dir, t), entry)) continue;
+        through = { entry, exit, t };
+      }
+      if (!through) {
+        segments.push({ from, to: hit ? hit.point : addScaledVec3(from, dir, left) });
+        return { hit, segments, direction: dir, origin: from };
+      }
+      const crossing = addScaledVec3(from, dir, through.t);
+      segments.push({ from, to: crossing });
+      left -= through.t;
+      from = addScaledVec3(CombatSystem.portalPoint(through.entry, through.exit, crossing), through.exit.normal, 0.02);
+      dir = normalizeVec3(CombatSystem.portalDirection(through.entry, through.exit, dir));
+    }
+    return { hit: null, segments, direction: dir, origin: from };
   }
 
   private noteTraversal(entity: 'player' | 'projectile' | 'body', id: number, owner: number, speedIn: number, speedOut: number) {
@@ -1162,7 +1551,8 @@ export class CombatSystem {
   /**
    * Player traversal, run just before the movement step: the AABB will reach the opening this
    * tick while moving into it. Checking first lets floor and wall rings swallow the player before
-   * voxel collision stops them. An obstructed exit rejects the transit.
+   * voxel collision stops them. An obstructed exit rejects the transit. Position, velocity and view
+   * are all carried through the pair's frames.
    */
   traversePlayerPortal(player: V4PlayerRuntime) {
     const host = this.host;
@@ -1176,9 +1566,11 @@ export class CombatSystem {
       const s = dotVec3(subtractVec3(center, entry.center), entry.normal);
       const extent = Math.abs(entry.normal[0]) * APEX_TUNING.halfWidth + Math.abs(entry.normal[1]) * (height / 2) + Math.abs(entry.normal[2]) * APEX_TUNING.halfWidth;
       if (s > extent + 0.08 + closingSpeed * FIXED_STEP_SEC || s < -0.6) continue;
-      if (!this.insideOpening(addScaledVec3(center, entry.normal, -s), entry)) continue;
+      const onPlane = addScaledVec3(center, entry.normal, -s);
+      if (!this.insideOpening(onPlane, entry)) continue;
       const exitExtent = Math.abs(exit.normal[0]) * APEX_TUNING.halfWidth + Math.abs(exit.normal[1]) * (height / 2) + Math.abs(exit.normal[2]) * APEX_TUNING.halfWidth;
-      let exitCenter = addScaledVec3(exit.center, exit.normal, exitExtent + 0.12);
+      const across = this.clampToOpening(CombatSystem.portalDirection(entry, exit, subtractVec3(onPlane, entry.center)), exit, 0.3);
+      let exitCenter = addScaledVec3(addVec3(exit.center, across), exit.normal, exitExtent + 0.12);
       let clear = false;
       for (let attempt = 0; attempt < 4 && !clear; attempt++) {
         const feet: Vec3 = [exitCenter[0], exitCenter[1] - height / 2, exitCenter[2]];
@@ -1188,9 +1580,12 @@ export class CombatSystem {
         if (!clear) exitCenter = addScaledVec3(exitCenter, exit.normal, 0.25);
       }
       if (!clear) continue;
-      const mapped = CombatSystem.portalExitVelocity(mover.velocity, entry.normal, exit.normal, player.portalBoostSpent ? 1 : WEAPON_TUNING.portal.exitScale);
-      const yaw = Math.abs(mapped.velocity[0]) + Math.abs(mapped.velocity[2]) > 0.2 ? Math.atan2(-mapped.velocity[0], -mapped.velocity[2]) : mover.yaw;
-      const pitch = mover.pitch;
+      const mapped = CombatSystem.portalExitVelocity(mover.velocity, entry, exit, player.portalBoostSpent ? 1 : WEAPON_TUNING.portal.exitScale);
+      // The view turns with the pair, as walking through a doorway into another street.
+      const look = CombatSystem.portalDirection(entry, exit, viewDirection(mover.yaw, mover.pitch));
+      const level = Math.hypot(look[0], look[2]);
+      const yaw = level > 0.05 ? Math.atan2(-look[0], -look[2]) : Math.abs(mapped.velocity[0]) + Math.abs(mapped.velocity[2]) > 0.2 ? Math.atan2(-mapped.velocity[0], -mapped.velocity[2]) : mover.yaw;
+      const pitch = clamp(Math.atan2(look[1], Math.max(level, 1e-6)), -1.45, 1.45);
       placeMover(mover, [exitCenter[0], exitCenter[1] - height / 2, exitCenter[2]], yaw, mapped.velocity);
       mover.pitch = pitch;
       player.previousPosition = copyVec3(mover.position);
@@ -1207,27 +1602,34 @@ export class CombatSystem {
     return false;
   }
 
-  /** Wrecked cabs, loose rubble and dummy torsos crossing an opening. */
+  /** Wrecked cabs, loose rubble and dummy torsos crossing an opening keep momentum, spin and attitude. */
   private stepBodyPortals() {
     const host = this.host;
     const pairs = this.portalPairs();
     if (pairs.length === 0) return;
     const until = host.tick + ticksFor(WEAPON_TUNING.portal.creditSec);
-    const visit = (key: string, position: Vec3, previous: Vec3, body: R.RigidBody, id: number, snap: (target: Vec3) => void, credit: (owner: number) => void) => {
+    const visit = (key: string, position: Vec3, previous: Vec3, body: R.RigidBody, id: number, snap: (target: Vec3, rotation: Quat) => void, credit: (owner: number) => void) => {
       for (const { owner, entry, exit } of pairs) {
         const s0 = dotVec3(subtractVec3(previous, entry.center), entry.normal);
         const s1 = dotVec3(subtractVec3(position, entry.center), entry.normal);
         if (!(s0 > 0 && s1 <= 0.4)) continue;
-        if (!this.insideOpening(addScaledVec3(position, entry.normal, -s1), entry, 0.6)) continue;
+        const onPlane = addScaledVec3(position, entry.normal, -s1);
+        if (!this.insideOpening(onPlane, entry, 0.6)) continue;
         const velocity = fromRapierVector(body.linvel());
         if (-dotVec3(velocity, entry.normal) < 0.5) continue;
-        const mapped = CombatSystem.portalExitVelocity(velocity, entry.normal, exit.normal, this.boostedBodies.has(key) ? 1 : WEAPON_TUNING.portal.exitScale);
+        const mapped = CombatSystem.portalExitVelocity(velocity, entry, exit, this.boostedBodies.has(key) ? 1 : WEAPON_TUNING.portal.exitScale);
         this.boostedBodies.add(key);
-        const target = addScaledVec3(exit.center, exit.normal, 2.2);
+        const across = this.clampToOpening(CombatSystem.portalDirection(entry, exit, subtractVec3(onPlane, entry.center)), exit, 0);
+        const target = addScaledVec3(addVec3(exit.center, across), exit.normal, 2.2);
+        const turn = CombatSystem.portalRotation(entry, exit);
+        const rotation = quatNormalize(quatMultiply(turn, fromRapierRotation(body.rotation())));
+        const spin = CombatSystem.portalDirection(entry, exit, fromRapierVector(body.angvel()));
         body.setTranslation({ x: target[0], y: target[1], z: target[2] }, true);
+        body.setRotation({ x: rotation[0], y: rotation[1], z: rotation[2], w: rotation[3] }, true);
         body.setLinvel({ x: mapped.velocity[0], y: mapped.velocity[1], z: mapped.velocity[2] }, true);
+        body.setAngvel({ x: spin[0], y: spin[1], z: spin[2] }, true);
         // Both ends of the interpolation pair move together, so renderers never blend across the opening.
-        snap(target);
+        snap(target, rotation);
         credit(owner);
         this.noteTraversal('body', id, owner, mapped.speedIn, mapped.speedOut);
         return;
@@ -1235,9 +1637,11 @@ export class CombatSystem {
     };
     for (const island of host.fracture.islands) {
       if (island.settled || island.desc.massKg > 5000) continue;
-      const snap = (target: Vec3) => {
+      const snap = (target: Vec3, rotation: Quat) => {
         island.position = copyVec3(target);
         island.previousPosition = copyVec3(target);
+        island.rotation = copyQuat(rotation);
+        island.previousRotation = copyQuat(rotation);
       };
       visit(thrownKey('island', island.islandId), island.position, island.previousPosition, island.body, island.islandId, snap, (owner) => {
         island.creditPlayer = owner;
@@ -1246,13 +1650,45 @@ export class CombatSystem {
     }
     for (const cab of host.traffic.cabs) {
       if (cab.mode !== 'wrecked') continue;
-      const snap = (target: Vec3) => {
+      const snap = (target: Vec3, rotation: Quat) => {
         cab.position = copyVec3(target);
         cab.previousPosition = copyVec3(target);
+        cab.rotation = copyQuat(rotation);
+        cab.previousRotation = copyQuat(rotation);
       };
       visit(thrownKey('cybercab', cab.id), cab.position, cab.previousPosition, cab.body, cab.id, snap, (owner) => {
         cab.creditPlayer = owner;
         cab.creditUntilTick = until;
+      });
+    }
+    for (const dummy of host.traffic.dummies) {
+      if (dummy.mode !== 'ragdoll') continue;
+      const torso = dummy.parts[0];
+      const snap = (target: Vec3, rotation: Quat) => {
+        // Limbs follow the torso across, keeping their offsets turned with it.
+        const turn = quatMultiply(rotation, quatConjugate(torso.rotation));
+        for (const part of dummy.parts) {
+          if (part === torso) continue;
+          const offset = rotateVec3(turn, subtractVec3(part.position, torso.position));
+          const placed = addVec3(target, offset);
+          const partRotation = quatNormalize(quatMultiply(turn, part.rotation));
+          const v = rotateVec3(turn, fromRapierVector(part.body.linvel()));
+          part.body.setTranslation({ x: placed[0], y: placed[1], z: placed[2] }, true);
+          part.body.setRotation({ x: partRotation[0], y: partRotation[1], z: partRotation[2], w: partRotation[3] }, true);
+          part.body.setLinvel({ x: v[0], y: v[1], z: v[2] }, true);
+          part.position = placed;
+          part.previousPosition = copyVec3(placed);
+          part.rotation = partRotation;
+          part.previousRotation = copyQuat(partRotation);
+        }
+        torso.position = copyVec3(target);
+        torso.previousPosition = copyVec3(target);
+        torso.rotation = copyQuat(rotation);
+        torso.previousRotation = copyQuat(rotation);
+      };
+      visit(thrownKey('dummy', dummy.index), torso.position, torso.previousPosition, torso.body, dummy.index, snap, (owner) => {
+        dummy.creditPlayer = owner;
+        dummy.creditUntilTick = until;
       });
     }
   }
@@ -1945,7 +2381,16 @@ export class CombatSystem {
       snapshot.projectiles.push({ id: projectile.id, kind: projectile.kind, position: lerpVec3(projectile.previousPosition, projectile.position, alpha), velocity: copyVec3(projectile.velocity) });
     for (const player of this.host.players)
       player.portals.forEach((portal, end) => {
-        if (portal) snapshot.portals.push({ owner: player.index, end: end as 0 | 1, center: copyVec3(portal.center), normal: copyVec3(portal.normal), up: copyVec3(portal.up), halfExtent: portal.halfExtent });
+        if (portal)
+          snapshot.portals.push({
+            owner: player.index,
+            end: end as 0 | 1,
+            center: copyVec3(portal.center),
+            normal: copyVec3(portal.normal),
+            up: copyVec3(portal.up),
+            halfWidth: portal.halfWidth,
+            halfHeight: portal.halfHeight,
+          });
       });
     for (const cable of this.cables) {
       const a = this.anchorPoint(cable.a),
@@ -1979,6 +2424,11 @@ export class CombatSystem {
       hasher.addInteger(prop.hit.size);
     }
     hasher.addInteger(this.airstrikes.length);
+    hasher.addInteger(this.chipHits.size);
+    for (const [key, damage] of this.vehicleDamage) {
+      hasher.addString(key);
+      hasher.addNumber(damage);
+    }
   }
 }
 

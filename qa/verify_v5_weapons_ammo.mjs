@@ -148,8 +148,12 @@ try {
   check(near(sizes.breach_charge.belowPivotM, table.breachCharge.surfaceStandoffM),
     `C4 back face ${sizes.breach_charge.belowPivotM.toFixed(4)} m below its centre = stick standoff ${table.breachCharge.surfaceStandoffM} m (flush on the wall)`);
   check(near(sizes.portal_disc.metres[0], table.portalDisc.diameterM), `portal disc ${sizes.portal_disc.metres[0].toFixed(3)} m = ${table.portalDisc.diameterM} m`);
-  check(sizes.portal_frame_3.metres[0] / 2 >= 1.5 && sizes.portal_frame_3.metres[0] / 2 <= 1.65,
-    `full portal frame half extent ${(sizes.portal_frame_3.metres[0] / 2).toFixed(3)} m covers the 1.5 m portal`);
+  const aperture = table.portalAperture;
+  for (const rim of ['portal_rim_a_3', 'portal_rim_b_3']) {
+    const [width, height] = sizes[rim].metres;
+    check(width / 2 >= aperture.halfWidthM && width / 2 <= aperture.halfWidthM + 0.15 && height / 2 >= aperture.halfHeightM && height / 2 <= aperture.halfHeightM + 0.15,
+      `full ${rim} half size ${(width / 2).toFixed(3)} x ${(height / 2).toFixed(3)} m rings the ${aperture.halfWidthM} x ${aperture.halfHeightM} m oval aperture`);
+  }
   check(near(sizes.carbine_tracer.metres[2], table.carbineTracer.lengthM), `carbine tracer ${sizes.carbine_tracer.metres[2].toFixed(3)} m = ${table.carbineTracer.lengthM} m`);
   // A real cost shows in every round; a load burst does not. Up to three passes of three rounds, each id
   // keeping its best median across all of them, before the budget is judged.

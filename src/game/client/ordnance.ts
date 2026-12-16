@@ -16,7 +16,7 @@ import type { V4RenderSnapshot } from '../../sim/v4';
 import { ORDNANCE_DIMENSIONS } from '../../sim/v4/ordnance_dimensions';
 import type { Quat, Vec3 } from '../../shared/v4_protocol';
 import { buildOrdnanceVoxelAsset, type OrdnanceAssetName } from '../../voxel/assets';
-import { GRASP_FILAMENT_LINK_M, PORTAL_FRAME_STAGES } from '../../voxel/assets_ammo';
+import { GRASP_FILAMENT_LINK_M, PORTAL_RIM_STAGES } from '../../voxel/assets_ammo';
 import type { SceneMeshes } from './scene_meshes';
 
 const gunmetal = new THREE.MeshStandardMaterial({ color: 0x45464b, roughness: 0.4, metalness: 0.7 });
@@ -194,6 +194,8 @@ export class Ordnance {
   private beams: { group: THREE.Group; life: number; bite: { at: Vec3; normal: Vec3 } | null }[] = [];
   private tracers: Flight[] = [];
   private particles: Particle[] = [];
+  /** Brief molten flashes on a surface: where a portal shot fizzled. */
+  private flashes: { key: string; at: Vec3; normal: Vec3; life: number }[] = [];
   private readonly portalShows = new Map<string, PortalShow>();
   private readonly chargeNormals = new Map<number, Vec3>();
   private clock = 0;
@@ -276,6 +278,39 @@ export class Ordnance {
     }
   }
 
+  /**
+   * Sparks thrown back off a struck surface along `back`: a round ringing off a car body, a portal
+   * shot fizzling on a surface that cannot hold it. Embers fly point first, fall and wink out.
+   */
+  sparkSpray(at: Vec3, back: Vec3, count: number, speed: number) {
+    const n = new THREE.Vector3(...back).normalize();
+    const side = new THREE.Vector3(0, 1, 0).cross(n);
+    if (side.lengthSq() < 1e-6) side.set(1, 0, 0);
+    side.normalize();
+    const lift = n.clone().cross(side).normalize();
+    for (let index = 0; index < count; index++) {
+      const a = this.serial * 1.3 + index * 2.39;
+      const velocity = n.clone().multiplyScalar(speed * (0.6 + 0.4 * Math.abs(Math.cos(a * 0.7))))
+        .addScaledVector(side, Math.sin(a) * speed * 0.55)
+        .addScaledVector(lift, Math.cos(a) * speed * 0.35 + speed * 0.3);
+      this.particles.push({
+        key: `spark:${this.serial++}`,
+        asset: 'ember_spark',
+        position: [at[0] + n.x * 0.03, at[1] + n.y * 0.03, at[2] + n.z * 0.03],
+        velocity: velocity.toArray(),
+        spin: null,
+        age: 0,
+        life: 0.22 + 0.2 * Math.abs(Math.sin(a * 2.3)),
+      });
+    }
+  }
+
+  /** A portal shot that found nothing to hold: a flash on the surface and a burst of sparks off it. */
+  portalFizzle(at: Vec3, normal: Vec3) {
+    this.flashes.push({ key: `fizzle:${this.serial++}`, at: [at[0] + normal[0] * 0.02, at[1] + normal[1] * 0.02, at[2] + normal[2] * 0.02], normal, life: 0.3 });
+    this.sparkSpray(at, normal, 22, 3.2);
+  }
+
   /** A mortar shell's first bounce: a fan of embers off the street. */
   bounceSparks(at: Vec3) {
     for (let index = 0; index < 7; index++) {
@@ -292,10 +327,17 @@ export class Ordnance {
     }
   }
 
-  /** A portal was placed: its disc flies from the muzzle and opens into the frame. */
+  /** A portal was placed: its disc flies from the muzzle and opens into the rim. */
   portalPlaced(owner: number, end: 0 | 1, from: Vec3, center: Vec3) {
     const distance = Math.hypot(center[0] - from[0], center[1] - from[1], center[2] - from[2]);
     this.portalShows.set(`${owner}:${end}`, { age: 0, flight: distance / ORDNANCE_DIMENSIONS.portalDisc.speedMps, from, center });
+  }
+
+  /** How far a portal's aperture has opened, 0 while its disc is in flight to 1 once fully open. */
+  portalOpening(owner: number, end: 0 | 1): number {
+    const show = this.portalShows.get(`${owner}:${end}`);
+    if (!show) return 1;
+    return Math.max(0, Math.min(1, (show.age - show.flight) / PORTAL_OPEN_SECONDS));
   }
 
   /** Entities shown by asset, for inspection and tests. */
@@ -342,10 +384,11 @@ export class Ordnance {
     }
     for (const id of this.chargeNormals.keys()) if (!charges.has(id)) this.chargeNormals.delete(id);
 
-    // Portals: the disc in flight, then the frame opening in four stages.
+    // Portals: the disc in flight, then the rim opening in four stages.
     const open = new Set<string>();
     for (const portal of snapshot.portals) {
       const key = `${portal.owner}:${portal.end}`;
+      const rimEnd = portal.end === 0 ? 'a' : 'b';
       open.add(key);
       const show = this.portalShows.get(key);
       const normal = new THREE.Vector3(...portal.normal);
@@ -362,10 +405,10 @@ export class Ordnance {
           continue;
         }
         const opening = (show.age - show.flight) / PORTAL_OPEN_SECONDS;
-        const stage = Math.min(PORTAL_FRAME_STAGES.length - 1, Math.floor(opening * PORTAL_FRAME_STAGES.length));
-        voxels.place(`portal:${key}`, `portal_frame_${stage}` as OrdnanceAssetName, center, compose(facing, spinAbout([0, 0, 1], (1 - Math.min(1, opening)) * 1.6)));
+        const stage = Math.min(PORTAL_RIM_STAGES.length - 1, Math.floor(opening * PORTAL_RIM_STAGES.length));
+        voxels.place(`portal:${key}`, `portal_rim_${rimEnd}_${stage}` as OrdnanceAssetName, center, compose(facing, spinAbout([0, 0, 1], (1 - Math.min(1, opening)) * 1.6)));
         if (opening >= 1) this.portalShows.delete(key);
-      } else voxels.place(`portal:${key}`, 'portal_frame_3', center, facing);
+      } else voxels.place(`portal:${key}`, `portal_rim_${rimEnd}_3` as OrdnanceAssetName, center, facing);
     }
     for (const key of this.portalShows.keys()) if (!open.has(key)) this.portalShows.delete(key);
 
@@ -389,6 +432,12 @@ export class Ordnance {
         : lookRotation(particle.velocity);
       if (particle.age < particle.life) voxels.place(particle.key, particle.asset, particle.position, turn);
       return particle.age < particle.life;
+    });
+
+    this.flashes = this.flashes.filter((flash) => {
+      flash.life -= seconds;
+      if (flash.life > 0) voxels.place(flash.key, 'cut_glow', flash.at, lookRotation(flash.normal));
+      return flash.life > 0;
     });
 
     // The molten pool glows where a live cutter beam bites.

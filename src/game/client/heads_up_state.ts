@@ -3,11 +3,11 @@
  */
 import type { V4HudState, KoCause, V4WeaponId } from '../../shared/v4_protocol';
 import type { CombatHudState, KnockoutCause } from '../../ui/v4_hud/combatHud';
-import { TOYS, WEAPONS } from '../../ui/v4_hud/weaponCatalog';
+import { WEAPONS } from '../../ui/v4_hud/weaponCatalog';
 
-/** Sandbox slot order: the six weapons on 1 to 6, then the five toys on 7, 8, 9, 0 and minus. */
-export const SANDBOX_WEAPONS: readonly V4WeaponId[] = [...WEAPONS.map((entry) => entry.id), ...TOYS.map((entry) => entry.id)];
-export const SANDBOX_KEYS = ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9', 'Digit0', 'Minus'];
+/** Sandbox slot order: the six weapons on 1 to 6. The grapple is on RMB and the C4 on G. */
+export const SANDBOX_WEAPONS: readonly V4WeaponId[] = WEAPONS.map((entry) => entry.id);
+export const SANDBOX_KEYS = ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6'];
 
 export const KNOCKOUT_CAUSES: Record<KoCause, KnockoutCause> = {
   AIRSHOT: 'airshot',

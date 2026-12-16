@@ -12,7 +12,7 @@ import { SceneMeshes } from './scene_meshes';
 import { WorldEffects } from './world_effects';
 import { combatHudState, KNOCKOUT_CAUSES, SANDBOX_KEYS, SANDBOX_WEAPONS } from './heads_up_state';
 import { createSanFranciscoCity, SAN_FRANCISCO_TERRAIN, openingPads } from '../city/san_francisco_city';
-import { RumbleV4Renderer } from '../../render/v4/renderer';
+import { RumbleV4Renderer, type PortalView } from '../../render/v4/renderer';
 import type { RenderBackendKind } from '../../render/v4/backend';
 import { NEUTRAL_INPUT, V4Simulation, type V4SimEvent } from '../../sim/v4';
 import { WEAPON_RELOAD_SEC, ticksFor } from '../../sim/v4/combat_weapons';
@@ -366,6 +366,27 @@ export async function startGameClient(host: HTMLElement) {
   }
   resetLobbyProps();
 
+  /** Portal ends as the renderer draws them: each linked to its owner's other end once both exist. */
+  function portalViews(portals: ReturnType<V4Simulation['snapshot']>['portals']): PortalView[] {
+    return portals.map((portal) => {
+      const [nx, ny, nz] = portal.normal;
+      const [ux, uy, uz] = portal.up;
+      const right: Vec3 = [uy * nz - uz * ny, uz * nx - ux * nz, ux * ny - uy * nx];
+      const length = Math.hypot(...right) || 1;
+      return {
+        center: portal.center,
+        normal: portal.normal,
+        right: [right[0] / length, right[1] / length, right[2] / length],
+        up: portal.up,
+        halfWidth: portal.halfWidth,
+        halfHeight: portal.halfHeight,
+        end: portal.end,
+        open: ordnance.portalOpening(portal.owner, portal.end),
+        partner: portals.findIndex((other) => other.owner === portal.owner && other.end !== portal.end),
+      };
+    });
+  }
+
   // ---------------------------------------------------------------- events
   function onEvent(event: V4SimEvent) {
     const sim = simulation!;
@@ -387,8 +408,27 @@ export async function startGameClient(host: HTMLElement) {
         const from: Vec3 = event.player === me ? firstPerson.muzzle() : event.from;
         ordnance.tracer(from, event.to, event.weapon === 'thermal_cutter', event.hit !== 'none');
         renderer.carveSmoke(from, event.to, 0.14, 0.8);
+        if (event.hit === 'voxel' || event.hit === 'ground') {
+          // Chips fly back out of the hole, and a puff of masonry dust hangs where it struck.
+          const back: Vec3 = [event.from[0] - event.to[0], event.from[1] - event.to[1], event.from[2] - event.to[2]];
+          effects.impact(event.to, back);
+          if (event.weapon === 'kinetic_carbine') {
+            renderer.spawnDust(event.to, 0.35, { seed: event.tick * 13 + event.player, density: 0.32, lifetime: 2.2 });
+          }
+        }
         return;
       }
+      case 'vehicle_hit': {
+        presenter.damageVehicle(event.vehicle, event.id, event.point, event.radius);
+        const back: Vec3 = [-event.direction[0], -event.direction[1], -event.direction[2]];
+        if (event.cause === 'bullet') ordnance.sparkSpray(event.point, back, 9, 3.4);
+        else if (event.cause === 'cutter') ordnance.sparkSpray(event.point, back, 5, 2.2);
+        return;
+      }
+      case 'portal_rejected':
+        // The surface cannot hold a portal: the shot fizzles in a spray of amber sparks.
+        ordnance.portalFizzle(event.position, event.normal);
+        return;
       case 'mortar_bounce':
         ordnance.bounceSparks(event.position);
         return;
@@ -399,7 +439,7 @@ export async function startGameClient(host: HTMLElement) {
       }
       case 'portal_traversal':
         if (event.entity === 'player' && event.id === me) {
-          controls.look(sim.players[me].mover.yaw, controls.pitch);
+          controls.look(sim.players[me].mover.yaw, sim.players[me].mover.pitch);
           renderer.resetTemporal();
         }
         return;
@@ -769,6 +809,7 @@ export async function startGameClient(host: HTMLElement) {
       grasp: holding ? { from: firstPerson.muzzle(), to: slingHoldPoint(sim) } : null,
       chargeSurface: (position) => chargeSurface(sim, position),
     });
+    renderer.setPortals(portalViews(snapshot.portals));
 
     // Lobby set pieces live in the road frame.
     const transform = lobbyFrame;

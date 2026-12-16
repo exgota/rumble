@@ -16,7 +16,7 @@ import { ORDNANCE_DIMENSIONS, PROJECTILE_COLLISION_RADIUS_M } from '../../sim/v4
 import { PVP_WEAPON_IDS, SF_WORLD_BOUNDS, VOXEL_SIZE_M, type PvpWeaponId, type Quat, type Vec3 } from '../../shared/v4_protocol';
 import { auditWarmEmissivePalette } from '../../voxel/materials';
 import { buildCybercabAsset, buildOrdnanceVoxelAsset, buildWeaponViewmodelRig, type OrdnanceAssetName } from '../../voxel/assets';
-import { ORDNANCE_ASSET_NAMES, PORTAL_FRAME_HALF_EXTENT_M } from '../../voxel/assets_ammo';
+import { ORDNANCE_ASSET_NAMES } from '../../voxel/assets_ammo';
 import { rotateByQuat } from '../../voxel/assets_weapon_viewmodels';
 import { sampleArchitecturalDetails } from '../../voxel/architectural_detail';
 import { loadSanFranciscoCity } from '../../voxel/city_stream';
@@ -42,6 +42,8 @@ const normalize = (a: Vec3): Vec3 => {
 };
 const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const ground = (x: number, z: number) => SAN_FRANCISCO_TERRAIN.elevationAt(x, z);
+/** Half sizes of the upright oval portal aperture, as the simulation places it. */
+const PORTAL_SIZE = { halfWidth: ORDNANCE_DIMENSIONS.portalAperture.halfWidthM, halfHeight: ORDNANCE_DIMENSIONS.portalAperture.halfHeightM };
 
 interface Camera {
   position: Vec3;
@@ -240,7 +242,7 @@ async function main() {
           const muzzle = muzzleWorld(camera, animator, id);
           const center: Vec3 = add(camera.position, forward, 40);
           ordnance.portalPlaced(9, 0, muzzle, center);
-          snapshot.portals.push({ owner: 9, end: 0, center, normal: [0, 0, 1], up: [0, 1, 0], halfExtent: 1.5 });
+          snapshot.portals.push({ owner: 9, end: 0, center, normal: [0, 0, 1], up: [0, 1, 0], ...PORTAL_SIZE });
           ordnance.present(snapshot, 0.035, meshes);
           break;
         }
@@ -347,14 +349,14 @@ async function main() {
         // As CombatSystem places a portal: 0.05 m off the wall, bottom edge 0.02 m above the street.
         const wall = flatWall();
         const n = wall.normal;
-        const settle = (center: Vec3): Vec3 => [center[0], Math.max(center[1], ground(center[0], center[2]) + PORTAL_FRAME_HALF_EXTENT_M + 0.02), center[2]];
+        const settle = (center: Vec3): Vec3 => [center[0], Math.max(center[1], ground(center[0], center[2]) + PORTAL_SIZE.halfHeight + 0.02), center[2]];
         const center = settle(wall.center);
         const camera = lookAt(add(add(center, n, 7.2), [0, 0.1, 1.6]), add(center, [0, -0.15, 0.55]), 58);
-        snapshot.portals.push({ owner: 3, end: 1, center, normal: n, up: [0, 1, 0], halfExtent: PORTAL_FRAME_HALF_EXTENT_M });
-        // A second Portal Ring shot: its disc is in flight, 45% of the way to the wall beside the frame.
+        snapshot.portals.push({ owner: 3, end: 1, center, normal: n, up: [0, 1, 0], ...PORTAL_SIZE });
+        // A second Portal Ring shot: its disc is in flight, 45% of the way to the wall beside the rim.
         const target = add(center, [0, 0.2, 1.9]);
         const from = add(add(camera.position, [0.45, -0.55, 0]), n, -0.8);
-        snapshot.portals.push({ owner: 4, end: 0, center: target, normal: n, up: [0, 1, 0], halfExtent: PORTAL_FRAME_HALF_EXTENT_M });
+        snapshot.portals.push({ owner: 4, end: 0, center: target, normal: n, up: [0, 1, 0], ...PORTAL_SIZE });
         ordnance.portalPlaced(4, 0, from, target);
         ordnance.present(snapshot, 0.45 * Math.hypot(...sub(target, from)) / ORDNANCE_DIMENSIONS.portalDisc.speedMps, meshes);
         return { camera, viewmodel: null, snapshot, info: { wallSpreadM: wall.spread, center } };

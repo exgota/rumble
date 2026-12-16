@@ -11,9 +11,12 @@ import type { CityPresenter } from './city_presenter';
 
 const RUBBLE_PIECES_PER_FRAME = 260;
 const BLAST_MEMORY_SECONDS = 0.5;
+/** Chips this close to a bullet or cutter impact fly back out of the hole toward the shooter. */
+const IMPACT_REACH_M = 0.45;
 
 export class WorldEffects {
   private blasts: { position: Vec3; radius: number; age: number }[] = [];
+  private impacts: { position: Vec3; back: Vec3; age: number }[] = [];
   private readonly trails = new Map<number, Vec3>();
   /** Explosions drawn since boot, for verification. */
   explosions = 0;
@@ -48,6 +51,12 @@ export class WorldEffects {
     }
   }
 
+  /** A round or cut struck a surface at `position`; `back` points out of it toward the shooter. */
+  impact(position: Vec3, back: Vec3) {
+    const length = Math.hypot(back[0], back[1], back[2]) || 1;
+    this.impacts.push({ position, back: [back[0] / length, back[1] / length, back[2] / length], age: 0 });
+  }
+
   /** Rounds in flight tunnel through hanging smoke and dust. */
   carveTrails(projectiles: readonly { id: number; position: Vec3 }[]) {
     const present = new Set<number>();
@@ -63,6 +72,7 @@ export class WorldEffects {
   /** Publish this frame's removed cells as rubble and re-mesh what changed. */
   update(seconds: number) {
     this.blasts = this.blasts.filter((blast) => (blast.age += seconds) < BLAST_MEMORY_SECONDS);
+    this.impacts = this.impacts.filter((impact) => (impact.age += seconds) < BLAST_MEMORY_SECONDS);
     const samples = this.store.removedSamples;
     this.store.removedSamples = [];
     if (samples.length) {
@@ -78,6 +88,21 @@ export class WorldEffects {
   }
 
   private fragment(position: Vec3, material: number): FragmentPose {
+    const impact = this.impacts.find(
+      (candidate) => Math.hypot(position[0] - candidate.position[0], position[1] - candidate.position[1], position[2] - candidate.position[2]) < IMPACT_REACH_M
+    );
+    if (impact) {
+      // Chips spray out of the hole in a cone round the line back to the shooter.
+      const speed = 2.5 + Math.random() * 3.5;
+      const velocity: Vec3 = [
+        impact.back[0] * speed + (Math.random() - 0.5) * 2.4,
+        impact.back[1] * speed + Math.random() * 1.8,
+        impact.back[2] * speed + (Math.random() - 0.5) * 2.4,
+      ];
+      const turn = Math.random() * Math.PI;
+      const rotation: Quat = [Math.sin(turn) * 0.577, Math.sin(turn) * 0.577, Math.sin(turn) * 0.577, Math.cos(turn)];
+      return { position, velocity, rotation, size: 0.04 + Math.random() ** 2 * 0.07, material, resting: false, life: 3 + Math.random() * 3 };
+    }
     const blast = this.blasts.find(
       (candidate) => Math.hypot(position[0] - candidate.position[0], position[1] - candidate.position[1], position[2] - candidate.position[2]) < candidate.radius + 1.5
     );
@@ -106,6 +131,7 @@ export class WorldEffects {
     this.renderer.clearDebris();
     this.renderer.clearExplosions();
     this.blasts = [];
+    this.impacts = [];
     this.trails.clear();
   }
 }

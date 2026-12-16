@@ -441,10 +441,11 @@ async function checkPortal(seed) {
   const down = aimAt(sim, PLAYER, onStreet(-9.6, 14));
   run(sim, 30, (i) => [input({ ...down, fire: i === 1 })]);
   const afterEntry = sim.players[PLAYER].nextPortal;
-  const wall = aimAt(sim, PLAYER, [-11.6, street(-11.6, 16) + 2.5, 16]);
+  // z = 18 is flat facade: at z = 16 the shot meets a 20 cm door jamb, which cannot hold the 1.3 x 2.2 m oval.
+  const wall = aimAt(sim, PLAYER, [-11.6, street(-11.6, 18) + 2.5, 18]);
   run(sim, 30, (i) => [input({ ...wall, fire: i === 1 })]);
   const placed = sim.players[PLAYER].portals.filter(Boolean);
-  const halfExtent = placed[0]?.halfExtent;
+  const aperture = placed[0] ? [placed[0].halfWidth, placed[0].halfHeight] : null;
   run(sim, 30, (i) => [input({ reload: i === 1 })]);
   const flipped = sim.players[PLAYER].nextPortal;
 
@@ -481,9 +482,9 @@ async function checkPortal(seed) {
   check(
     seed,
     'portal',
-    '3 x 3 m pair from the weapon, 1.15x rocket and Cybercab transit, mount destruction closes',
+    '1.3 x 2.2 m oval pair from the weapon, 1.15x rocket and Cybercab transit, mount destruction closes',
     {
-      placement: afterEntry === 1 && placed.length === 2 && halfExtent === 1.5,
+      placement: afterEntry === 1 && placed.length === 2 && aperture?.[0] === 0.65 && aperture?.[1] === 1.1,
       flip: flipped === 1,
       rocket: Math.abs(ratio(rocket) - 1.15) < 1e-9,
       cybercab: transit !== null && Math.abs(ratio(transit) - 1.15) < 1e-9 && exited[0] > 5 && exited[1] < 0,
