@@ -2,7 +2,6 @@ import {
   CityBuilder,
   air,
   brick,
-  clay,
   coral,
   cream,
   glass,
@@ -17,8 +16,15 @@ import {
   warm,
 } from './city_construction';
 import { snap, street, type Parcel } from './city_survey';
-import { paintedFront } from './fine_facades';
-import { victorianHouse } from './fine_nob_chinatown';
+import { paintedFront, pedimentRiseCells } from './fine_facades';
+import {
+  VICTORIAN_BULKHEAD,
+  VICTORIAN_CHIMNEY_CORE,
+  VICTORIAN_CHIMNEY_CORE_TOP_M,
+  VICTORIAN_PARAPET_M,
+  victorianHouse,
+  victorianRoof,
+} from './fine_nob_chinatown';
 
 export const paints = [mint, coral, ochre, slate, cream, terracotta, mint, ochre, cream, coral, slate, mint, terracotta, cream, ochre];
 
@@ -64,14 +70,24 @@ export function victorian(b: CityBuilder, lot: Parcel) {
   const door = x + (westDoor ? 1.4 : 6.2);
   const steps = Math.max(0, Math.round((base - snap(street(door))) * 5));
   for (let i = 0; i < steps; i++) b.box(door - 0.8, base - (i + 2) * 0.2, south - 0.6 + i * 0.4, door + 0.8, base - i * 0.2, south - 0.2 + i * 0.4, oak);
-  for (let i = 0; i < 8; i++) {
-    const inset = i * 0.4;
-    for (const side of [x + inset, east - inset - 0.8]) b.box(side, roof + i * 0.2, front - 3.4, side + 0.8, roof + 0.2 + i * 0.2, front, tile);
+  // The flat roof is a deck: a panelled parapet round the rear and sides, a false front behind the
+  // pediment following its rake, an enclosed stair bulkhead with a door onto the deck where the
+  // flight from the top storey arrives, and a brick chimney stack. Copings, flashing, casings, the
+  // corbelled stack and its flue pots are fine (`victorianRoof`).
+  b.box(x, roof, z, east, roof + VICTORIAN_PARAPET_M, z + 0.4, body);
+  for (const side of [x, east - 0.4]) b.box(side, roof, z, side + 0.4, roof + VICTORIAN_PARAPET_M, front - 0.8, body);
+  for (let column = 0; column < 38; column++) {
+    const rise = Math.min(...[0, 1, 2].map((cell) => pedimentRiseCells(3 * column + cell)));
+    const height = Math.floor(rise / 3) * 0.2;
+    if (height > 0) b.box(x + column * 0.2, roof, front - 0.2, x + column * 0.2 + 0.2, roof + height, front, body);
   }
-  for (const end of [x + 0.4, east - 0.6]) b.railing(end, z + 0.4, end, z + 3, roof);
-  b.railing(x + 0.4, z + 0.4, east - 0.6, z + 0.4, roof);
-  b.post(x + 5.8, roof, z + 4, roof + 1.2, 0.8, clay);
-  b.post(x + 5.8, roof + 1.2, z + 4, roof + 1.4, 1.2, brick);
+  const { west, east: bulkheadEast, north, south: bulkheadSouth, door: bulkheadDoor, height } = VICTORIAN_BULKHEAD;
+  b.box(x + west, roof, z + north, x + bulkheadEast, roof + height, z + bulkheadSouth, body);
+  b.box(x + west + 0.4, roof, z + north + 0.4, x + bulkheadEast - 0.4, roof + height, z + bulkheadSouth - 0.4, air);
+  b.box(x + bulkheadDoor[0], roof, z + bulkheadSouth - 0.4, x + bulkheadDoor[1], roof + VICTORIAN_BULKHEAD.doorHeight, z + bulkheadSouth, air);
+  b.box(x + west, roof + height, z + north - 0.2, x + bulkheadEast + 0.2, roof + height + 0.2, z + bulkheadSouth + 0.2, tile);
+  const [c0, c1, d0, d1] = VICTORIAN_CHIMNEY_CORE;
+  b.box(x + c0, roof, z + d0, x + c1, roof + VICTORIAN_CHIMNEY_CORE_TOP_M, z + d1, brick);
   // The fine stair replaces the 20 cm rails and balusters; treads, landing and newels stay.
   for (let level = 1; level <= floors; level++) {
     const y = base + 4 * (level - 1),
@@ -85,4 +101,5 @@ export function victorian(b: CityBuilder, lot: Parcel) {
   }
   paintedFront(b, lot, body, accent);
   victorianHouse(b, lot);
+  victorianRoof(b, lot);
 }

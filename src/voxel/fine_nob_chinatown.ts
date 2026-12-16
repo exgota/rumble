@@ -42,7 +42,8 @@ import {
   coral,
   smoked,
 } from './city_construction';
-import { point } from './city_survey';
+import { point, street } from './city_survey';
+import { pedimentRiseCells } from './fine_facades';
 import { VOXEL_MATERIAL_MASK } from './materials';
 import { hash3 } from './noise';
 import { VoxelVolume } from './sculpt';
@@ -852,6 +853,166 @@ function drawVictorian(c: FineCarver, floors: number, depth: number): void {
   void sz;
 }
 
+// ------------------------------------------------------------------------------ Victorian roof
+
+/** Height of the parapet round a Victorian roof deck, survey metres above the roof. */
+export const VICTORIAN_PARAPET_M = 1;
+/**
+ * The stair bulkhead on a Victorian roof, in survey metres east of the lot's west line and south
+ * of its rear line: 40 cm walls round the well of the flight from the top storey, a door in the
+ * south wall where that flight arrives, and a slab roof.
+ */
+export const VICTORIAN_BULKHEAD = { west: 0, east: 4.4, north: 3.2, south: 9.8, door: [2.4, 4.0], height: 2.6, doorHeight: 2.2 } as const;
+/** The 20 cm core of the chimney stack: x0, x1, z0, z1 from the lot corner, and its top. */
+export const VICTORIAN_CHIMNEY_CORE = [5.8, 6.2, 3.8, 4.2] as const;
+export const VICTORIAN_CHIMNEY_CORE_TOP_M = 1.8;
+
+/**
+ * The roof of a Victorian house as one shared template per plan depth: a moulded coping, drip and
+ * panelled inner face on the parapet, a slate-clad back to the false front following the pediment's
+ * rake, a cornice, corner boards, door casings, a ceiling and a lamp on the stair bulkhead, and a
+ * corbelled brick chimney with a stone cap and two clay flue pots.
+ */
+export function victorianRoof(b: CityBuilder, lot: VictorianLot & { roof: number }): void {
+  const { x, z, east, south, roof, id } = lot;
+  const depth = south - 2 - z;
+  const placement: FinePlacement = { origin: [x - 0.2, roof, z - 0.2], turns: 0 };
+  const volume = fineTemplate(b, `victorian-roof:${depth}`, [cells(east - x + 0.4), cells(3.2), cells(depth + 0.2)], placement, (c) => drawVictorianRoof(c, depth));
+  placeFine(b, 'facade', volume, placement, CULL_ROOFTOP_M, id);
+}
+
+function drawVictorianRoof(c: FineCarver, depth: number): void {
+  const X = (metres: number) => cells(metres + 0.2);
+  const Z = X;
+  const P = cells(VICTORIAN_PARAPET_M);
+  const sideEnd = Z(depth - 0.8);
+  const B = VICTORIAN_BULKHEAD;
+  const nearBulkhead = (x: number, z: number) => x < X(B.east) + 2 && z >= Z(B.north) - 2 && z < Z(B.south) + 2;
+  /** Parapet voxels, in cells: the rear wall and both side walls. */
+  const parapet = (x: number, z: number) =>
+    x >= X(0) && x < X(7.6) && z >= Z(0) && ((z < Z(0.4)) || (z < sideEnd && (x < X(0.4) || x >= X(7.2))));
+  // ---- Parapet: drip band on both faces, flashing, rails and stiles on the deck face, a two-step coping.
+  const directions = [[1, 0], [-1, 0], [0, 1], [0, -1]] as const;
+  for (let z = 0; z < c.sz; z++)
+    for (let x = 0; x < c.sx; x++) {
+      if (parapet(x, z) || nearBulkhead(x, z)) continue;
+      for (const [dx, dz] of directions) {
+        if (!parapet(x + dx, z + dz)) continue;
+        // The deck lies away from the lot's rear and side lines.
+        const deck = (dz === -1 && z >= Z(0.4)) || (dx === -1 && x < X(4)) || (dx === 1 && x >= X(4));
+        const along = dx === 0 ? x : z;
+        for (let y = 0; y < P; y++) {
+          let m = 0;
+          if (y === P - 2) m = trim;
+          else if (deck && y < 2) m = tile;
+          else if (deck && (y === 2 || y === P - 5)) m = trim;
+          else if (deck && y > 2 && y < P - 5 && along % 15 === 7) m = trim;
+          if (m) c.set(x, y, z, m);
+        }
+        break;
+      }
+    }
+  for (let z = 0; z < c.sz; z++)
+    for (let x = 0; x < c.sx; x++) {
+      if (nearBulkhead(x, z)) continue;
+      let edge = false;
+      for (let dz = -1; dz <= 1 && !edge; dz++) for (let dx = -1; dx <= 1; dx++) if (parapet(x + dx, z + dz)) edge = true;
+      if (edge) c.set(x, P, z, trim);
+      if (parapet(x, z)) c.set(x, P + 1, z, trim);
+    }
+  // ---- The false front behind the pediment: slate flashing over its back, its stepped core filled
+  // to the pediment's rake, and a slate cap level with the pediment's own.
+  const front = Z(depth);
+  for (let u = 0; u < 114; u++) {
+    const x = X(0) + u;
+    const rise = pedimentRiseCells(u);
+    for (let z = front - 4; z < front; z++) {
+      for (let y = 0; y <= rise; y++) c.set(x, y, z, tile);
+      c.set(x, rise + 1, z, tile);
+    }
+  }
+  // ---- Stair bulkhead: slate cap and fascia over the slab, a dentilled cornice, corner boards,
+  // door casings and a sill, and inside a plaster ceiling with a lamp.
+  const bx0 = X(B.west), bx1 = X(B.east), bz0 = Z(B.north), bz1 = Z(B.south);
+  const top = cells(B.height);
+  c.box(bx0, top + 3, bz0 - 3, bx1 + 3, top + 4, bz1 + 3, tile);
+  for (let y = top - 1; y < top + 3; y++) {
+    for (let z = bz0 - 4; z < bz1 + 4; z++) c.set(bx1 + 3, y, z, trim);
+    for (let x = bx0; x < bx1 + 4; x++) {
+      c.set(x, y, bz0 - 4, trim);
+      c.set(x, y, bz1 + 3, trim);
+    }
+  }
+  for (let y = top - 4; y < top; y++) {
+    const reach = y < top - 3 ? 1 : 2;
+    for (let r = 0; r < reach; r++) {
+      for (let z = bz0 - reach; z < bz1 + reach; z++) if (y > top - 4 || z % 3 === 0) c.set(bx1 + r, y, z, trim);
+      for (let x = bx0; x < bx1 + reach; x++) {
+        if (y > top - 4 || x % 3 === 0) {
+          c.set(x, y, bz0 - 1 - r, trim);
+          c.set(x, y, bz1 + r, trim);
+        }
+      }
+    }
+  }
+  for (const z of [bz0 - 1, bz1]) for (let y = 0; y < top - 4; y++) for (let k = 0; k < 2; k++) c.set(bx1 - 1 - k, y, z, trim);
+  for (const z of [bz0, bz1 - 1]) for (let y = 0; y < top - 4; y++) for (let k = 0; k < 2; k++) c.set(bx1, y, z + (z === bz0 ? k : -k), trim);
+  const [door0, door1] = [X(B.door[0]), X(B.door[1])];
+  const doorTop = cells(B.doorHeight);
+  for (const z of [bz1, bz1 - 7]) {
+    for (let y = 0; y < doorTop + 3; y++) for (const x of [door0 - 2, door0 - 1]) c.set(x, y, z, trim);
+    for (let x = door0 - 3; x < door1 + (z === bz1 ? 2 : 0); x++) for (let y = doorTop; y < doorTop + 3; y++) c.set(x, y, z, trim);
+    if (z === bz1) for (let y = 0; y < doorTop + 3; y++) for (const x of [door1, door1 + 1]) c.set(x, y, z, trim);
+  }
+  c.box(door0 - 2, 0, bz1, door1 + 2, 1, bz1 + 3, stone);
+  c.box(bx0 + 6, top - 1, bz0 + 6, bx1 - 6, top, bz1 - 6, cream);
+  const lampX = (bx0 + bx1) >> 1, lampZ = (bz0 + bz1) >> 1;
+  for (let y = top - 4; y < top - 1; y++) c.set(lampX, y, lampZ, brass);
+  c.box(lampX - 1, top - 6, lampZ - 1, lampX + 2, top - 4, lampZ + 2, light);
+  // ---- Chimney.
+  const [c0, , d0] = VICTORIAN_CHIMNEY_CORE;
+  drawChimneyStack(c, X(c0 - 0.2), Z(d0 - 0.2), cells(VICTORIAN_CHIMNEY_CORE_TOP_M));
+}
+
+/**
+ * A brick chimney stack round a 40 cm square 20 cm core whose top is `coreTop` cells up: running-bond
+ * brick 20 cm thick, three corbelled courses, a stone cap and two clay flue pots, with slate
+ * flashing at the roof. (sx0, sz0) is the stack's minimum cell; it is 12 cells square.
+ */
+function drawChimneyStack(c: FineCarver, sx0: number, sz0: number, coreTop: number): void {
+  const sx1 = sx0 + 12, sz1 = sz0 + 12;
+  const course = (x: number, y: number, z: number) => {
+    const along = x < sx0 || x >= sx1 || x === sx0 || x === sx1 - 1 ? z : x;
+    const brickIndex = Math.floor((along + (y % 2) * 2) / 4);
+    return (brickIndex + y * 3) % 5 === 0 ? clay : (along + (y % 2) * 2) % 4 === 0 ? terracotta : brick;
+  };
+  const ring = (y: number, out: number) => {
+    for (let z = sz0 - out; z < sz1 + out; z++)
+      for (let x = sx0 - out; x < sx1 + out; x++) c.set(x, y, z, course(x, y, z));
+  };
+  for (let y = 0; y < coreTop - 6; y++) ring(y, 0);
+  for (let y = coreTop - 6; y < coreTop - 4; y++) ring(y, 1);
+  for (let y = coreTop - 4; y < coreTop - 1; y++) ring(y, 2);
+  ring(coreTop - 1, 1);
+  c.box(sx0 - 1, coreTop, sz0 - 1, sx1 + 1, coreTop + 2, sz1 + 1, stone);
+  for (let z = sz0 - 1; z < sz1 + 1; z++) for (let x = sx0 - 1; x < sx1 + 1; x++) if (x < sx0 || x >= sx1 || z < sz0 || z >= sz1) c.set(x, 0, z, tile);
+  const potZ = (sz0 + sz1) >> 1;
+  for (const potX of [sx0 + 3, sx1 - 3]) {
+    for (let y = coreTop + 2; y < coreTop + 10; y++)
+      for (let dz = -2; dz < 2; dz++)
+        for (let dx = -2; dx < 2; dx++) {
+          const corner = (dx === -2 || dx === 1) && (dz === -2 || dz === 1);
+          if (corner && y > coreTop + 3 && y < coreTop + 9) continue;
+          const bore = (dx === -1 || dx === 0) && (dz === -1 || dz === 0);
+          if (bore && y >= coreTop + 8) {
+            if (y === coreTop + 8) c.set(potX + dx, y, potZ + dz, black);
+            continue;
+          }
+          c.set(potX + dx, y, potZ + dz, y === coreTop + 6 || y === coreTop + 2 ? clay : terracotta);
+        }
+  }
+}
+
 interface StairPlan {
   stairX0: number;
   stairX1: number;
@@ -995,6 +1156,8 @@ export interface FaceLayout {
 }
 
 const snapMetres = (metres: number) => Math.round(metres * 5) / 5;
+/** South end of a commercial lot's stair landing, metres from its north line. */
+const STAIR_END_M = 7.6;
 
 /**
  * Bays of a face, laid out in the face's own frame so the shell behind it and a template shared by
@@ -1007,7 +1170,17 @@ export function faceLayout(lot: CommercialLot, side: FaceSide): FaceLayout {
     centre: snapMetres(((i + 0.5) * length) / count),
     half: snapMetres(length / count / 2 - 0.6),
   }));
-  return { side, length, bays, entry: Math.floor(count / 2) };
+  let entry = Math.floor(count / 2);
+  // A deep lot's stair climbs along its west wall from 1.8 m to 7.6 m: the west door opens past it.
+  // Without a fire escape over the east alley, the east door takes the same bay counted from its own
+  // corner, so the two side faces stay one template turned half a turn.
+  const fireEscape = lot.purpose === 'shop' && lot.floors > 1;
+  const turned = side === 'west' || (side === 'east' && !fireEscape);
+  if (turned && lot.south - lot.z >= 10 && bays[entry].centre - 1.2 < STAIR_END_M) {
+    const clear = bays.findIndex(({ centre }) => centre - 1.2 >= STAIR_END_M);
+    entry = clear >= 0 ? clear : count - 1;
+  }
+  return { side, length, bays, entry };
 }
 
 /** Survey coordinate along the face axis of face-frame distance `u`. */
@@ -1042,6 +1215,81 @@ export function faceBox(lot: CommercialLot, side: FaceSide, u0: number, y0: numb
 
 type FacadeStyle = 'edwardian' | 'gallery' | 'chinatown';
 
+// ------------------------------------------------------------------------------------ lettering
+
+/**
+ * A 5 by 7 sign alphabet, one cell a pixel: seven rows of five bits each, top row first, the most
+ * significant bit on the left. Every glyph is a standard dot-matrix capital.
+ */
+export const SIGN_FONT: Readonly<Record<string, readonly number[]>> = {
+  A: [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+  B: [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+  C: [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+  D: [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+  E: [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+  F: [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+  G: [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111],
+  H: [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+  I: [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+  K: [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+  L: [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+  M: [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+  N: [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+  O: [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+  P: [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+  R: [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+  S: [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+  T: [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+  U: [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+  W: [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010],
+  Y: [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+  ' ': [0, 0, 0, 0, 0, 0, 0],
+};
+/** Glyph pitch: five columns and a one-cell space. */
+export const SIGN_PITCH = 6;
+export const SIGN_ROWS = 7;
+
+/** Width of `text` in cells, without the trailing space. */
+export const signWidth = (text: string): number => text.length * SIGN_PITCH - 1;
+
+/**
+ * Calls `put(column, row)` for every lit pixel of `text`; column 0 is the left edge of the first
+ * glyph and row 0 the bottom row. Throws on a character the alphabet lacks, so no sign can fall
+ * back to an unreadable shape.
+ */
+export function eachSignPixel(text: string, put: (column: number, row: number) => void): void {
+  [...text].forEach((character, index) => {
+    const glyph = SIGN_FONT[character];
+    if (!glyph) throw new Error(`sign alphabet lacks ${JSON.stringify(character)} in ${JSON.stringify(text)}`);
+    glyph.forEach((bits, line) => {
+      for (let column = 0; column < 5; column++) if (bits & (0b10000 >> column)) put(index * SIGN_PITCH + column, SIGN_ROWS - 1 - line);
+    });
+  });
+}
+
+/** What a Chinatown shop sells, by `id % 4`: its signboard, its blade sign and its interior. */
+export const CHINATOWN_TRADES = [
+  { board: 'TEA HOUSE', blade: 'TEA', trade: 'tea' },
+  { board: 'MARKET', blade: 'FRUIT', trade: 'market' },
+  { board: 'BAKERY', blade: 'CAKES', trade: 'bakery' },
+  { board: 'DELI', blade: 'DELI', trade: 'deli' },
+] as const;
+export type ShopTrade = (typeof CHINATOWN_TRADES)[number]['trade'] | 'cafe' | 'roastery' | 'gallery';
+
+/** The name lettered on a commercial lot's street faces. */
+export function shopName(lot: { id: number; purpose: string }): string {
+  if (lot.purpose === 'shop') return CHINATOWN_TRADES[lot.id % 4].board;
+  if (lot.purpose === 'gallery') return 'GALLERY';
+  return ['BAKERY', 'CAFE', 'ROASTERY'][lot.id % 3];
+}
+
+/** The trade that furnishes a commercial lot's ground floor. */
+export function shopTrade(lot: { id: number; purpose: string }): ShopTrade {
+  if (lot.purpose === 'shop') return CHINATOWN_TRADES[lot.id % 4].trade;
+  if (lot.purpose === 'gallery') return 'gallery';
+  return (['bakery', 'cafe', 'roastery'] as const)[lot.id % 3];
+}
+
 interface FaceDesign {
   style: FacadeStyle;
   /** Face length in cells, corner to corner. */
@@ -1056,6 +1304,8 @@ interface FaceDesign {
   street: boolean;
   wall: number;
   seed: number;
+  /** Lettered on a street face's signboard; side faces carry ornament instead. */
+  name: string;
 }
 
 /** Outward reach, in cells, of the deepest band that wraps a corner, per style. */
@@ -1097,6 +1347,7 @@ export function commercialFacades(b: CityBuilder, lot: CommercialLot, wall: numb
       street,
       wall,
       seed: style === 'chinatown' ? lot.id : 0,
+      name: street ? shopName(lot) : '',
     };
     // Along the face a street slab reaches past both corners to carry the mitred bands; a side slab
     // fits between the street slabs' corner columns.
@@ -1106,7 +1357,7 @@ export function commercialFacades(b: CityBuilder, lot: CommercialLot, wall: numb
     const minimum = Math.min(alongFace(lot, side, start), alongFace(lot, side, start + span * FINE_CELL_M));
     const edge = side === 'south' ? lot.south : side === 'north' ? lot.z : side === 'east' ? lot.east : lot.x;
     const placement = facePlacement(side, edge, minimum, lot.base, depth);
-    const key = `face:${style}:${design.length}:${lot.floors}:${street}:${design.wall}:${design.seed % 4}:${span}`;
+    const key = `face:${style}:${design.length}:${lot.floors}:${street}:${design.wall}:${design.seed % 4}:${span}:${design.name}:${design.entry}`;
     const volume = fineTemplate(b, key, [span, height, depth], placement, (c) => drawCommercialFace(c, design, street ? extension : -PER_VOXEL));
     // Chinatown's dense blocks drop their faces sooner, alley faces soonest, to keep the district
     // within the renderer's table of fine volumes.
@@ -1114,6 +1365,58 @@ export function commercialFacades(b: CityBuilder, lot: CommercialLot, wall: numb
     placeFine(b, 'facade', volume, placement, cull, lot.id);
   }
   if (style === 'chinatown' && lot.floors > 1) fireEscape(b, lot);
+  commercialPlinth(b, lot, style === 'chinatown' ? CULL_CHINATOWN_STREET_M : CULL_FACADE_M);
+}
+
+/**
+ * Where a street falls away below the ground floor, a rusticated granite plinth over the coarse
+ * footing and floor joists, round all four faces: 6-cell courses with recessed bed joints, staggered
+ * head joints and a weathered cap course under the facade. Door bays keep their stone steps and
+ * landings. One volume per lot, so a lot costs one entity row.
+ */
+function commercialPlinth(b: CityBuilder, lot: CommercialLot, cull: number): void {
+  const ground = Math.floor(5 * Math.min(street(lot.x), street(lot.east))) / 5;
+  if (lot.base - ground < 0.2) return;
+  // Three cells of margin round the footprint: two for the ashlar, one more for the cap.
+  const M = 3;
+  const sx = cells(lot.east - lot.x) + 2 * M, sy = cells(lot.base - ground), sz = cells(lot.south - lot.z) + 2 * M;
+  const placement: FinePlacement = { origin: [lot.x - M * FINE_CELL_M, ground, lot.z - M * FINE_CELL_M], turns: 0 };
+  // Door bays, as survey spans along each face, kept clear for their steps and landings.
+  const doors = new Map<FaceSide, [number, number]>();
+  for (const side of FACE_SIDES) {
+    const layout = faceLayout(lot, side);
+    const centre = layout.bays[layout.entry].centre;
+    const a = alongFace(lot, side, centre - 2), c = alongFace(lot, side, centre + 2);
+    doors.set(side, [Math.min(a, c), Math.max(a, c)]);
+  }
+  const volume = fineTemplate(b, `plinth:${lot.id}`, [sx, sy, sz], placement, (c) => {
+    for (let z = 0; z < sz; z++)
+      for (let x = 0; x < sx; x++) {
+        const dx = x < M ? M - 1 - x : x >= sx - M ? x - (sx - M) : -1;
+        const dz = z < M ? M - 1 - z : z >= sz - M ? z - (sz - M) : -1;
+        if (dx < 0 && dz < 0) continue;
+        const depth = Math.max(dx, dz);
+        const street = dz >= dx;
+        const side: FaceSide = street ? (z < M ? 'north' : 'south') : x < M ? 'west' : 'east';
+        const along = street ? x : z;
+        const metres = street ? lot.x + (x - M + 0.5) * FINE_CELL_M : lot.z + (z - M + 0.5) * FINE_CELL_M;
+        const [lo, hi] = doors.get(side)!;
+        if (metres > lo && metres < hi) continue;
+        for (let y = sy - 1; y >= 0; y--) {
+          if (c.probe(x, y, z)) break;
+          const fromTop = sy - 1 - y;
+          if (fromTop === 0) {
+            c.set(x, y, z, trim);
+            continue;
+          }
+          // Ashlar two cells proud, its bed and head joints recessed to the inner cell.
+          const course = Math.floor((fromTop - 1) / 6);
+          const joint = (fromTop - 1) % 6 === 5 || (along + course * 6) % 12 === 0;
+          if (depth === 0 || (depth === 1 && !joint)) c.set(x, y, z, stone);
+        }
+      }
+  });
+  placeFine(b, 'facade', volume, placement, cull, lot.id);
 }
 
 /**
@@ -1292,6 +1595,15 @@ function drawCommercialFace(c: FineCarver, d: FaceDesign, offset: number): void 
     F(left, h0 + 42, -3, right, h0 + 45, -2, glass);
     for (let u = left; u < right; u += 6) F(u, h0 + 42, -2, u + 1, h0 + 45, -1, frame);
     F(left - 4, h0 + 46, -3, right + 4, h0 + 48, 2, d.style === 'chinatown' ? brass : stone);
+    if (d.style === 'gallery' && d.name) {
+      // A carved stone name panel over the hood, framed in brass, the letters in bronze relief.
+      const width = signWidth(d.name);
+      const p0 = centre - (width >> 1) - 3, p1 = p0 + width + 6;
+      F(p0, h0 + 48, -3, p1, h0 + 57, 1, stone);
+      for (let u = p0; u < p1; u++) for (const h of [h0 + 48, h0 + 56]) at(u, h, 1, brass);
+      for (let h = h0 + 48; h < h0 + 57; h++) for (const u of [p0, p1 - 1]) at(u, h, 1, brass);
+      eachSignPixel(d.name, (column, row) => at(p0 + 3 + column, h0 + 49 + row, 1, iron));
+    }
   }
 
   function awning(left: number, right: number) {
@@ -1306,6 +1618,10 @@ function drawCommercialFace(c: FineCarver, d: FaceDesign, offset: number): void 
       }
       const h = slope(reach);
       F(u, h - (u % 4 < 2 ? 5 : 4), reach, u + 1, h, reach + 1, stripe);
+      // Closed ends: each end column carries a canvas cheek down to the valance line, so the
+      // awning reads as one finished hood over its bay from any angle along the street.
+      if (u === left - 2 || u === right + 1)
+        for (let k = 0; k < reach; k++) F(u, Math.max(36, slope(reach) - 4), k, u + 1, slope(k), k + 1, stripe);
     }
     for (const u of [left - 1, right]) {
       let last = 36;
@@ -1328,7 +1644,7 @@ function drawCommercialFace(c: FineCarver, d: FaceDesign, offset: number): void 
       }
       band(46, 56, 1, () => walnut);
       band(56, 58, 2, () => trim);
-      lettering(46, 56, 1, brass);
+      signboard(46, 56, 1, brass, walnut);
     }
     // Frieze, dentils, bed mould, corona and cymatium; modillions under the corona.
     band(top - 4, top - 2, 1, (u, _h, k) => (k < 0 || (u >= 0 ? u % 3 : k % 3) < 2 ? trim : 0));
@@ -1359,18 +1675,30 @@ function drawCommercialFace(c: FineCarver, d: FaceDesign, offset: number): void 
     }
   }
 
-  /** Gold relief lettering, a block of strokes per character, centred on each bay. */
-  function lettering(h0: number, h1: number, o: number, m: number) {
-    const rows = h1 - h0 - 4;
-    for (const [centre, half] of d.bays) {
-      const glyphs = Math.max(2, Math.floor((half * 2 - 6) / 6));
-      const start = centre - Math.floor((glyphs * 6 - 1) / 2);
-      for (let g = 0; g < glyphs; g++)
-        for (let col = 0; col < 4; col++)
-          for (let row = 0; row < rows; row++) {
-            const stem = col === 0 || col === 3 || row === 0 || row === rows - 1 || row === rows >> 1;
-            if (stem && hash3(g + centre, row >> 1, col, d.seed + 7) > 0.3) at(start + g * 6 + col, h0 + 2 + row, o, m);
-          }
+  /**
+   * The board between `h0` and `h1`: on a street face the shop's name in relief, one cell proud and
+   * centred on the face, with a brass rosette over each pier clear of the name; on a side face a
+   * rosette over every pier and a raised panel moulding between them.
+   */
+  function signboard(h0: number, h1: number, o: number, m: number, panel: number) {
+    const middle = (h0 + h1) >> 1;
+    const width = d.name ? signWidth(d.name) : 0;
+    const left = (L - width) >> 1;
+    if (d.name) eachSignPixel(d.name, (column, row) => at(left + column, middle - 3 + row, o, m));
+    const rosette = (u: number) => {
+      for (const [du, dh] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) at(u + du, middle + dh, o, m);
+      at(u, middle, o + 1, m);
+    };
+    for (const p of piers) {
+      const u = Math.max(3, Math.min(L - 4, p));
+      if (!d.name || u < left - 4 || u > left + width + 3) rosette(u);
+    }
+    if (d.name) return;
+    for (let i = 0; i + 1 < piers.length; i++) {
+      const u0 = Math.max(3, piers[i]) + 4, u1 = Math.min(L - 4, piers[i + 1]) - 4;
+      if (u1 - u0 < 4) continue;
+      for (let u = u0; u <= u1; u++) for (const h of [h0 + 2, h1 - 3]) at(u, h, o, panel === m ? trim : panel === walnut ? oak : m);
+      for (let h = h0 + 2; h <= h1 - 3; h++) for (const u of [u0, u1]) at(u, h, o, panel === walnut ? oak : m);
     }
   }
 
@@ -1381,14 +1709,18 @@ function drawCommercialFace(c: FineCarver, d: FaceDesign, offset: number): void 
       F(u0, 0, -3, u1, 52, 1, red);
       F(Math.max(0, p - 4), 0, -3, Math.min(L, p + 4), 5, 2, stone);
       F(u0, 40, -3, u1, 42, 2, brass);
-      // Stepped dougong brackets carrying the eave.
-      F(u0, 52, -3, u1, 55, 2, brass);
-      F(u0 - 1, 55, -3, u1 + 1, 58, d.street ? 4 : 3, red);
-      F(u0 - 2, 58, -3, u1 + 2, 60, d.street ? 6 : 4, mint);
+      // Stepped dougong brackets carrying the eave; over the shop name the brass step under them
+      // is left out so it cannot cap a letter.
+      const nameWidth = d.name ? signWidth(d.name) : 0, nameLeft = (L - nameWidth) >> 1;
+      const overName = d.name !== '' && u1 > nameLeft - 1 && u0 < nameLeft + nameWidth + 1;
+      // Over the name the brackets reach less far, so from the pavement they do not hide it.
+      if (!overName) F(u0, 52, -3, u1, 55, 2, brass);
+      F(u0 - 1, 55, -3, u1 + 1, 58, overName ? 2 : d.street ? 4 : 3, red);
+      F(u0 - 2, 58, -3, u1 + 2, 60, overName ? 3 : d.street ? 6 : 4, mint);
     }
     // Signboard: red with a brass border and gold characters.
-    band(45, 56, 1, (_u, h, k) => (h === 45 || h === 55 || k === 0 ? brass : red));
-    lettering(45, 56, 1, gold);
+    band(45, 56, 1, (_u, h, k) => (h === 45 || h === 55 ? brass : k === 0 || k < 0 ? red : 0));
+    signboard(45, 56, 1, gold, red);
     const eave = (base: number, reach: number) => {
       // Jade tile pent roof: pans, raised cover ribs every fourth cell and upturned ends.
       band(base - 2, base + 14, reach, (u, h, k) => {
@@ -1412,16 +1744,27 @@ function drawCommercialFace(c: FineCarver, d: FaceDesign, offset: number): void 
         balcony(left - 2, right + 2, centre, h0, i);
       });
     }
-    // Blade sign on the left end of a street face, across the upper floors.
+    // Blade sign on the left end of a street face, across the upper floors: the trade lettered
+    // down it, each face reading correctly from its own side of the street.
     if (d.street && d.floors > 1) {
       const u0 = 3;
       const lo = 66, hi = 60 * d.floors - 8;
       for (let h = lo; h < hi; h++)
         for (let k = 1; k < 10; k++) {
           const border = h === lo || h === hi - 1 || k === 1 || k === 9;
-          const glyph = !border && k > 2 && k < 8 && (h - lo) % 9 > 1 && hash3(k, h, d.seed, 3) > 0.35;
-          F(u0, h, k - 1, u0 + 2, h + 1, k, border ? brass : glyph ? gold : red);
+          F(u0, h, k - 1, u0 + 2, h + 1, k, border ? brass : red);
         }
+      const word = CHINATOWN_TRADES[d.seed % 4].blade;
+      const pitch = SIGN_ROWS + 2;
+      const letters = Math.min(word.length, Math.floor((hi - lo - 4) / pitch));
+      const first = Math.round((lo + hi + letters * pitch - 2) / 2) - (SIGN_ROWS - 1);
+      for (let n = 0; n < letters; n++)
+        eachSignPixel(word[n], (column, row) => {
+          const h = first - n * pitch + row;
+          // Seen from the -u side the line reads outward (k rising); from the +u side, inward.
+          at(u0, h, 2 + column, gold);
+          at(u0 + 1, h, 6 - column, gold);
+        });
       for (const h of [lo - 1, hi]) F(u0, h, -3, u0 + 2, h + 1, 10, iron);
     }
     // Tiled cornice, a red frieze with gilt studs and a parapet with a jade coping.
@@ -1442,8 +1785,11 @@ function drawCommercialFace(c: FineCarver, d: FaceDesign, offset: number): void 
       }
     for (const u of [left, right - 1]) for (let k = 0; k < reach; k++) for (const h of [h0 + 8, h0 + 15]) at(u, h, k, iron);
     for (const u of [left, right - 1]) for (let k = 0; k < reach; k += 3) for (let h = h0 + 1; h < h0 + 15; h++) at(u, h, k, iron);
-    // A paper lantern under the balcony on a short chain.
-    if (i % 2 === 0) paperLantern((u, h, k, m) => at(u, h, k, m), centre, h0 - 2, 4, 3);
+    // A paper lantern under the balcony on a short chain, unless it would hang over the shop name.
+    const width = d.name ? signWidth(d.name) : 0;
+    const left0 = (L - width) >> 1;
+    const overName = d.name !== '' && h0 - 16 < 57 && centre > left0 - 5 && centre < left0 + width + 4;
+    if (i % 2 === 0 && !overName) paperLantern((u, h, k, m) => at(u, h, k, m), centre, h0 - 2, 4, 3);
   }
 
 
@@ -1923,4 +2269,847 @@ export function waterTank(b: CityBuilder): void {
     }
   });
   placeFine(b, 'district', volume, placement, CULL_ROOFTOP_M);
+}
+
+// ------------------------------------------------------------------- commercial roofs and rooms
+
+/**
+ * The stair bulkhead on a deep commercial lot's roof, survey metres from the lot's north-west
+ * corner: 20 cm walls round the well of the flight from the top storey, which arrives heading
+ * north, and a door in the east wall beside the arrival, under a slab roof.
+ */
+export const COMMERCIAL_BULKHEAD = { west: 0.4, east: 4.6, north: 0.4, south: 7.8, doorNorth: 0.6, doorSouth: 1.8, height: 2.6, doorHeight: 2.2 } as const;
+/** The chimney core on a commercial roof: x0, x1 from the lot's east line, z0, z1 from its north line. */
+export const COMMERCIAL_CHIMNEY_CORE = [-2, -1.6, 1.6, 2] as const;
+/** Shop interiors show through open doors and from the street through shopfront doors. */
+export const CULL_SHOP_INTERIOR_M = 28;
+/** Rooftop stacks and bulkheads on the commercial blocks. */
+export const CULL_COMMERCIAL_ROOF_M = 60;
+
+/** The chimney stack and, on a deep lot, the stair bulkhead of a commercial roof: two shared templates. */
+export function commercialRoof(b: CityBuilder, lot: CommercialLot, deep: boolean): void {
+  const roof = lot.base + 4 * lot.floors;
+  const [c0, , d0] = COMMERCIAL_CHIMNEY_CORE;
+  const coreTop = cells(VICTORIAN_CHIMNEY_CORE_TOP_M);
+  const stack: FinePlacement = { origin: [lot.east + c0 - 0.4, roof, lot.z + d0 - 0.4], turns: 0 };
+  const chimney = fineTemplate(b, 'chimney-stack', [18, coreTop + 11, 18], stack, (c) => drawChimneyStack(c, 3, 3, coreTop));
+  placeFine(b, 'facade', chimney, stack, CULL_COMMERCIAL_ROOF_M, lot.id);
+  if (!deep) return;
+  const B = COMMERCIAL_BULKHEAD;
+  const placement: FinePlacement = { origin: [lot.x + B.west - 0.4, roof, lot.z + B.north - 0.4], turns: 0 };
+  const dims: [number, number, number] = [cells(B.east - B.west + 0.8), cells(B.height + 0.6), cells(B.south - B.north + 0.8)];
+  const volume = fineTemplate(b, 'commercial-bulkhead', dims, placement, drawCommercialBulkhead);
+  placeFine(b, 'facade', volume, placement, CULL_COMMERCIAL_ROOF_M, lot.id);
+}
+
+/** Slate cap and fascia, a dentilled cornice, corner boards, door casings, a sill, a ceiling and a lamp. */
+function drawCommercialBulkhead(c: FineCarver): void {
+  const B = COMMERCIAL_BULKHEAD;
+  const W = (metres: number) => cells(metres - B.west + 0.4);
+  const N = (metres: number) => cells(metres - B.north + 0.4);
+  const x0 = W(B.west), x1 = W(B.east), z0 = N(B.north), z1 = N(B.south);
+  const top = cells(B.height);
+  c.box(x0 - 3, top + 3, z0 - 3, x1 + 3, top + 4, z1 + 3, tile);
+  for (let y = top - 1; y < top + 4; y++)
+    for (let z = z0 - 4; z < z1 + 4; z++)
+      for (let x = x0 - 4; x < x1 + 4; x++) if (x === x0 - 4 || x === x1 + 3 || z === z0 - 4 || z === z1 + 3) c.set(x, y, z, y === top + 3 ? tile : trim);
+  for (let y = top - 4; y < top - 1; y++)
+    for (let z = z0 - 2; z < z1 + 2; z++)
+      for (let x = x0 - 2; x < x1 + 2; x++) {
+        const ring = Math.max(x0 - x, x - x1 + 1, z0 - z, z - z1 + 1);
+        if (ring < 1) continue;
+        const dentil = y === top - 4 ? (x + z) % 3 === 0 && ring === 1 : ring <= (y === top - 2 ? 2 : 1);
+        if (dentil) c.set(x, y, z, trim);
+      }
+  for (const [cx, cz] of [[x0, z0], [x1 - 1, z0], [x0, z1 - 1], [x1 - 1, z1 - 1]])
+    for (let y = 0; y < top - 4; y++)
+      for (const [dx, dz] of [[cx === x0 ? -1 : 1, 0], [cx === x0 ? -1 : 1, cz === z0 ? -1 : 1], [0, cz === z0 ? -1 : 1]]) {
+        c.set(cx + dx, y, cz + dz, trim);
+        c.set(cx + dx - (dz ? 0 : 0), y, cz + dz, trim);
+      }
+  const d0 = N(B.doorNorth), d1 = N(B.doorSouth), doorTop = cells(B.doorHeight);
+  for (const x of [x1, x1 - 4]) {
+    for (let y = 0; y < doorTop + 3; y++) for (const z of [d0 - 2, d0 - 1, d1, d1 + 1]) c.set(x, y, z, trim);
+    for (let y = doorTop; y < doorTop + 3; y++) for (let z = d0 - 2; z < d1 + 2; z++) c.set(x, y, z, trim);
+  }
+  c.box(x1, 0, d0 - 1, x1 + 3, 1, d1 + 1, stone);
+  c.box(x0 + 3, top - 1, z0 + 3, x1 - 3, top, z1 - 3, cream);
+  const lx = (x0 + x1) >> 1, lz = (z0 + z1) >> 1;
+  for (let y = top - 4; y < top - 1; y++) c.set(lx, y, lz, brass);
+  c.box(lx - 1, top - 6, lz - 1, lx + 2, top - 4, lz + 2, light);
+}
+
+/** How a commercial lot's builder laid out its storeys, for the fine interior to keep clear of. */
+export interface InteriorPlan {
+  /** Survey x, z of the interior columns that stand. */
+  columns: ReadonlyArray<readonly [number, number]>;
+  /** Ground-floor door positions: survey x for north and south faces, z for east and west. */
+  doors: ReadonlyArray<{ side: FaceSide; at: number }>;
+  /** The lot is deep enough for the dog-leg stair at its north-west corner. */
+  deep: boolean;
+}
+
+/**
+ * The furnished rooms of a commercial lot as one template: window casings, stools, muntins, blinds
+ * and curtains against the 20 cm glazing, base and crown mouldings, cast-iron column casings,
+ * pendant lamps and the furniture of the trade. A shop furnishes its ground floor, which is what the
+ * street sees; the gallery furnishes every floor. The stair of a deep lot is a separate template,
+ * the same for every lot of its height (`commercialStair`).
+ *
+ * A sparse volume costs a table word for every 4x4x4 brick of its box, so a box that also took the
+ * empty upper storeys of a shop would cost as much again; the renderer's whole entity heap must fit
+ * one 64 MiB WebGL2 texture.
+ */
+export function commercialInterior(b: CityBuilder, lot: CommercialLot, plan: InteriorPlan): void {
+  const floors = lot.purpose === 'gallery' ? lot.floors : 1;
+  const placement: FinePlacement = { origin: [lot.x + 0.4, lot.base, lot.z + 0.4], turns: 0 };
+  const dims: [number, number, number] = [cells(lot.east - lot.x - 0.8), 60 * floors, cells(lot.south - lot.z - 0.8)];
+  const volume = fineTemplate(b, `shop-interior:${lot.id}`, dims, placement, (c) => {
+    for (let level = 0; level < floors; level++) drawShopStorey(c, lot, plan, level);
+  });
+  placeFine(b, 'interior', volume, placement, CULL_SHOP_INTERIOR_M, lot.id);
+  if (plan.deep) commercialStair(b, lot);
+}
+
+/** Cells of the stair template's box beyond the flights, for the newel casings and the balustrades. */
+const STAIR_BOX = { x: 56, z: 92 } as const;
+
+/**
+ * The dog-leg stair of a deep commercial lot on every storey: balusters and handrails on both edges
+ * of each flight, the landing balustrade and its newels, the panelled casing of the post under the
+ * landing and, above the ground floor, the balustrade round the well. Every deep lot builds the
+ * same 20 cm stair at the same place, so lots of one height share the template.
+ */
+function commercialStair(b: CityBuilder, lot: CommercialLot): void {
+  const placement: FinePlacement = { origin: [lot.x + 0.4, lot.base, lot.z + 0.4], turns: 0 };
+  const L = (metres: number) => cells(metres - 0.4);
+  const volume = fineTemplate(b, `shop-stair:${lot.floors}`, [L(0.8) + STAIR_BOX.x, 60 * lot.floors, L(1.8) + STAIR_BOX.z], placement, (c) => {
+    for (let level = 0; level < lot.floors; level++) {
+      const s = new Storey(c, 60 * level);
+      dressCommercialStair(s, L(0.8), L(1.8));
+      if (level > 0) wellBalustrade(s, L(0.8), L(1.8));
+    }
+  });
+  placeFine(b, 'interior', volume, placement, CULL_SHOP_INTERIOR_M, lot.id);
+}
+
+type Rect = readonly [number, number, number, number];
+
+/** A storey being furnished: its height offset, its cells and the floor areas already spoken for. */
+class Storey {
+  readonly taken: Rect[] = [];
+  constructor(
+    readonly c: FineCarver,
+    readonly y0: number,
+  ) {}
+  get sx() {
+    return this.c.sx;
+  }
+  get sz() {
+    return this.c.sz;
+  }
+  /** True when the floor rectangle lies inside the room, clear of everything taken. */
+  free(x0: number, z0: number, x1: number, z1: number): boolean {
+    if (x0 < 0 || z0 < 0 || x1 > this.sx || z1 > this.sz) return false;
+    return this.taken.every(([a, b, e, d]) => x1 <= a || x0 >= e || z1 <= b || z0 >= d);
+  }
+  take(x0: number, z0: number, x1: number, z1: number): void {
+    this.taken.push([x0, z0, x1, z1]);
+  }
+  set(x: number, y: number, z: number, m: number): void {
+    this.c.set(x, this.y0 + y, z, m);
+  }
+  box(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, m: number): void {
+    this.c.box(x0, this.y0 + y0, z0, x1, this.y0 + y1, z1, m);
+  }
+  /** World material at a storey cell, inside the template or beyond it. */
+  world(x: number, y: number, z: number): number {
+    return this.c.probe(x, this.y0 + y, z);
+  }
+}
+
+type Wall = 'north' | 'south' | 'east' | 'west';
+
+/** Cell beyond the room's edge in the wall `wall`, for the room cell at (along, z or x). */
+function wallCell(s: Storey, wall: Wall, along: number): [number, number] {
+  switch (wall) {
+    case 'north':
+      return [along, -1];
+    case 'south':
+      return [along, s.sz];
+    case 'west':
+      return [-1, along];
+    default:
+      return [s.sx, along];
+  }
+}
+
+/** Room cell `depth` cells in from the wall `wall` at `along`. */
+function roomCell(s: Storey, wall: Wall, along: number, depth: number): [number, number] {
+  switch (wall) {
+    case 'north':
+      return [along, depth];
+    case 'south':
+      return [along, s.sz - 1 - depth];
+    case 'west':
+      return [depth, along];
+    default:
+      return [s.sx - 1 - depth, along];
+  }
+}
+
+const isPane = (m: number) => m === glass || m === warm || m === smoked;
+const WALLS: readonly Wall[] = ['north', 'south', 'west', 'east'];
+
+/** Runs of a wall that are solid, unglazed masonry from `y0` to `y1` along the whole run. */
+function blankRuns(s: Storey, wall: Wall, y0: number, y1: number): Array<[number, number]> {
+  const length = wall === 'north' || wall === 'south' ? s.sx : s.sz;
+  const runs: Array<[number, number]> = [];
+  let start = -1;
+  for (let a = 0; a <= length; a++) {
+    let blank = a < length;
+    for (let y = y0; blank && y < y1; y++) {
+      const [x, z] = wallCell(s, wall, a);
+      const m = s.world(x, y, z);
+      if (!m || isPane(m)) blank = false;
+    }
+    if (blank && start < 0) start = a;
+    if (!blank && start >= 0) {
+      runs.push([start, a]);
+      start = -1;
+    }
+  }
+  return runs;
+}
+
+/** Casings, stools, aprons and muntins at the glazing; base and crown mouldings on blank wall. */
+function dressWalls(s: Storey, wainscot: number, blindDrop: number, curtains: boolean): void {
+  /** Pane extent in the wall cell column at (wx, wz) from height y: [bottom, top) of the opening. */
+  const paneSpan = (wx: number, y: number, wz: number): [number, number] => {
+    let bottom = y, top = y;
+    while (bottom > -4 && isPane(s.world(wx, bottom - 1, wz))) bottom--;
+    while (top < 64 && isPane(s.world(wx, top, wz))) top++;
+    return [bottom, top];
+  };
+  for (const wall of WALLS) {
+    const length = wall === 'north' || wall === 'south' ? s.sx : s.sz;
+    for (let a = 0; a < length; a++)
+      for (let y = 0; y < 52; y++) {
+        const [wx, wz] = wallCell(s, wall, a);
+        const m = s.world(wx, y, wz);
+        const [x, z] = roomCell(s, wall, a, 0);
+        const [x2, z2] = roomCell(s, wall, a, 1);
+        if (s.world(x, y, z)) continue;
+        if (isPane(m)) {
+          // Within two cells of the opening's edge the cell is the casing; inside it, a muntin grid.
+          let edge = false;
+          for (let k = -2; k <= 2 && !edge; k++)
+            for (let j = -2; j <= 2 && !edge; j++) {
+              const [px, pz] = wallCell(s, wall, a + k);
+              const n = s.world(px, y + j, pz);
+              if (!isPane(n)) edge = true;
+            }
+          if (edge) s.set(x, y, z, walnut);
+          else if (a % 12 === 6 || y % 12 === 6) s.set(x, y, z, trim);
+          // A linen roller blind drawn `blindDrop` of the way down the sash, with an oak bottom rail;
+          // with `curtains`, a gathered cafe curtain on a brass rod across the lower part.
+          if (!edge) {
+            const [bottom, top] = paneSpan(wx, y, wz);
+            const height = top - bottom;
+            const blind = Math.max(bottom, top - Math.round(height * blindDrop));
+            const rod = bottom + Math.round(height * 0.38);
+            if (y > blind) s.set(x2, y, z2, cream);
+            else if (y === blind) s.set(x2, y, z2, oak);
+            else if (curtains && y === rod) s.set(x2, y, z2, brass);
+            else if (curtains && y < rod) s.set(x2, y, z2, a % 3 === 0 ? trim : cream);
+          }
+          continue;
+        }
+        if (!m) continue;
+        const above = s.world(wx, y + 1, wz);
+        if (isPane(above)) {
+          // Stone stool under the sash, two cells deep, and an apron under it.
+          s.set(x, y, z, stone);
+          s.set(x2, y, z2, stone);
+          continue;
+        }
+        if (isPane(s.world(wx, y + 2, wz)) || isPane(s.world(wx, y + 3, wz))) {
+          s.set(x, y, z, walnut);
+          continue;
+        }
+        if (y < 3) s.set(x, y, z, walnut);
+        else if (y === 3) s.set(x, y, z, oak);
+        else if (wainscot && y < wainscot) s.set(x, y, z, y === wainscot - 1 || a % 15 === 0 || y === 4 ? walnut : oak);
+        else if (wainscot && y === wainscot) {
+          s.set(x, y, z, walnut);
+          s.set(x2, y, z2, walnut);
+        } else if (y === 49) s.set(x, y, z, trim);
+        else if (y === 50 || y === 51) {
+          s.set(x, y, z, trim);
+          s.set(x2, y, z2, trim);
+        }
+      }
+  }
+}
+
+/** Fluted cast-iron casing with a moulded base and a bracketed capital round a 40 cm column core. */
+function dressColumn(s: Storey, x0: number, z0: number): void {
+  for (let y = 0; y < 54; y++)
+    for (let dz = -2; dz < 8; dz++)
+      for (let dx = -2; dx < 8; dx++) {
+        const ring = Math.max(-dx, -dz, dx - 5, dz - 5);
+        if (ring < 1) continue;
+        const along = dx < 0 || dx > 5 ? dz : dx;
+        if (y < 4) {
+          if (ring <= (y < 2 ? 2 : 1)) s.set(x0 + dx, y, z0 + dz, y === 1 ? brass : iron);
+        } else if (y >= 46) {
+          if (ring <= (y < 48 ? 1 : 2)) s.set(x0 + dx, y, z0 + dz, y === 47 ? brass : iron);
+        } else if (ring === 1 && along % 2 === 0) s.set(x0 + dx, y, z0 + dz, iron);
+      }
+}
+
+/** A pendant lamp under the ceiling: a brass rod up to the first solid cell, a cap and a lit shade. */
+function pendant(s: Storey, x: number, z: number, drop = 40): void {
+  let top = drop + 3;
+  while (top < 60 && !s.world(x, top, z)) top++;
+  if (top >= 60) return;
+  for (let y = drop + 3; y < top; y++) s.set(x, y, z, brass);
+  s.box(x - 1, drop + 2, z - 1, x + 2, drop + 3, z + 2, brass);
+  s.box(x - 2, drop, z - 2, x + 3, drop + 2, z + 3, light);
+}
+
+/**
+ * Nosed oak treads, balusters and walnut handrails on both outer strings, a panelled stringer wall
+ * between the flights and a balustrade on the landing, over the 20 cm dog-leg of `CityBuilder.stairs`
+ * whose first flight starts at local (x0, s0).
+ */
+function dressCommercialStair(s: Storey, x0: number, s0: number): void {
+  const nose1 = (z: number) => 3 + Math.floor((z - s0) / 2);
+  const nose2 = (z: number) => 60 - Math.floor((z - s0 - 5) / 2);
+  for (let i = 0; i < 10; i++) {
+    const z = s0 + 6 * i;
+    for (let x = x0; x < x0 + 24; x++) for (let k = 0; k < 6; k++) if (i < 9) s.set(x, 3 + 3 * i, z + k, k === 0 ? walnut : oak);
+    if (i > 0) for (let x = x0 + 27; x < x0 + 51; x++) for (let k = 0; k < 6; k++) s.set(x, 60 - 3 * i, z + k, k === 5 ? walnut : oak);
+  }
+  for (let z = s0 + 54; z < s0 + 87; z++) for (let x = x0; x < x0 + 51; x++) s.set(x, 30, z, z === s0 + 86 ? walnut : oak);
+  // Balusters two to a tread and a walnut rail fourteen cells over the nosing line, on both edges of
+  // each flight; under the slab of the storey above, the rail of the upper flight stops.
+  const CEILING = 57;
+  for (let z = s0; z < s0 + 60; z++) {
+    const n1 = nose1(z), n2 = nose2(z);
+    const tread = (z - s0) % 3 === 1;
+    for (const x of [x0 + 1, x0 + 22]) {
+      for (let y = n1 + 1; y < n1 + 14; y++) if (tread) s.set(x, y, z, y % 4 === 0 ? oak : walnut);
+      s.set(x, n1 + 14, z, walnut);
+      s.set(x, n1 + 15, z, walnut);
+    }
+    if (z > s0 + 5 && n2 + 15 < CEILING)
+      for (const x of [x0 + 29, x0 + 49]) {
+        for (let y = n2 + 1; y < n2 + 14; y++) if (tread) s.set(x, y, z, y % 4 === 0 ? oak : walnut);
+        s.set(x, n2 + 14, z, walnut);
+        s.set(x, n2 + 15, z, walnut);
+      }
+  }
+  // Landing balustrade on its open south edge, a newel at each end.
+  for (let x = x0; x < x0 + 51; x++) {
+    if ((x - x0) % 3 === 1) for (let y = 31; y < 44; y++) s.set(x, y, s0 + 86, y % 4 === 0 ? oak : walnut);
+    s.set(x, 44, s0 + 86, walnut);
+    s.set(x, 45, s0 + 86, walnut);
+  }
+  for (const x of [x0, x0 + 48])
+    for (let y = 0; y < 48; y++) for (let dx = 0; dx < 3; dx++) for (let dz = 84; dz < 87; dz++) s.set(x + dx, y, s0 + dz, y > 44 ? brass : y % 12 === 0 ? oak : walnut);
+  // The 20 cm post under the landing, cased as a panelled newel: an oak plinth, sunk panels on each
+  // face between walnut stiles, and a moulded oak cap under the landing.
+  const px = x0 + 33, pz = s0 + 81;
+  for (let y = 0; y < 30; y++)
+    for (let dz = -2; dz < 8; dz++)
+      for (let dx = -2; dx < 8; dx++) {
+        const ring = Math.max(-dx, -dz, dx - 5, dz - 5);
+        if (ring < 1) continue;
+        const along = dx < 0 || dx > 5 ? dz : dx;
+        if (y < 4 || y >= 26) {
+          if (ring <= (y < 2 || y >= 28 ? 2 : 1)) s.set(px + dx, y, pz + dz, oak);
+        } else if (ring === 1) s.set(px + dx, y, pz + dz, along <= 0 || along >= 5 || y < 6 || y >= 24 || y === 15 ? walnut : oak);
+      }
+}
+
+/** A balustrade round the well of the flight from the storey below, open where that flight arrives. */
+function wellBalustrade(s: Storey, x0: number, s0: number): void {
+  const east = x0 + 51, south = s0 + 87;
+  for (let z = s0 + 6; z < south + 1; z++) {
+    if ((z - s0) % 3 === 0) for (let y = 0; y < 14; y++) s.set(east, y, z, y % 4 === 0 ? oak : walnut);
+    s.set(east, 14, z, walnut);
+    s.set(east, 15, z, walnut);
+  }
+  for (let x = x0; x <= east; x++) {
+    if ((x - x0) % 3 === 0) for (let y = 0; y < 14; y++) s.set(x, y, south, y % 4 === 0 ? oak : walnut);
+    s.set(x, 14, south, walnut);
+    s.set(x, 15, south, walnut);
+  }
+}
+
+/** A round marble cafe table on an iron pedestal with two bentwood chairs, centred on (cx, cz). */
+function cafeTable(s: Storey, cx: number, cz: number, chair = oak): void {
+  for (let dz = -4; dz <= 4; dz++)
+    for (let dx = -4; dx <= 4; dx++) {
+      const r = Math.hypot(dx, dz);
+      if (r <= 4.3) s.set(cx + dx, 11, cz + dz, r > 3.4 ? walnut : stone);
+    }
+  for (let y = 1; y < 11; y++) s.set(cx, y, cz, iron);
+  for (let k = -2; k <= 2; k++) {
+    s.set(cx + k, 0, cz, iron);
+    s.set(cx, 0, cz + k, iron);
+  }
+  s.box(cx - 1, 9, cz - 1, cx + 2, 10, cz + 2, iron);
+  sideChair(s.c, cx - 12, s.y0, cz - 3, 'east', chair);
+  sideChair(s.c, cx + 6, s.y0, cz - 3, 'west', chair);
+}
+
+const CAFE_FOOTPRINT = [-13, -5, 14, 6] as const;
+
+/** Bread, rolls and pastries on a shelf or in a case: loaves, rolls, croissants and baguettes. */
+function breads(s: Storey, x0: number, x1: number, y: number, z0: number, z1: number, seed: number): void {
+  for (let x = x0; x < x1; x += 4)
+    for (let z = z0; z < z1; z += 4) {
+      const kind = Math.floor(hash3(x, y, z, seed) * 4);
+      if (kind === 0) s.box(x, y, z, x + 3, y + 2, z + 2, ochre);
+      else if (kind === 1) {
+        s.box(x, y, z, x + 2, y + 1, z + 2, amber);
+        s.set(x, y + 1, z, ochre);
+      } else if (kind === 2) {
+        s.box(x, y, z, x + 3, y + 1, z + 1, cream);
+        s.set(x + 1, y + 1, z, ochre);
+      } else s.box(x, y, z, Math.min(x1, x + 4), y + 1, z + 1, amber);
+    }
+}
+
+/**
+ * A shop counter `x0..x1` long whose customer face is toward +z (`south`) or -z: a panelled walnut
+ * front on a black plinth, a marble top and, on `show`, a brass-framed glass case of goods.
+ */
+function counter(s: Storey, x0: number, x1: number, z0: number, face: 'north' | 'south', show: 'bread' | 'deli' | 'tea' | 'none', body = walnut): void {
+  const z1 = z0 + 9;
+  const front = face === 'south' ? z1 - 1 : z0;
+  for (let x = x0; x < x1; x++)
+    for (let z = z0; z < z1; z++)
+      for (let y = 0; y < 14; y++) {
+        const plinth = y < 2 && z === front;
+        const stile = (x - x0) % 12 === 0 || x === x1 - 1 || y === 2 || y === 13 || y === 8;
+        s.set(x, y, z, plinth ? black : z === front && stile ? (body === walnut ? oak : brass) : body);
+      }
+  s.box(x0 - 1, 14, z0 - 1, x1 + 1, 15, z1 + 1, stone);
+  if (show === 'none') return;
+  const c0 = x0 + 2, c1 = x1 - 2, cz0 = z0 + 1, cz1 = z1 - 1;
+  for (let x = c0; x < c1; x++)
+    for (let z = cz0; z < cz1; z++)
+      for (let y = 15; y < 23; y++) {
+        const edge = x === c0 || x === c1 - 1;
+        const outer = z === cz0 || z === cz1 - 1;
+        if (y === 22 || (outer && (edge || y === 15))) s.set(x, y, z, brass);
+        else if (y === 22 || outer || edge) s.set(x, y, z, glass);
+      }
+  for (let x = c0 + 1; x < c1 - 1; x++) for (let z = cz0 + 1; z < cz1 - 1; z++) s.set(x, 18, z, glass);
+  if (show === 'bread') {
+    breads(s, c0 + 1, c1 - 2, 15, cz0 + 1, cz1 - 2, x0);
+    breads(s, c0 + 1, c1 - 2, 19, cz0 + 1, cz1 - 2, x0 + 7);
+  } else {
+    const goods = show === 'deli' ? [terracotta, red, gold, cream] : [mint, pine, ochre, brass];
+    for (const y of [15, 19])
+      for (let x = c0 + 1; x < c1 - 2; x += 3)
+        for (let z = cz0 + 1; z < cz1 - 2; z += 3) s.box(x, y, z, x + 2, y + 2, z + 2, goods[Math.floor(hash3(x, y, z, 5) * goods.length)]);
+  }
+}
+
+/**
+ * A freestanding back counter along x from `x0` to `x1` at `z0`, 10 cells deep, served from +z:
+ * panelled base cabinets with a marble top, a tiled splashback screen, two shelves of goods and, on
+ * `machine`, an espresso machine with brass group heads and cups.
+ */
+function backCounter(s: Storey, x0: number, x1: number, z0: number, goods: 'bread' | 'jars' | 'tins' | 'tea', machine: boolean): void {
+  for (let x = x0; x < x1; x++) {
+    for (let y = 0; y < 13; y++)
+      for (let z = z0 + 2; z < z0 + 10; z++) {
+        const face = z === z0 + 9;
+        const stile = (x - x0) % 10 === 0 || x === x1 - 1 || y === 12 || y === 1;
+        s.set(x, y, z, y < 1 && face ? black : face && stile ? oak : walnut);
+      }
+    for (let z = z0 + 1; z < z0 + 11; z++) s.set(x, 13, z, stone);
+    // The screen: walnut-backed, tiled on the serving side, with two open shelves.
+    // The customers' side of the screen is panelled: oak stiles and rails round sunk walnut panels.
+    for (let y = 0; y < 44; y++) {
+      const stile = (x - x0) % 12 === 0 || x === x1 - 1 || y < 3 || y === 22 || y > 40;
+      s.set(x, y, z0, walnut);
+      if (stile) s.set(x, y, z0 - 1, oak);
+    }
+    for (let y = 14; y < 30; y++) s.set(x, y, z0 + 1, (Math.floor(x / 2) + Math.floor(y / 2)) % 2 ? cream : trim);
+    for (const y of [32, 41]) for (let z = z0 + 1; z < z0 + 5; z++) s.set(x, y, z, oak);
+    s.set(x, 44, z0, oak);
+  }
+  for (const x of [x0, x1 - 1]) for (let y = 14; y < 44; y++) for (let z = z0 + 1; z < z0 + 5; z++) s.set(x, y, z, walnut);
+  for (const y of [33, 42])
+    for (let x = x0 + 2; x < x1 - 3; x += 3) {
+      const r = hash3(x, y, x0, 9);
+      if (goods === 'bread') {
+        for (const [dx, dz, dy] of [[0, 1, 0], [1, 1, 0], [0, 2, 0], [1, 2, 0], [0, 1, 1]]) if (dy === 0 || r > 0.3) s.set(x + dx, y + dy, z0 + dz, (dx + dz + dy) % 2 ? amber : ochre);
+      } else {
+        const colour = goods === 'jars' ? (r < 0.5 ? glass : warm) : goods === 'tea' ? [red, mint, gold, black][Math.floor(r * 4)] : [red, gold, mint, cream, terracotta][Math.floor(r * 5)];
+        const tall = goods === 'tins' ? 3 : 4;
+        s.box(x, y, z0 + 1, x + 2, y + tall, z0 + 3, colour);
+        if (goods !== 'tins') s.box(x, y + tall, z0 + 1, x + 2, y + tall + 1, z0 + 3, goods === 'jars' ? brass : gold);
+      }
+    }
+  if (machine) {
+    const m0 = ((x0 + x1) >> 1) - 5;
+    for (let x = m0; x < m0 + 10; x++)
+      for (let y = 14; y < 23; y++)
+        for (let z = z0 + 2; z < z0 + 9; z++) {
+          const front = z === z0 + 8;
+          const group = front && y >= 16 && y < 18 && (x - m0) % 4 === 2;
+          s.set(x, y, z, group ? brass : y === 22 ? brass : front && y === 20 ? light : steel);
+        }
+    for (let x = m0 + 1; x < m0 + 9; x += 2) s.set(x, 23, z0 + 4, cream);
+  }
+}
+
+/**
+ * A framed painting `width` by `height` cells on a wall, the canvas one cell proud and the moulded
+ * frame two: walnut outer moulding, a brass bead, and a composed scene by `subject`.
+ */
+function framedPainting(s: Storey, wall: Wall, a0: number, y0: number, width: number, height: number, subject: number): void {
+  const put = (a: number, y: number, depth: number, m: number) => {
+    const [x, z] = roomCell(s, wall, a, depth);
+    s.set(x, y, z, m);
+  };
+  // The picture's own left-to-right runs along the wall as seen from inside the room.
+  const mirror = wall === 'north' || wall === 'east';
+  for (let i = 0; i < width; i++)
+    for (let j = 0; j < height; j++) {
+      const a = a0 + (mirror ? width - 1 - i : i), y = y0 + j;
+      const ring = Math.min(i, j, width - 1 - i, height - 1 - j);
+      if (ring === 0) {
+        put(a, y, 0, walnut);
+        put(a, y, 1, walnut);
+        continue;
+      }
+      if (ring === 1) {
+        put(a, y, 0, brass);
+        continue;
+      }
+      put(a, y, 0, scene(subject, (i - 2) / (width - 4), (j - 2) / (height - 4), i, j));
+    }
+}
+
+/** One cell of a small painted scene at (u, v), both 0..1, v up. */
+function scene(subject: number, u: number, v: number, i: number, j: number): number {
+  switch (subject % 4) {
+    case 0: {
+      // Bay at evening: sky, sun, a far shore, the water and a sail.
+      const sail = Math.abs(u - 0.32) < (0.62 - v) * 0.5 && v > 0.3 && v < 0.62 && u > 0.32 - 0.12;
+      if (sail && u <= 0.32) return cream;
+      if (Math.abs(u - 0.33) < 0.05 && v > 0.22 && v <= 0.3) return walnut;
+      if (Math.hypot(u - 0.72, v - 0.74) < 0.1) return gold;
+      if (v > 0.62) return v > 0.85 ? mint : ochre;
+      if (v > 0.5) return u > 0.5 ? olive : pine;
+      return (i + 2 * j) % 7 === 0 ? cream : slate;
+    }
+    case 1: {
+      // Hills and a red-roofed farmhouse under a pale sky.
+      const ridge = 0.55 + 0.12 * Math.sin(u * 5.5);
+      const near = 0.32 + 0.08 * Math.cos(u * 4 + 1);
+      if (u > 0.58 && u < 0.78 && v > near && v < near + 0.16) return v > near + 0.11 ? red : cream;
+      if (v < near) return Math.abs(v - (0.2 - 0.3 * (u - 0.5))) < 0.05 ? ochre : olive;
+      if (v < ridge) return pine;
+      return v > 0.85 ? mint : cream;
+    }
+    case 2: {
+      // Still life: a mint vase of red and gold flowers and fruit on a table, a dark ground.
+      if (v < 0.22) return v < 0.18 ? walnut : oak;
+      if (Math.hypot(u - 0.42, (v - 0.34) * 1.3) < 0.14) return mint;
+      if (Math.abs(u - 0.42) < 0.03 && v < 0.62) return pine;
+      if (Math.hypot(u - 0.36, v - 0.68) < 0.07) return red;
+      if (Math.hypot(u - 0.5, v - 0.72) < 0.07) return gold;
+      if (Math.hypot(u - 0.42, v - 0.8) < 0.06) return red;
+      if (Math.hypot(u - 0.75, v - 0.27) < 0.07) return ochre;
+      if (Math.hypot(u - 0.86, v - 0.26) < 0.06) return red;
+      return black;
+    }
+    default: {
+      // A red bridge tower and its cables across the strait, under fog.
+      const tower = Math.abs(u - 0.3) < 0.04 || Math.abs(u - 0.42) < 0.04;
+      if (tower && v > 0.25 && v < 0.85 && u > 0.24 && u < 0.48) return red;
+      if (u > 0.24 && u < 0.48 && (Math.abs(v - 0.62) < 0.025 || Math.abs(v - 0.8) < 0.025)) return red;
+      const cable = 0.84 - 0.9 * (u - 0.44) * (1.4 - u);
+      if (u > 0.44 && Math.abs(v - cable) < 0.025) return red;
+      if (Math.abs(v - 0.38) < 0.025) return red;
+      if (v < 0.3) return (i + j) % 6 === 0 ? cream : slate;
+      return v > 0.7 ? cream : trim;
+    }
+  }
+}
+
+/** Hang paintings at eye level along every blank run of wall at least `minimum` cells long. */
+function hangPaintings(s: Storey, walls: readonly Wall[], seed: number, minimum = 14, limit = 99): number {
+  let hung = 0;
+  for (const wall of walls)
+    for (const [r0, r1] of blankRuns(s, wall, 14, 46)) {
+      const length = r1 - r0 - 6;
+      if (length < minimum) continue;
+      const count = Math.max(1, Math.floor(length / 34));
+      const width = Math.min(30, Math.floor(length / count) - 6);
+      if (width < minimum - 2) continue;
+      for (let k = 0; k < count && hung < limit; k++) {
+        const a0 = r0 + 3 + Math.floor(((k + 0.5) * length) / count - width / 2) + 3;
+        const [x, z] = roomCell(s, wall, a0, 0);
+        const [x1, z1] = roomCell(s, wall, a0 + width - 1, 1);
+        if (!s.free(Math.min(x, x1), Math.min(z, z1), Math.max(x, x1) + 1, Math.max(z, z1) + 1)) continue;
+        const height = Math.round(width * 0.8);
+        framedPainting(s, wall, a0, 31 - (height >> 1), width, Math.min(26, height), seed + hung++);
+      }
+    }
+  return hung;
+}
+
+/** A stone plinth bearing a sculpture: a bronze abstract, a marble bust or stacked iron rings. */
+function pedestal(s: Storey, cx: number, cz: number, kind: number): void {
+  s.box(cx - 4, 0, cz - 4, cx + 4, 2, cz + 4, stone);
+  s.box(cx - 3, 2, cz - 3, cx + 3, 15, cz + 3, cream);
+  s.box(cx - 4, 15, cz - 4, cx + 4, 16, cz + 4, stone);
+  switch (kind % 3) {
+    case 0:
+      for (let y = 16; y < 26; y++) {
+        const r = 2 + Math.round(1.5 * Math.sin((y - 16) * 0.6));
+        for (let dz = -r; dz <= r; dz++) for (let dx = -r; dx <= r; dx++) if (dx * dx + dz * dz <= r * r) s.set(cx + dx, y, cz + dz, brass);
+      }
+      break;
+    case 1:
+      s.box(cx - 3, 16, cz - 2, cx + 4, 19, cz + 2, stone);
+      s.box(cx - 1, 19, cz - 1, cx + 2, 20, cz + 1, stone);
+      for (let y = 20; y < 26; y++) {
+        const r = y < 22 || y > 24 ? 1.5 : 2.2;
+        for (let dz = -2; dz <= 2; dz++) for (let dx = -2; dx <= 2; dx++) if (dx * dx + dz * dz <= r * r) s.set(cx + dx, y, cz + dz, stone);
+      }
+      break;
+    default:
+      for (let ring = 0; ring < 3; ring++) {
+        const y = 16 + ring * 4, r = 3 - ring * 0.7;
+        for (let h = y; h < y + 3; h++)
+          for (let dz = -3; dz <= 3; dz++)
+            for (let dx = -3; dx <= 3; dx++) {
+              const d = Math.hypot(dx, dz);
+              if ((d <= r && d >= r - 1.2) || (dx === 0 && dz === 0)) s.set(cx + dx, h, cz + dz, ring === 1 ? brass : iron);
+            }
+      }
+      // The spindle threads the three rings together.
+      for (let y = 16; y < 27; y++) s.set(cx, y, cz, iron);
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) s.set(cx + dx, 21, cz + dz, brass);
+  }
+}
+
+/** A slatted gallery bench along x, `length` cells, on iron legs. */
+function bench(s: Storey, x0: number, cz: number, length: number): void {
+  for (const x of [x0 + 1, x0 + length - 3])
+    for (let y = 0; y < 6; y++) for (let dz = -3; dz <= 3; dz++) if (y === 5 || Math.abs(dz) === 3) s.box(x, y, cz + dz, x + 2, y + 1, cz + dz + 1, iron);
+  for (let dz = -3; dz <= 3; dz++) s.box(x0, 6, cz + dz, x0 + length, 7, cz + dz + 1, dz % 2 ? walnut : oak);
+}
+
+/** A freestanding display wall along z, plastered, with a painting on each face. */
+function displayWall(s: Storey, cx: number, z0: number, length: number, seed: number): void {
+  s.box(cx - 1, 0, z0, cx + 2, 2, z0 + length, walnut);
+  s.box(cx - 1, 2, z0, cx + 2, 40, z0 + length, cream);
+  s.box(cx - 2, 40, z0 - 1, cx + 3, 41, z0 + length + 1, walnut);
+  const width = Math.min(26, length - 8), a0 = z0 + ((length - width) >> 1);
+  for (const side of [-1, 1]) {
+    const face = side < 0 ? cx - 2 : cx + 2;
+    for (let i = 0; i < width; i++)
+      for (let j = 0; j < 20; j++) {
+        const ring = Math.min(i, j, width - 1 - i, 19 - j);
+        const z = a0 + (side < 0 ? width - 1 - i : i), y = 20 + j;
+        if (ring === 0) {
+          s.set(face, y, z, walnut);
+          s.set(face + side, y, z, walnut);
+        } else s.set(face, y, z, ring === 1 ? brass : scene(seed + (side < 0 ? 0 : 1), (i - 2) / (width - 4), (j - 2) / 16, i, j));
+      }
+  }
+}
+
+/** A tiered produce stand of crates, x0..x0+length along x, the low side toward +z. */
+function produceStand(s: Storey, x0: number, z0: number, length: number): void {
+  const fruit = [red, olive, ochre, gold, terracotta, pine];
+  for (let tier = 0; tier < 3; tier++) {
+    const z = z0 + (2 - tier) * 5, y = tier * 5;
+    for (let x = x0; x < x0 + length; x += 8) {
+      const colour = fruit[Math.floor(hash3(x, tier, z0, 3) * fruit.length)];
+      // Each tier's crates stand on a walnut stand that reaches the floor.
+      for (let dx = 0; dx < 7; dx++) for (let dz = 0; dz < 5; dz++) for (let h = 0; h < y; h++) if (dx === 0 || dx === 6 || dz === 4 || h === 0) s.set(x + dx, h, z + dz, walnut);
+      for (let dx = 0; dx < 7; dx++)
+        for (let dz = 0; dz < 5; dz++)
+          for (let h = 0; h < 5; h++) {
+            const side = dx === 0 || dx === 6 || dz === 0 || dz === 4;
+            if (h < 4) s.set(x + dx, y + h, z + dz, side ? (h % 2 ? oak : walnut) : walnut);
+            else if (!side) s.set(x + dx, y + h, z + dz, (dx + dz) % 3 === 0 ? colour : colour === red ? terracotta : colour);
+          }
+    }
+  }
+}
+
+/** A tea table lacquered red with four round stools. */
+function teaTable(s: Storey, cx: number, cz: number): void {
+  for (let dz = -5; dz <= 5; dz++)
+    for (let dx = -5; dx <= 5; dx++) {
+      const r = Math.hypot(dx, dz);
+      if (r <= 5.2) s.set(cx + dx, 10, cz + dz, r > 4.3 ? brass : red);
+    }
+  for (const [dx, dz] of [[-3, -3], [3, -3], [-3, 3], [3, 3]]) for (let y = 0; y < 10; y++) s.set(cx + dx, y, cz + dz, walnut);
+  s.box(cx - 1, 11, cz - 1, cx + 1, 13, cz + 1, cream);
+  s.set(cx + 1, 11, cz, mint);
+  for (const [dx, dz] of [[-9, 0], [9, 0], [0, -9], [0, 9]]) {
+    for (let y = 0; y < 6; y++) for (const [ex, ez] of [[-1, -1], [1, 1], [-1, 1], [1, -1]]) if (y < 5) s.set(cx + dx + ex, y, cz + dz + ez, walnut);
+    for (let ez = -2; ez <= 2; ez++) for (let ex = -2; ex <= 2; ex++) if (ex * ex + ez * ez <= 5) s.set(cx + dx + ex, 5, cz + dz + ez, red);
+  }
+}
+
+/** A run of open shelving against a blank wall: oak boards on walnut uprights, filled with goods. */
+function shelving(s: Storey, wall: Wall, a0: number, a1: number, goods: 'books' | 'jars' | 'produce' | 'tins'): void {
+  const put = (a: number, y: number, depth: number, m: number) => {
+    const [x, z] = roomCell(s, wall, a, depth);
+    s.set(x, y, z, m);
+  };
+  for (let a = a0; a < a1; a++) {
+    const upright = (a - a0) % 15 === 0 || a === a1 - 1;
+    for (let y = 0; y < 44; y++) for (let d = 0; d < 6; d++) if (upright || (y % 11 === 1 && d > 0) || d === 0) put(a, y, d, upright ? walnut : d === 0 ? walnut : oak);
+    if (upright) continue;
+    for (const shelf of [2, 13, 24, 35]) {
+      const r = hash3(a, shelf, a0, 21);
+      if (goods === 'books') {
+        const tall = 6 + Math.floor(r * 4);
+        const colour = [red, pine, slate, ochre, walnut, mint, black, terracotta][Math.floor(r * 8)];
+        if (r < 0.92) for (let y = shelf; y < shelf + tall; y++) for (let d = 1; d < 5; d++) put(a, y, d, colour);
+      } else if (goods === 'produce') {
+        const colour = [red, olive, ochre, gold, terracotta][Math.floor(hash3(Math.floor(a / 5), shelf, a0, 4) * 5)];
+        for (let d = 1; d < 5; d++) put(a, shelf, d, (a + d) % 4 === 0 ? walnut : colour);
+        if ((a + shelf) % 2) put(a, shelf + 1, 2, colour);
+      } else if ((a - a0) % 3 !== 0) {
+        const colour = goods === 'jars' ? (r < 0.6 ? glass : warm) : [red, gold, mint, cream, terracotta][Math.floor(r * 5)];
+        const tall = goods === 'jars' ? 5 : 4;
+        for (let y = shelf; y < shelf + tall; y++) for (let d = 2; d < 5; d++) put(a, y, d, colour);
+        if (goods === 'jars') for (let d = 2; d < 5; d++) put(a, shelf + tall, d, brass);
+      }
+    }
+  }
+}
+
+/** The largest blank run on any wall at least `length` long whose floor strip `depth` deep is free. */
+function wallSpot(s: Storey, walls: readonly Wall[], length: number, depth: number, top: number): { wall: Wall; a0: number } | null {
+  for (const wall of walls)
+    for (const [r0, r1] of blankRuns(s, wall, 0, top)) {
+      for (let a0 = r0 + 2; a0 + length <= r1 - 2; a0 += 3) {
+        const [x, z] = roomCell(s, wall, a0, 0);
+        const [x1, z1] = roomCell(s, wall, a0 + length - 1, depth - 1);
+        const rect: Rect = [Math.min(x, x1), Math.min(z, z1), Math.max(x, x1) + 1, Math.max(z, z1) + 1];
+        if (s.free(...rect)) {
+          s.take(...rect);
+          return { wall, a0 };
+        }
+      }
+    }
+  return null;
+}
+
+/** Every free spot for a piece `w` by `d` cells on a grid, scanned from the room's centre outward. */
+function floorSpots(s: Storey, w: number, d: number, count: number, margin = 6): Array<[number, number]> {
+  const spots: Array<[number, number]> = [];
+  const candidates: Array<[number, number, number]> = [];
+  for (let z = margin; z + d <= s.sz - margin; z += 6)
+    for (let x = margin; x + w <= s.sx - margin; x += 6) candidates.push([Math.hypot(x + w / 2 - s.sx / 2, z + d / 2 - s.sz / 2), x, z]);
+  candidates.sort((a, b) => a[0] - b[0]);
+  for (const [, x, z] of candidates) {
+    if (spots.length >= count) break;
+    if (!s.free(x - 3, z - 3, x + w + 3, z + d + 3)) continue;
+    s.take(x - 3, z - 3, x + w + 3, z + d + 3);
+    spots.push([x, z]);
+  }
+  return spots;
+}
+
+function drawShopStorey(c: FineCarver, lot: CommercialLot, plan: InteriorPlan, level: number): void {
+  const s = new Storey(c, 60 * level);
+  const L = (metres: number) => cells(metres - 0.4);
+  const { sx, sz } = s;
+  // ---- Areas kept clear: the stair and its approaches and the street doors.
+  if (plan.deep) s.take(0, 0, L(4.6), L(8.2));
+  if (level === 0)
+    for (const { side, at } of plan.doors) {
+      const along = side === 'north' || side === 'south' ? L(at - lot.x) : L(at - lot.z);
+      const lo = along - 22, hi = along + 22;
+      if (side === 'north') s.take(lo, 0, hi, 54);
+      else if (side === 'south') s.take(lo, sz - 54, hi, sz);
+      else if (side === 'west') s.take(0, lo, 54, hi);
+      else s.take(sx - 54, lo, sx, hi);
+    }
+  for (const [px, pz] of plan.columns) s.take(L(px - lot.x) - 9, L(pz - lot.z) - 9, L(px - lot.x) + 9, L(pz - lot.z) + 9);
+
+  // Only the gallery furnishes its upper floors, as more gallery.
+  const trade = shopTrade(lot);
+  // A gallery keeps its blinds drawn for the paintings; elsewhere they are half down over cafe curtains.
+  const gallery = trade === 'gallery';
+  dressWalls(s, gallery || trade === 'tea' ? 14 : 0, gallery ? 1 : 0.4, !gallery);
+  for (const [px, pz] of plan.columns) dressColumn(s, L(px - lot.x - 0.2), L(pz - lot.z - 0.2));
+  const seed = lot.id * 7 + level;
+
+  switch (trade) {
+    case 'bakery':
+    case 'cafe':
+    case 'roastery':
+    case 'deli':
+    case 'tea':
+    case 'market': {
+      // The counter and the back bar behind it stand as an island where the floor allows (shop
+      // walls are glazed bay to bay); tables fill the rest of the floor.
+      const goods = trade === 'tea' ? 'tea' : trade === 'deli' || trade === 'market' ? 'tins' : trade === 'roastery' ? 'jars' : 'bread';
+      const show = trade === 'tea' ? 'tea' : trade === 'deli' ? 'deli' : trade === 'market' ? 'none' : 'bread';
+      // The longest island the floor takes, round the stair, the door approaches and the columns.
+      let spot: [number, number] | undefined, length = 0;
+      for (const margin of [8, 4])
+        for (const run of [66, 54, 42, 33])
+          if (!spot && run <= sx - 48) [spot] = floorSpots(s, (length = run), 34, 1, margin);
+      if (spot) {
+        const [x, z] = spot;
+        backCounter(s, x, x + length, z, goods, trade === 'cafe' || trade === 'roastery' || trade === 'bakery');
+        counter(s, x + 6, x + length - 6, z + 25, 'south', show, trade === 'tea' ? red : walnut);
+      }
+      if (trade === 'market') {
+        for (const [x, z] of floorSpots(s, 32, 15, 3)) produceStand(s, x, z, 32);
+        const shelf = wallSpot(s, ['east', 'west', 'north', 'south'], 60, 8, 46);
+        if (shelf) shelving(s, shelf.wall, shelf.a0, shelf.a0 + 60, 'produce');
+      } else if (trade === 'tea') {
+        for (const [x, z] of floorSpots(s, 22, 22, 4)) teaTable(s, x + 11, z + 11);
+        const shelf = wallSpot(s, ['east', 'west', 'north', 'south'], 45, 8, 46);
+        if (shelf) shelving(s, shelf.wall, shelf.a0, shelf.a0 + 45, 'jars');
+      } else {
+        const [w, d] = [CAFE_FOOTPRINT[2] - CAFE_FOOTPRINT[0], CAFE_FOOTPRINT[3] - CAFE_FOOTPRINT[1]];
+        for (const [x, z] of floorSpots(s, w, d, trade === 'cafe' ? 5 : 3)) cafeTable(s, x - CAFE_FOOTPRINT[0], z - CAFE_FOOTPRINT[1], trade === 'deli' ? red : oak);
+        if (trade === 'deli' || trade === 'roastery') {
+          const shelf = wallSpot(s, ['east', 'west', 'north', 'south'], 45, 8, 46);
+          if (shelf) shelving(s, shelf.wall, shelf.a0, shelf.a0 + 45, trade === 'deli' ? 'tins' : 'jars');
+        }
+      }
+      hangPaintings(s, WALLS, seed, 14, 4);
+      break;
+    }
+    case 'gallery': {
+      // Freestanding display walls down the middle, plinths beside them, a bench, and the walls hung.
+      const cx = sx >> 1;
+      for (let z = L(9); z + 40 < sz - 20; z += 66)
+        if (s.free(cx - 4, z - 2, cx + 5, z + 42)) {
+          displayWall(s, cx, z, 40, seed + z);
+          s.take(cx - 4, z - 2, cx + 5, z + 42);
+        }
+      let k = 0;
+      for (const [x, z] of floorSpots(s, 9, 9, 3, 18)) pedestal(s, x + 4, z + 4, seed + k++);
+      for (const [x, z] of floorSpots(s, 30, 8, 1, 12)) bench(s, x, z + 4, 30);
+      hangPaintings(s, WALLS, seed, 12);
+      break;
+    }
+  }
+  for (let x = 30; x < sx - 20; x += 45) for (let z = 30; z < sz - 20; z += 45) if (!plan.deep || x > L(4.8) || z > L(8.4)) pendant(s, x, z);
 }

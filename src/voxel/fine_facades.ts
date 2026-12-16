@@ -2,6 +2,9 @@ import { VoxelVolume } from './sculpt';
 import { brass, glass, iron, oak, red, smoked, tile, trim, walnut, warm, type CityBuilder } from './city_construction';
 import { point, type Parcel } from './city_survey';
 
+/** Rise of the pediment over the cornice line, in cells, at cell `u` of the 114-cell front. */
+export const pedimentRiseCells = (u: number): number => Math.round(22 * (1 - Math.abs(56.5 - u) / 57));
+
 /** A 25-foot front. The glass, muntins, projecting sill, pilasters, brackets and
  * painted frieze occupy separate cells. The room floor continues inside the bay. */
 export function paintedFront(b: CityBuilder, lot: Parcel, body: number, accent: number) {
@@ -78,7 +81,7 @@ export function paintedFront(b: CityBuilder, lot: Parcel, body: number, accent: 
   }
   const cornice = floors * 60;
   for (let u = 0; u < 114; u++) {
-    const top = cornice + Math.round(22 * (1 - Math.abs(56.5 - u) / 57));
+    const top = cornice + pedimentRiseCells(u);
     box(u, cornice, 0, u + 1, top + 1, 7, body);
     box(u, top - 2, 0, u + 1, top + 2, 10, trim);
     box(u, top + 1, 0, u + 1, top + 2, 12, tile);
