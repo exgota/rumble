@@ -16,6 +16,10 @@ export interface GameSettings {
   reducedMotion: boolean;
 }
 
+// Late afternoon retains detail in shaded streets. The far end of the
+// existing daylight curve has the strongest marine fog and lowest sun.
+const goldenHour = 0.72;
+const weatherPresets = [['Noon', 0], ['Golden hour', goldenHour], ['Fog', 1]] as const;
 const storageKey = 'rumble.v4.settings';
 const tiers: GraphicsTier[] = ['low', 'medium', 'high', 'ultra'];
 
@@ -25,11 +29,15 @@ export function loadSettings(): GameSettings {
     fieldOfView: 100,
     graphics: 'high',
     volume: 0.8,
-    weather: 0.86,
+    weather: goldenHour,
     reducedMotion: matchMedia('(prefers-reduced-motion: reduce)').matches,
   };
   try {
-    return { ...defaults, ...JSON.parse(localStorage.getItem(storageKey) ?? '{}') };
+    const saved = JSON.parse(localStorage.getItem(storageKey) ?? '{}');
+    // The old boot wrote only { weather: 0 } even if the player never
+    // touched settings. A drawer save always includes the other controls.
+    if (saved.weather === 0 && Object.keys(saved).length === 1) return defaults;
+    return { ...defaults, ...saved };
   } catch {
     return defaults;
   }
@@ -41,11 +49,11 @@ const sliders = [
   { key: 'volume', label: 'VOLUME', min: 0, max: 1, step: 0.01, show: (value: number) => `${Math.round(value * 100)}` },
   {
     key: 'weather',
-    label: 'CONTROL ↔ A',
+    label: 'SUN & HAZE',
     min: 0,
     max: 1,
     step: 0.01,
-    show: (value: number) => (value < 0.02 ? 'CONTROL' : value > 0.98 ? 'A' : `A ${Math.round(value * 100)}%`),
+    show: (value: number) => `${Math.round(value * 100)}%`,
   },
 ] as const;
 
@@ -75,6 +83,7 @@ export function settingsOverlay(
                 `<label for="rumble-${key}">${label}</label><input id="rumble-${key}" type="range" min="${min}" max="${max}" step="${step}"><output></output>`,
             )
             .join('')}
+          <span>WEATHER</span><div class="tiers">${weatherPresets.map(([label, phase]) => `<button data-weather="${phase}">${label.toUpperCase()}</button>`).join('')}</div>
           <span>GRAPHICS</span><div class="tiers">${tiers.map((tier) => `<button data-tier="${tier}">${tier.toUpperCase()}</button>`).join('')}</div>
         </div>
         <p><label class="motion"><input type="checkbox"> REDUCED MOTION</label></p>
@@ -95,7 +104,15 @@ export function settingsOverlay(
   for (const { key, show } of sliders) {
     const input = find<HTMLInputElement>(`#rumble-${key}`);
     const output = input.nextElementSibling as HTMLOutputElement;
+    const presets = key === 'weather' ? [...root.querySelectorAll<HTMLButtonElement>('[data-weather]')] : [];
+    for (const button of presets) {
+      button.onclick = () => {
+        input.value = button.dataset.weather!;
+        input.dispatchEvent(new Event('input'));
+      };
+    }
     const render = () => {
+      for (const button of presets) button.setAttribute('aria-pressed', String(input.value === button.dataset.weather));
       output.textContent = show(Number(input.value));
       const share = (Number(input.value) - Number(input.min)) / (Number(input.max) - Number(input.min));
       input.style.setProperty('--fill', `${share * 100}%`);
