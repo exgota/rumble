@@ -385,7 +385,7 @@ export class V4Simulation implements CombatHost, MatchHost {
       cooldownTotalTicks: { primary: 1, secondary: 1 },
       ammo: {},
       reloadTicks: { primary: 0, secondary: 0 },
-      cutter: { heatSec: 0, lockTicks: 0, contactSec: 0, lastCut: null },
+      cutter: { heatSec: 0, lockTicks: 0, contactSec: 0, lastCut: null, idle: false, rimBites: 0 },
       sling: null,
       slingDistanceM: WEAPON_TUNING.sling.defaultDistanceM,
       slingRecoverTicks: 0,
@@ -403,6 +403,7 @@ export class V4Simulation implements CombatHost, MatchHost {
       portalFlingCredit: -1,
       portalFlingUntilTick: -1,
       lastPortalTick: -100000,
+      portalYawCarry: null,
       pendingKo: null,
       held: this.emptyButtons(),
       lastInput: { ...NEUTRAL_INPUT },
@@ -476,7 +477,7 @@ export class V4Simulation implements CombatHost, MatchHost {
     player.portalBoostSpent = false;
     player.activeSlot = 'primary';
     player.drawTicks = 0;
-    player.cutter = { heatSec: 0, lockTicks: 0, contactSec: 0, lastCut: null };
+    player.cutter = { heatSec: 0, lockTicks: 0, contactSec: 0, lastCut: null, idle: false, rimBites: 0 };
     player.slingRecoverTicks = 0;
     for (const slot of SLOT_ORDER) this.refillSlot(player, slot);
     this.placeAtSpawn(player);
@@ -521,6 +522,7 @@ export class V4Simulation implements CombatHost, MatchHost {
     player.mover.grounded = false;
     player.mover.state = 'airborne';
     player.previousPosition = copyVec3(position);
+    player.portalYawCarry = null;
     this.teleported.add(playerIndex);
   }
 
@@ -769,6 +771,7 @@ export class V4Simulation implements CombatHost, MatchHost {
           grapplePressed: active && pressed.grapple,
         };
         if (this.combat.traversePlayerPortal(player)) this.teleported.add(player.index);
+        movement.yaw = this.combat.movementYaw(player, raw.yaw);
         this.movingPlayer = player.index;
         stepApexMovement(player.mover, movement, this.movementEnvironment, FIXED_STEP_SEC);
         this.movingPlayer = -1;

@@ -800,8 +800,10 @@ ${STREET.cabCrossings.map(([z, half]) => `        zebra = max(zebra, streetBand(
       // Soot lies in patches over fractured mineral; it is not a flat black paint.
       vec2 coord = vertical ? vec2(axis == 0u ? vWorldPos.z : vWorldPos.x, -vWorldPos.y) : vWorldPos.xz;
       vec4 broken = materialSample(coord, 0.8, 4.0, pixel);
-      float soot = smoothstep(0.36, 0.68, valueNoise3(vWorldPos * 7.0) + 0.3 * valueNoise3(vWorldPos * 23.0) - 0.15);
-      albedo = mix(albedo * 0.48 + vec3(0.026, 0.022, 0.018), albedo * 0.13, soot) * (0.45 + 1.1 * broken.r);
+      // Soot drifts in half-metre clouds, so neighbouring charred cells shade alike: a gradient
+      // from smoky mineral to char, never a black and bare checkerboard.
+      float soot = smoothstep(0.30, 0.78, valueNoise3(vWorldPos * 1.7) + 0.35 * valueNoise3(vWorldPos * 6.0) - 0.1);
+      albedo = mix(albedo * 0.62 + vec3(0.030, 0.026, 0.020), albedo * 0.22 + vec3(0.012, 0.010, 0.008), soot) * (0.7 + 0.6 * broken.r);
       microNormal = faceRelief((broken.gb - 0.502) * 1.5, axis);
     } else {
       albedo *= 0.2;
@@ -1343,16 +1345,60 @@ float portalSunVisibility(vec3 p, vec3 normal) {
   return textureLod(uShadowMap, vec3(c.xy * 0.5 + 0.5, ref), 0.0);
 }
 
-vec3 portalSurface(TraceHit h, vec3 ro, vec3 rd) {
+bool portalCellSolid(ivec3 v) {
+  if (any(lessThan(v, ivec3(0))) || any(greaterThanEqual(v, GRID_I))) return false;
+  uint slot = texelFetch(uChunkTable, v >> 4, 0).r;
+  if (slot == 0u || texelFetch(uSubBricks, v >> 2, 0).r < 0.5) return false;
+  ivec3 l = v & ivec3(15);
+  ivec3 sbc = l >> 2;
+  int sb = sbc.x + 4 * (sbc.y + 4 * sbc.z);
+  ivec3 lb = l & ivec3(3);
+  int b = lb.x + 4 * (lb.y + 4 * lb.z);
+  return (poolWord(int(slot) - 1, SLOT_BITS + sb * 2 + (b >> 5)) & (1u << uint(b & 31))) != 0u;
+}
+
+// Per-voxel relief for a world surface seen through a portal, as the rasterised view draws it:
+// the 0.2 m cell seams, a per-cell tone, and contact occlusion from the cells bordering the
+// face. Returns (albedo scale, ambient occlusion). Entity hits keep their own palette.
+vec2 portalVoxelDetail(vec3 p, vec3 n, vec3 rd, float distanceM) {
+  vec3 g = (p - ORIGIN) / VOXEL - n * 0.02;
+  ivec3 cell = ivec3(floor(g));
+  if (!portalCellSolid(cell)) return vec2(1.0);
+  vec3 f = g - floor(g);
+  vec3 a = abs(n);
+  ivec3 u = ivec3(1, 0, 0);
+  ivec3 w = ivec3(0, 0, 1);
+  if (a.x > 0.5) u = ivec3(0, 1, 0);
+  else if (a.z > 0.5) w = ivec3(0, 1, 0);
+  float fu = dot(f, vec3(u));
+  float fw = dot(f, vec3(w));
+  // Seams resolve while a cell spans a few pixels and fade to their mean before they alias.
+  // A pixel stretches across a face seen at a grazing angle.
+  float pixelCells = distanceM * frame.camBasis.w * 2.0 / (frame.resolution.y * VOXEL * max(abs(dot(n, rd)), 0.15));
+  float edge = min(min(fu, 1.0 - fu), min(fw, 1.0 - fw));
+  float seam = mix(0.8, 1.0, smoothstep(0.0, max(0.075, pixelCells * 0.75), edge));
+  float tone = mix(0.97, seam, 1.0 - smoothstep(0.35, 0.9, pixelCells)) * (0.93 + 0.14 * hashf(hash3i(cell)));
+  ivec3 front = cell + ivec3(round(n));
+  float occlusion = 1.0;
+  if (portalCellSolid(front - u)) occlusion -= 0.24 * (1.0 - fu) * (1.0 - fu);
+  if (portalCellSolid(front + u)) occlusion -= 0.24 * fu * fu;
+  if (portalCellSolid(front - w)) occlusion -= 0.24 * (1.0 - fw) * (1.0 - fw);
+  if (portalCellSolid(front + w)) occlusion -= 0.24 * fw * fw;
+  return vec2(tone, max(occlusion, 0.45));
+}
+
+vec3 portalSurface(TraceHit h, vec3 ro, vec3 rd, float distanceM) {
   vec3 p = ro + rd * h.t;
+  vec2 detail = portalVoxelDetail(p, h.normal, rd, distanceM);
+  vec3 albedo = h.albedo * detail.x;
   vec3 L = frame.sunDir.xyz;
   float ndl = max(dot(h.normal, L), 0.0);
   vec3 direct = vec3(0.0);
   if (ndl > 0.0) direct = frame.sunColor.rgb * frame.sunDir.w * ndl * portalSunVisibility(p, h.normal);
   vec3 openShade = mix(frame.ambient.rgb, frame.skyZenith.rgb, h.normal.y * 0.5 + 0.5);
   vec3 skyAmbient = mix(frame.ambient.rgb, skyRadiance(vec3(0.0, 1.0, 0.0), false), 0.5 + 0.5 * h.normal.y);
-  vec3 ambient = mix(skyAmbient, openShade, 0.4) * frame.fogParams.z * 0.9;
-  return h.albedo * (direct + ambient) + h.albedo * h.emissive * 2.2;
+  vec3 ambient = mix(skyAmbient, openShade, 0.4) * frame.fogParams.z * 0.9 * detail.y;
+  return albedo * (direct + ambient) + albedo * h.emissive * 2.2;
 }
 
 vec4 portalView(vec3 ro, vec3 rd, PortalCrossing entry) {
@@ -1389,7 +1435,7 @@ vec4 portalView(vec3 ro, vec3 rd, PortalCrossing entry) {
     } else if (h.hit) {
       travelled += h.t;
       // The composite's aerial perspective, applied after this, hazes it by the full distance.
-      color = portalSurface(h, o, d);
+      color = portalSurface(h, o, d, travelled);
     } else {
       color = farField(o, d, visibleSky(d));
       travelled = 2000.0;
@@ -1438,12 +1484,19 @@ vec3 fireColumn(vec3 lp, float seed) {
 // Encoding: intensity >= 0 is a fireball (heat scale); intensity < 0 is a cold dust/plaster haze
 // whose density scale is -intensity (no emission, lit only where the sun shadow map is open, so
 // sunbeams through blast holes read as shafts inside the volume).
+const float NEAR_SMOKE_START_M = 0.3;
+const float NEAR_SMOKE_END_M = 2.8;
+const float NEAR_SMOKE_FLOOR = 0.32;
+
 vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
   vec3 acc = vec3(0.0);
   float trans = 1.0;
   int count = int(frame.frameInfo.z);
   vec3 sunE = frame.sunColor.rgb * frame.sunDir.w;
   float cosSun = dot(rd, frame.sunDir.xyz);
+  // A camera inside a blast keeps a readable view: soot thins within a few
+  // metres of the lens and total opacity never closes past the floor.
+  bool inside = false;
   for (int e = 0; e < count; e++) {
     vec4 a = frame.explosions[e * 2];
     vec4 b = frame.explosions[e * 2 + 1];
@@ -1461,6 +1514,7 @@ vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
     float cq = dot(oc, oc) - outer * outer;
     float disc = bq * bq - cq;
     if (disc <= 0.0) continue;
+    inside = inside || cq < 2.25 * R;
     float sq = sqrt(disc);
     float t0 = max(-bq - sq, 0.0);
     float t1 = min(-bq + sq, maxT);
@@ -1486,7 +1540,7 @@ vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
       float erosion = (cells.r - 0.5) * 0.15 + (eddy.g - 0.5) * 0.19;
       float shell = 0.80 - r + billow + erosion;
       float bounds = 1.0 - smoothstep(1.06, 1.24, length(lp));
-      float density = (dustMode ? max(0.0, 1.0 - r * r) : smoothstep(-0.05, 0.09, shell) * bounds * (1.0 - smoothstep(0.28, 0.97, age))) * smokeCarve(p) * densScale;
+      float density = (dustMode ? max(0.0, 1.0 - r * r) : smoothstep(-0.05, 0.09, shell) * bounds * (1.0 - smoothstep(0.28, 0.97, age))) * smokeCarve(p) * densScale * smoothstep(NEAR_SMOKE_START_M, NEAR_SMOKE_END_M, t);
       if (density > 0.0005) {
         // Soot gathers in the creases where neighbouring billows meet.
         float fold = dustMode ? 0.0 : max(1.0 - smoothstep(0.02, 0.23, cells.a), 0.6 * (1.0 - smoothstep(0.01, 0.13, eddy.a)));
@@ -1512,6 +1566,10 @@ vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
       }
       t += dt;
     }
+  }
+  if (inside && trans < NEAR_SMOKE_FLOOR) {
+    acc *= (1.0 - NEAR_SMOKE_FLOOR) / max(1e-4, 1.0 - trans);
+    trans = NEAR_SMOKE_FLOOR;
   }
   return vec4(acc, trans);
 }

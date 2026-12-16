@@ -158,7 +158,10 @@ export async function startGameClient(host: HTMLElement) {
   let countdownStarted = false;
   let finalPicksSent = false;
   let votesShown = 0;
-  let death: { spot: THREE.Vector3; yaw: number; age: number } | null = null;
+  /** `back` is the horizontal pull-back direction the death camera chose (clear of walls where it can be). */
+  const DEATH_CAMERA_HEAD_M = 1.6;
+  const DEATH_CAMERA_MARGIN_M = 0.45;
+  let death: { spot: THREE.Vector3; yaw: number; age: number; back: THREE.Vector3 } | null = null;
   const lastWeapon = new Map<number, V4WeaponId>();
   let frames = 0;
   let frameMs = 16;
@@ -624,7 +627,8 @@ export async function startGameClient(host: HTMLElement) {
   function trackLife(state: V4HudState, seconds: number) {
     const player = simulation!.players[self()];
     if (!player.alive && !death && state.phase === 'ko_cam') {
-      death = { spot: new THREE.Vector3(...player.mover.position), yaw: controls.yaw, age: 0 };
+      const spot = new THREE.Vector3(...player.mover.position);
+      death = { spot, yaw: controls.yaw, age: 0, back: deathCameraDirection(spot, controls.yaw) };
       // The death camera carries its own cause and picks; the combat HUD would sit under them.
       hud.show(false);
       const ko = state.koEvent;
@@ -738,17 +742,47 @@ export async function startGameClient(host: HTMLElement) {
     } else if (state.phase === 'countdown') hud.show(true);
   }
 
+  /** How far along `offset` from `from` the camera can sit, keeping DEATH_CAMERA_MARGIN_M off any surface. */
+  function clearReach(from: THREE.Vector3, offset: THREE.Vector3) {
+    const length = offset.length();
+    if (length < 1e-6) return 0;
+    const direction: Vec3 = [offset.x / length, offset.y / length, offset.z / length];
+    const hit = simulation!.field.raycast([from.x, from.y, from.z], direction, length + DEATH_CAMERA_MARGIN_M);
+    return hit ? Math.max(0.15, Math.min(length, hit.distance - DEATH_CAMERA_MARGIN_M)) : length;
+  }
+
+  /**
+   * The pull-back direction for a death camera at `spot`: straight back from the view when that is
+   * clear, else the nearest bearing round it with the longest unobstructed pull.
+   */
+  function deathCameraDirection(spot: THREE.Vector3, yaw: number) {
+    const head = spot.clone().setY(spot.y + DEATH_CAMERA_HEAD_M);
+    let best = new THREE.Vector3(Math.sin(yaw), 0, Math.cos(yaw));
+    let bestScore = -1;
+    for (const turn of [0, 0.5, -0.5, 1, -1, 1.6, -1.6, 2.3, -2.3, Math.PI]) {
+      const back = new THREE.Vector3(Math.sin(yaw + turn), 0, Math.cos(yaw + turn));
+      const offset = back.clone().multiplyScalar(4.5).setY(1.4);
+      // Clear pull, lightly preferring bearings close to the original view.
+      const score = clearReach(head, offset) / offset.length() - Math.abs(turn) * 0.04;
+      if (score > bestScore + 1e-6) {
+        best = back;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
   function placeCamera(state: V4HudState | null) {
     if (stage === 'menu' || (stage === 'drop' && !lobby.atDestination)) {
       camera.position.copy(lobbyCamera.position).applyMatrix4(lobbyFrame);
       camera.quaternion.copy(lobbyOrientation).multiply(lobbyCamera.quaternion);
       camera.fov = lobbyCamera.fov;
     } else if (death) {
-      // Pull back and up from where you fell, still facing the way you were looking.
+      // Pull back and up from where you fell, toward the clearest side, never through a wall.
       const pull = THREE.MathUtils.smoothstep(death.age, 0, 0.8);
-      const back = new THREE.Vector3(Math.sin(death.yaw), 0, Math.cos(death.yaw));
-      camera.position.copy(death.spot).addScaledVector(back, 1 + 3.5 * pull);
-      camera.position.y += 1.6 + 1.4 * pull;
+      const head = death.spot.clone().setY(death.spot.y + DEATH_CAMERA_HEAD_M);
+      const offset = death.back.clone().multiplyScalar(1 + 3.5 * pull).setY(1.4 * pull);
+      camera.position.copy(head).addScaledVector(offset.clone().normalize(), clearReach(head, offset));
       camera.lookAt(death.spot.x, death.spot.y + 0.4, death.spot.z);
       camera.fov = gameFieldOfView;
     } else {
@@ -942,6 +976,11 @@ export async function startGameClient(host: HTMLElement) {
         picker,
         simulation: () => simulation,
         stats: () => renderer.stats(),
+        /** Where the view camera stands, and the pull-back the death camera chose while one runs. */
+        camera: () => ({
+          position: camera.position.toArray(),
+          death: death ? { spot: death.spot.toArray(), back: death.back.toArray(), age: death.age } : null,
+        }),
         openingPads,
         surveyView(from: Vec3 | null, to: Vec3, fov: number) {
           inspectionCamera = from ? { from: point(...from), to: point(...to), fov } : null;

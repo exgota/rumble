@@ -281,6 +281,19 @@ function streetPost(sim) {
   return null;
 }
 
+/** The nearest upright face within 2-8 m of the player's eye, with the horizontal direction along it. */
+function nearestWall(sim) {
+  const eye = eyeOf(sim, PLAYER);
+  let best = null;
+  for (let step = 0; step < 32; step++) {
+    const yaw = (step * Math.PI) / 16;
+    const hit = sim.field.raycast(eye, [Math.sin(yaw), 0, Math.cos(yaw)], 8);
+    if (!hit || hit.distance < 2 || Math.abs(hit.normal[1]) > 0.2) continue;
+    if (!best || hit.distance < best.distance) best = { point: hit.point, distance: hit.distance, tangent: [hit.normal[2], 0, -hit.normal[0]] };
+  }
+  return best;
+}
+
 async function checkCutter(seed) {
   const loadout = { primary: 'thermal_cutter', secondary: 'kinetic_carbine' };
   let sim = await duel(seed, { loadout, gap: 5 });
@@ -311,8 +324,22 @@ async function checkCutter(seed) {
   retire(sim);
 
   sim = await sandbox(seed, loadout);
-  const heat = run(sim, 100, () => [input({ pitch: 1.2, fire: true })]);
-  const overheated = first(heat, 'cutter_overheated');
+  // A beam on open sky bites nothing and barely heats: it never overheats there (V7 audit D07).
+  const sky = run(sim, 100, () => [input({ pitch: 1.2, fire: true })]);
+  const skyOverheated = first(sky, 'cutter_overheated') !== null;
+  const skyHeat = sim.hud(PLAYER).cutterHeatFrac;
+  run(sim, 80, () => [input({ pitch: 1.2 })]);
+  // Cutting is what overheats it: sweep the beam along the nearest wall until the lock trips.
+  const wall = nearestWall(sim);
+  let overheated = null;
+  if (wall) {
+    for (let i = 0; i < 240 && !overheated; i++) {
+      const along = Math.sin(i / 12) * 1.2;
+      const target = [wall.point[0] + wall.tangent[0] * along, wall.point[1] + 0.3 * Math.sin(i / 31), wall.point[2] + wall.tangent[2] * along];
+      sim.step([input({ ...aimAt(sim, PLAYER, target), fire: true })]);
+      overheated = first(sim.drainEvents(), 'cutter_overheated');
+    }
+  }
   const locked = sim.hud(PLAYER).cutterOverheated;
   run(sim, 80, () => [input({ pitch: 1.2 })]);
   const recovered = !sim.hud(PLAYER).cutterOverheated && sim.hud(PLAYER).cutterHeatFrac === 0;
@@ -321,13 +348,14 @@ async function checkCutter(seed) {
   check(
     seed,
     'cutter',
-    '20 damage every 0.08 s, severs a load-bearing post, overheats and recovers',
+    '20 damage every 0.08 s, severs a load-bearing post, stays cool on open sky, overheats cutting and recovers',
     {
       pulses: pulses.length >= 6 && pulses.every((event) => event.amount === 20) && pulses.length <= 7,
       support: severed && voxels > 0,
+      skyStaysCool: !skyOverheated && skyHeat < 0.5,
       heat: overheated !== null && locked && recovered,
     },
-    { pulsesInHalfSecond: pulses.length, postFound: target !== null, severed, collapseWarned: warned, voxelsRemoved: voxels, overheatTick: overheated?.tick }
+    { pulsesInHalfSecond: pulses.length, postFound: target !== null, severed, collapseWarned: warned, voxelsRemoved: voxels, skyHeatFrac: round(skyHeat), wallFound: wall !== null, overheatTick: overheated?.tick }
   );
 }
 

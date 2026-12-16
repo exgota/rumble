@@ -161,8 +161,12 @@ export interface V4PlayerRuntime {
   cooldownTotalTicks: Record<LoadoutSlot, number>;
   ammo: Partial<Record<LoadoutSlot, { current: number; max: number }>>;
   reloadTicks: Record<LoadoutSlot, number>;
-  /** `lastCut` is the previous pulse's surface point and normal, so a sweep cuts a continuous kerf. */
-  cutter: { heatSec: number; lockTicks: number; contactSec: number; lastCut: { point: Vec3; normal: Vec3 } | null };
+  /**
+   * `lastCut` is the previous pulse's surface point and normal, so a sweep cuts a continuous kerf.
+   * `idle` is set while the beam bites nothing (it has punched through into open air); the cutter
+   * then heats at `idleHeatScale`. `rimBites` counts pulses spent widening a punched-through hole.
+   */
+  cutter: { heatSec: number; lockTicks: number; contactSec: number; lastCut: { point: Vec3; normal: Vec3 } | null; idle: boolean; rimBites: number };
   sling: SlingState | null;
   slingDistanceM: number;
   slingRecoverTicks: number;
@@ -183,6 +187,8 @@ export interface V4PlayerRuntime {
   portalFlingCredit: number;
   portalFlingUntilTick: number;
   lastPortalTick: number;
+  /** The view turn of the last portal crossing, applied while input still faces the old way. */
+  portalYawCarry: { fromYaw: number; turn: number; untilTick: number } | null;
   pendingKo: { cause: KoCause; killer: number; impactSpeedMps: number } | null;
   held: Record<ButtonField, boolean>;
   lastInput: V4PlayerInput;
