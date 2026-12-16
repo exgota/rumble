@@ -195,6 +195,7 @@ async function offline(page, origin) {
     const { data, ...metrics } = await page.evaluate(events => window.render(events, { wave: true }), events);
     assert.equal(metrics.started, events.reduce((total, event) => total + event[1].split(' ').length, 0), name);
     assert.ok(metrics.rms > 0.005, name);
+    assert.ok(metrics.peak <= 10 ** (-1 / 20), name + ' exceeded -1 dBFS');
     writeWave(name, data);
     mixes[name] = metrics;
     console.log(name, 'peak', metrics.peak.toFixed(3), 'rms', metrics.rms.toFixed(3));

@@ -81,10 +81,12 @@ export class Mixer {
     // The shaper accepts [-1, 1]. Leave four times the nominal bus level
     // available and preserve the exact slope through ordinary transients.
     const ceiling = context.createWaveShaper();
+    // A rounded-down asymptote keeps Float32 samples below -1 dBFS.
+    const range = 0.8912 - 0.74;
     ceiling.curve = Float32Array.from({ length: 8193 }, (_, index) => {
       const value = 3.2 * (index / 4096 - 1);
       if (Math.abs(value) <= 0.74) return value;
-      return Math.sign(value) * (0.74 + 0.22 * Math.tanh((Math.abs(value) - 0.74) / 0.22));
+      return Math.sign(value) * (0.74 + range * Math.tanh((Math.abs(value) - 0.74) / range));
     });
     this.volume = context.createGain();
     this.focus = context.createGain();
