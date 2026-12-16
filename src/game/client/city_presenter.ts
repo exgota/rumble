@@ -39,8 +39,8 @@ function crashDummyFigure() {
   const pieces: [THREE.Object3D, THREE.Vector3][] = [
     [rig.pelvis, new THREE.Vector3(0, -0.2, 0)],
     [rig.neck, new THREE.Vector3(0, -0.19, 0)],
-    [rigPositive.shoulder, new THREE.Vector3(0.09, 0.29, 0)],
-    [rigNegative.shoulder, new THREE.Vector3(-0.09, 0.29, 0)],
+    [rigPositive.shoulder, rigPositive.shoulder.position.clone().add(rig.torso.position)],
+    [rigNegative.shoulder, rigNegative.shoulder.position.clone().add(rig.torso.position)],
     [rigPositive.hip, new THREE.Vector3(0.026, 0.5, 0)],
     [rigNegative.hip, new THREE.Vector3(-0.026, 0.5, 0)],
   ];
@@ -56,7 +56,10 @@ function crashDummyFigure() {
         const part = parts[index];
         if (!part) return;
         node.quaternion.set(...part.rotation);
-        node.position.set(...part.position).add(offset.copy(anchor).applyQuaternion(node.quaternion));
+        // The torso owns the shoulder sockets. The arm bodies supply only their swing.
+        if (node === rigPositive.shoulder || node === rigNegative.shoulder)
+          node.position.copy(anchor).applyQuaternion(rig.pelvis.quaternion).add(rig.pelvis.position);
+        else node.position.set(...part.position).add(offset.copy(anchor).applyQuaternion(node.quaternion));
         node.quaternion.multiply(halfTurn);
       });
     },
