@@ -11,9 +11,9 @@ const profiles = {
   travel: { gap: 90, cap: 2, cents: 60, range: 45, send: 0.18, priority: 3 },
   traffic: { gap: 210, cap: 2, cents: 55, range: 95, send: 0.26, priority: 2 },
   bed: { gap: 500, cap: 1, cents: 20, range: 260, send: 0.3, priority: 1 },
-  feedback: { gap: 45, cap: 3, cents: 18, range: 0, send: 0.045, priority: 5 },
-  result: { gap: 360, cap: 1, cents: 0, range: 0, send: 0.22, priority: 6 },
-  menu: { gap: 65, cap: 2, cents: 12, range: 0, send: 0.06, priority: 5 },
+  feedback: { gap: 45, cap: 3, cents: 18, range: 0, send: 0, priority: 5 },
+  result: { gap: 360, cap: 1, cents: 0, range: 0, send: 0, priority: 6 },
+  menu: { gap: 65, cap: 2, cents: 12, range: 0, send: 0, priority: 5 },
 };
 
 function score(profile: keyof typeof profiles, level: number, ...layers: Layer[]) {
@@ -40,7 +40,7 @@ export const weapons = {
   shellInsert: score('mechanism', 0.58, sweep(370, 119, 164), band(1880, 195, 0.89, 0, 38), modes([238, 780, 1488], 112, 0.8, 118)),
   shellLock: mechanism(492, 29, 105),
   dryFire: mechanism(1260, 18, 65),
-  carbine: score('report', 0.88, sweep(330, 96, 139), band(970, 141), band(4700, 63, 1.12), band(230, 210, 0.88, 6)),
+  carbine: score('report', 0.8, sweep(330, 96, 139), band(970, 141), band(4700, 63, 1.12), band(230, 210, 0.88, 6)),
   bolt: mechanism(705, 42, 86),
   carbineTail: score('report', 0.36, band(1700, 310, 0.8, 55), band(560, 442, 0.89, 103), band(735, 240, 0.5, 168)),
   carbineDraw: draw(745, 98),
@@ -101,9 +101,9 @@ export const destruction = {
   stone: score('debris', 0.56, band(597, 261), sweep(230, 93, 189), grains(2040, 16, 291, 0.82)),
   asphalt: score('debris', 0.47, band(372, 236), grains(3220, 17, 288), band(5940, 308, 0.72, 0, 41)),
   warning: score('structure', 0.85, sweep(137, 59, 600, 0.97, 0, 248), band(217, 600, 1, 0, 204), sweep(303, 568, 433, 0.48, 45, 206), grains(2010, 17, 433, 0.74, 54), band(3580, 79, 1, 521)),
-  collapse: score('structure', 1, band(133, 1620, 1.33, 0, 134), grains(930, 85, 1310, 1.16), band(487, 1076), sweep(89, 34, 1233)),
+  collapse: score('structure', 0.68, band(133, 1620, 1.33, 0, 134), grains(930, 85, 1310, 1.16), band(487, 1076), sweep(89, 34, 1233)),
   falling: score('structure', 0.6, band(230, 904, 1, 0, 489), band(850, 850, 0.67, 0, 532), sweep(190, 77, 844, 0.56, 0, 413)),
-  slam: score('structure', 1.03, sweep(126, 36, 811, 1.36), band(152, 878, 1.23), band(573, 423), grains(1755, 33, 531, 0.92)),
+  slam: score('structure', 0.78, sweep(126, 36, 811, 1.36), band(152, 878, 1.23), band(573, 423), grains(1755, 33, 531, 0.92)),
   settle: score('debris', 0.52, grains(719, 49, 1121, 0.89), grains(2440, 36, 976, 0.79), band(384, 998, 0.77)),
   hydrant: score('structure', 0.78, modes([429, 1052, 2189], 427), band(2840, 687), sweep(216, 67, 413), grains(5280, 20, 488)),
   geyser: sustained('traffic', 0.42, band(1540, 1587), band(5200, 1587, 0.85), band(230, 1587, 0.44)),
@@ -151,9 +151,9 @@ export const city = {
   breeze: sustained('bed', 0.12, band(236, 2188), band(1080, 2188, 0.7), band(4560, 2188, 0.31)),
 };
 export const feedback = {
-  hit: score('feedback', 0.61, band(4630, 94), modes([1290, 2583, 4120], 117, 0.81), sweep(624, 242, 82)),
+  hit: score('feedback', 0.83, band(4630, 94), modes([1290, 2583, 4120], 117, 0.81), sweep(624, 242, 82)),
   headshot: score('feedback', 0.77, modes([1460, 2918, 4380, 7290], 261), grains(6110, 16, 150), band(1780, 125), sweep(374, 92, 159)),
-  shieldBreak: score('feedback', 0.78, sweep(1720, 181, 299), grains(6700, 33, 414), modes([1311, 2223, 4120], 377, 0.91)),
+  shieldBreak: score('feedback', 0.87, sweep(1720, 181, 299), grains(6700, 33, 414), modes([1311, 2223, 4120], 377, 0.91)),
   recharge: score('feedback', 0.44, sweep(241, 776, 716, 0.76, 0, 270), band(1910, 687, 0.73, 0, 310), modes([776, 1552], 463, 0.54, 391)),
   heartbeat: score('feedback', 0.64, sweep(105, 43, 324), band(133, 278, 0.74), sweep(91, 49, 293, 0.79, 158), band(181, 223, 0.61, 154)),
   damage: score('feedback', 0.75, sweep(193, 53, 343), band(474, 298), band(2100, 112, 0.61)),

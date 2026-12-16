@@ -918,8 +918,8 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
     if (death || inspectionCamera) firstPerson.show(false);
     else if (!inMenu) firstPerson.show(true);
 
-    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
-    sound.listen(camera.position.toArray(), right.toArray() as Vec3);
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+    sound.listen(camera.position.toArray(), forward.toArray(), up.toArray());
     if (state) sound.update(sim, snapshot, state, self(), seconds, drawer.isOpen && !net);
     drawStreetEvents(sim);
     effects.update(seconds);
