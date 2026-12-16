@@ -11,11 +11,12 @@ import { DEPTH, point, shoreline, street, WIDTH } from '../../voxel/city_survey'
 export function extendCityView(renderer: RumbleV4Renderer) {
   // Uniform water only needs one sample per 40 cm. Join each north/south
   // pair at the original top datum, two centimetres below the analytic water surface.
-  const bay = new VoxelVolume(480, 1, 960, 0.4);
+  // One unbroken sheet under the whole bay south and east of the arena: separate tiles left a
+  // visible lattice seam on the water at survey x = 192.  0.6 m cells keep the full 1023-cell
+  // sheet inside the pack limit; it reaches survey x 593.8 / z 623.4 so its far edge lies in haze.
+  const bay = new VoxelVolume(1023, 1, 1023, 0.6);
   bay.data.fill(VoxelMat.WaterBay);
-  for (const x of [-192, 0, 192]) {
-    renderer.addVoxelEntity(bay, { position: [x, -1.22 - bay.voxelSizeM, 96], castsShadow: false });
-  }
+  renderer.addVoxelEntity(bay, { position: [190.9, -1.22 - bay.voxelSizeM, 210.9], castsShadow: false });
   const facades = new Map<number, [VoxelVolume, VoxelVolume]>();
   const streets = new Map<string, VoxelVolume>();
   // Local +Z points back into the arena. On the steep hill the frontage
@@ -69,11 +70,22 @@ export function extendCityView(renderer: RumbleV4Renderer) {
   frontage(150, DEPTH, Math.PI, 30);
   for (const x of [120, 60]) frontage(x, DEPTH, Math.PI, 60);
   frontage(0, DEPTH, Math.PI, 15);
-  // Close the two cross streets visible from the bay. Local X runs across
-  // the road and +Z points out over the water.
-  renderer.addVoxelEntity(quayReturn(0), {
-    position: point(WIDTH, street(WIDTH), 60), pivot: [0, 50, 0], castsShadow: false,
+  // The east horizon row does not stop in open water: its south end is clad in a fine street-wall
+  // return and carried onto a masonry wharf apron (quay walls, rail, gabled pier shed, cargo) with
+  // a timber finger pier running south from the wharf head.
+  const eastEndHeight = street(WIDTH) + 0.1;
+  const endReturn = horizonStreetWall(EAST_END_LOTS, 18);
+  renderer.addVoxelEntity(endReturn, {
+    position: point(WIDTH + SETBACK_M + HORIZON_DEPTH_M / 2, eastEndHeight, 60),
+    pivot: [endReturn.sx / 2, STREET_WALL_BELOW_M * FINE, 0], castsShadow: false,
   });
+  renderer.addVoxelEntity(eastWharf(), {
+    position: point(WIDTH + WHARF.width / 2, WHARF_BOTTOM_Y, 60 + WHARF.depth / 2), castsShadow: false,
+  });
+  renderer.addVoxelEntity(eastFingerPier(), {
+    position: point((FINGER.x0 + FINGER.x1) / 2, FINGER.bottomY, (FINGER.z0 + FINGER.z1) / 2), castsShadow: false,
+  });
+  // Close the southern cross street visible from the bay.
   renderer.addVoxelEntity(quayReturn(150 - shoreline(DEPTH)), {
     position: point(150, street(150), DEPTH + SETBACK_M), pivot: [0, 50, (150 - shoreline(DEPTH)) * 10],
     rotation: [0, Math.SQRT1_2, 0, Math.SQRT1_2], castsShadow: false,
@@ -81,6 +93,212 @@ export function extendCityView(renderer: RumbleV4Renderer) {
 }
 
 const SETBACK_M = 9.6;
+
+/** South-facing return of the east horizon row: 18 m of frontage in the row's own kit. */
+const EAST_END_LOTS: typeof LOTS = [
+  { width: 6, storeys: 3, colour: VoxelMat.PlasterSlate, escape: false, pediment: true },
+  { width: 6, storeys: 3, colour: VoxelMat.PlasterCream, escape: true, pediment: false },
+  { width: 6, storeys: 3, colour: VoxelMat.PlasterSlate, escape: false, pediment: true },
+];
+/** The masonry wharf under the east row's south end, survey metres: 27.6 m wide, 28 m deep. */
+const WHARF = { width: 27.6, depth: 28, topY: 2.9 } as const;
+const WHARF_BOTTOM_Y = -6.5;
+/** Timber finger pier off the wharf head. */
+const FINGER = { x0: 199, x1: 207, z0: 88, z1: 108, topY: 2.9, bottomY: -5.1 } as const;
+
+/**
+ * Working masonry wharf carrying the east horizon block's south end: rusticated granite quay walls
+ * down below the tide line, a paved deck with a stone edge, an iron guardrail along the west and
+ * south edges plus the rail across the cross-street mouth, a gabled brick pier shed with slate roof
+ * and skylight, and cargo crates on the apron.
+ */
+function eastWharf() {
+  const CELL = 0.2;
+  const sx = Math.round(WHARF.width / CELL);
+  const sz = Math.round(WHARF.depth / CELL);
+  const sy = 92;
+  const volume = new VoxelVolume(sx, sy, sz, CELL);
+  const data = volume.data;
+  const topRow = Math.round((WHARF.topY - WHARF_BOTTOM_Y) / CELL) - 1; // 46: top face at 2.9 m
+  const waterRow = Math.ceil((-1.2 - WHARF_BOTTOM_Y) / CELL); // 27
+  const put = (i: number, j: number, k: number, m: number) => {
+    if (i >= 0 && i < sx && j >= 0 && j < sy && k >= 0 && k < sz && m) data[i + sx * (j + sy * k)] = m;
+  };
+  const stone = VoxelMat.TransamericaStone, pale = VoxelMat.Sidewalk, slate = VoxelMat.RoofSlate;
+  const iron = VoxelMat.MetalGunmetal, brass = VoxelMat.MetalBrass;
+  // ---- Quay walls: 0.4 m thick granite ring, 1 m courses with staggered vertical joints, darker
+  // tidal stone and green weed at the waterline.
+  const wallMat = (i: number, j: number, k: number) => {
+    if (j < waterRow) return j < waterRow - 2 ? slate : VoxelMat.FoliageDeep;
+    if (j === topRow) return pale;
+    if (j === topRow - 1) return stone;
+    const course = Math.floor((j - waterRow) / 5);
+    const joint = (j - waterRow) % 5 === 0 || (i + k + (course & 1) * 5) % 10 === 0;
+    return joint ? pale : stone;
+  };
+  // ---- Paved deck: top two rows across the footprint; under the fine return facade (first metre,
+  // east 18 m) the deck stops two courses down so no top face is coplanar with the facade plinth.
+  for (let k = 0; k < sz; k++)
+    for (let i = 0; i < sx; i++) {
+      const edge = i < 2 || i >= sx - 2 || k < 2 || k >= sz - 2;
+      const underReturn = i >= 48 && k < 5;
+      if (edge) {
+        for (let j = 0; j < topRow; j++) if (!(underReturn && j >= topRow - 2)) put(i, j, k, wallMat(i, j, k));
+        if (!underReturn) put(i, topRow, k, pale);
+      } else if (!underReturn) {
+        const slab = i % 6 === 0 || k % 6 === 0;
+        const tone = hash(i >> 3, k >> 3, 31) < 0.28;
+        put(i, topRow - 1, k, stone);
+        put(i, topRow, k, slab || tone ? stone : pale);
+      }
+    }
+  // ---- Guardrail: posts with brass caps and two iron rails along the west edge, the south edge
+  // and the cross-street mouth (x 192..201.6 at z 60.4).
+  const post = (i: number, k: number) => {
+    for (let j = topRow + 1; j <= topRow + 5; j++) {
+      put(i, j, k, j === topRow + 5 ? brass : iron);
+      put(i + 1, j, k, j === topRow + 5 ? brass : iron);
+      put(i, j, k + 1, j === topRow + 5 ? brass : iron);
+      put(i + 1, j, k + 1, j === topRow + 5 ? brass : iron);
+    }
+  };
+  for (let k = 2; k < sz - 2; k += 9) post(0, k);
+  for (let i = 0; i < sx - 2; i += 9) post(i, sz - 2);
+  for (let i = 0; i <= 47; i += 9) post(i, 1);
+  for (let j = topRow + 3; j <= topRow + 5; j += 2) {
+    for (let k = 3; k < sz - 2; k++) put(0, j, k, iron);
+    for (let i = 3; i < sx - 2; i++) put(i, j, sz - 2, iron);
+    for (let i = 3; i <= 47; i++) put(i, j, 1, iron);
+  }
+  // ---- Gabled brick pier shed on the wharf: 16.8 x 14.4 m, 5.4 m to the eaves, 2.6 m gable rise.
+  const S = { i0: 28, i1: 112, k0: 46, k1: 118, eave: topRow + 28, ridge: 13 } as const;
+  const brick = VoxelMat.BrickRed, brickWarm = VoxelMat.BrickWarm, trim = VoxelMat.WoodTrim;
+  const roofRow = (k: number) => S.eave + Math.round(S.ridge * (1 - Math.abs(k + 0.5 - (S.k0 + S.k1) / 2) / ((S.k1 - S.k0) / 2 + 2)));
+  const shedRing = (i: number, k: number) => i < S.i0 + 2 || i >= S.i1 - 2 || k < S.k0 + 2 || k >= S.k1 - 2;
+  for (let k = S.k0; k < S.k1; k++)
+    for (let i = S.i0; i < S.i1; i++) {
+      if (!shedRing(i, k)) continue;
+      const corner = (i < S.i0 + 3 || i >= S.i1 - 3) && (k < S.k0 + 3 || k >= S.k1 - 3);
+      for (let j = topRow + 1; j <= S.eave; j++) {
+        let m: number = hash(i >> 1, j >> 2, k >> 1) < 0.16 ? brickWarm : brick;
+        if (j < topRow + 4) m = (j + i + k) % 5 === 0 ? pale : stone;
+        if (corner && j >= topRow + 4) m = (j - topRow) % 8 === 0 ? stone : trim;
+        if (j === topRow + 17 || j === S.eave - 1 || j === S.eave) m = trim;
+        put(i, j, k, m);
+      }
+      // Brick gable ends under the pitched roof.
+      const r = roofRow(k);
+      if (i < S.i0 + 2 || i >= S.i1 - 2) {
+        for (let j = S.eave + 1; j < r; j++) put(i, j, k, hash(i >> 1, j >> 2, k >> 1) < 0.16 ? brickWarm : brick);
+        put(i, S.eave, k, trim);
+      }
+    }
+  // Loading doors: one in the west gable wall (wall plane i, span along k) and two on the south
+  // wharf side (wall plane k, span along i), dark boarded leaves with trim surrounds and lintels.
+  const doorWest = (k0: number, k1: number) => {
+    for (let j = topRow + 1; j < topRow + 16; j++)
+      for (let k = k0; k < k1; k++) for (let i = S.i0; i < S.i0 + 2; i++) put(i, j, k, VoxelMat.DummyBlack);
+    for (const k of [k0 - 2, k0 - 1, k1, k1 + 1])
+      for (let j = topRow + 1; j < topRow + 16; j++) for (let i = S.i0; i < S.i0 + 2; i++) put(i, j, k, trim);
+    for (const j of [topRow + 16, topRow + 17])
+      for (let k = k0 - 2; k < k1 + 2; k++) for (let i = S.i0; i < S.i0 + 2; i++) put(i, j, k, trim);
+  };
+  const doorSouth = (i0: number, i1: number) => {
+    for (let j = topRow + 1; j < topRow + 16; j++)
+      for (let k = S.k1 - 2; k < S.k1; k++) for (let i = i0; i < i1; i++) put(i, j, k, VoxelMat.DummyBlack);
+    for (const i of [i0 - 2, i0 - 1, i1, i1 + 1])
+      for (let j = topRow + 1; j < topRow + 16; j++) for (let k = S.k1 - 2; k < S.k1; k++) put(i, j, k, trim);
+    for (const j of [topRow + 16, topRow + 17])
+      for (let i = i0 - 2; i < i1 + 2; i++) for (let k = S.k1 - 2; k < S.k1; k++) put(i, j, k, trim);
+  };
+  doorWest(76, 88);
+  doorSouth(42, 54);
+  doorSouth(86, 98);
+  // Pitched slate roof with overhang, a metal ridge cap and a glazed skylight strip.
+  for (let k = S.k0 - 2; k < S.k1 + 2; k++) {
+    const r = roofRow(k);
+    for (let i = S.i0 - 2; i < S.i1 + 2; i++) {
+      const ridgeCap = Math.abs(k + 0.5 - (S.k0 + S.k1) / 2) < 1.2;
+      const sky = k >= 80 && k < 85 && i >= 42 && i < 102;
+      const slateTone = (i + k) % 5 === 0 ? VoxelMat.MetalGunmetal : slate;
+      put(i, r - 1, k, slateTone);
+      put(i, r, k, sky ? (i % 9 === 0 ? trim : VoxelMat.GlassDark) : ridgeCap ? iron : slateTone);
+    }
+  }
+  // ---- Cargo crates and barrels on the apron.
+  const crate = (i0: number, k0: number, w: number, h: number, d: number, seed: number) => {
+    for (let k = k0; k < k0 + d; k++)
+      for (let i = i0; i < i0 + w; i++)
+        for (let j = topRow + 1; j <= topRow + h; j++) {
+          const frame = i === i0 || i === i0 + w - 1 || k === k0 || k === k0 + d - 1 || j === topRow + 1 || j === topRow + h;
+          const band = frame && ((i + k + j + seed) % 4 === 0 || j === topRow + 1);
+          put(i, j, k, band ? trim : (i + j + seed) % 3 === 0 ? VoxelMat.WoodPlank : VoxelMat.WoodTrim);
+        }
+  };
+  crate(5, 8, 4, 4, 4, 1);
+  crate(10, 11, 4, 4, 4, 2);
+  crate(6, 14, 3, 3, 3, 3);
+  crate(16, 6, 4, 4, 4, 4);
+  crate(60, 122, 4, 4, 4, 5);
+  crate(66, 122, 4, 4, 4, 6);
+  crate(64, 122, 3, 6, 3, 7);
+  crate(104, 120, 4, 4, 4, 8);
+  for (const [cx, cz] of [[8, 22], [13, 24], [18, 20]] as const)
+    for (let k = cz - 2; k <= cz + 2; k++)
+      for (let i = cx - 2; i <= cx + 2; i++)
+        if (Math.hypot(i - cx, k - cz) <= 2.3)
+          for (let j = topRow + 1; j <= topRow + 5; j++)
+            put(i, j, k, j === topRow + 2 || j === topRow + 4 ? brass : j === topRow + 5 ? trim : VoxelMat.WoodPlank);
+  return volume;
+}
+
+/** Timber finger pier running south off the wharf head: plank deck, stringers, piles and cleats. */
+function eastFingerPier() {
+  const CELL = 0.2;
+  const sx = Math.round((FINGER.x1 - FINGER.x0) / CELL);
+  const sz = Math.round((FINGER.z1 - FINGER.z0) / CELL);
+  const sy = 44;
+  const volume = new VoxelVolume(sx, sy, sz, CELL);
+  const data = volume.data;
+  const topRow = Math.round((FINGER.topY - FINGER.bottomY) / CELL) - 1; // 39: top face at 2.9 m
+  const put = (i: number, j: number, k: number, m: number) => {
+    if (i >= 0 && i < sx && j >= 0 && j < sy && k >= 0 && k < sz && m) data[i + sx * (j + sy * k)] = m;
+  };
+  const plank = VoxelMat.WoodPlank, trim = VoxelMat.WoodTrim;
+  const iron = VoxelMat.MetalGunmetal, brass = VoxelMat.MetalBrass;
+  const waterRow = Math.ceil((-1.2 - FINGER.bottomY) / CELL); // 20
+  for (let k = 0; k < sz; k++)
+    for (let i = 0; i < sx; i++) {
+      const edge = i < 2 || i >= sx - 2;
+      const tone = (i * 7 + Math.floor(k / 14) * 5) % 11;
+      put(i, topRow - 1, k, trim);
+      put(i, topRow, k, edge ? trim : tone < 8 ? plank : trim);
+    }
+  // Side and end stringers under the deck.
+  for (let k = 0; k < sz; k++)
+    for (const i of [0, 1, sx - 2, sx - 1]) for (let j = topRow - 3; j < topRow - 1; j++) put(i, j, k, trim);
+  for (let i = 0; i < sx; i++) for (let j = topRow - 3; j < topRow - 1; j++) put(i, j, sz - 1, trim);
+  // Pile bents every 5.6 m with cross-heads and dark tidal footings.
+  for (let k = 6; k < sz; k += 28) {
+    for (const i of [2, sx - 4]) {
+      for (let j = 0; j < topRow - 1; j++)
+        for (let di = 0; di < 2; di++)
+          for (let dk = 0; dk < 2; dk++) put(i + di, j, k + dk, j < waterRow + 1 ? VoxelMat.FoliageDeep : j < waterRow + 4 ? iron : trim);
+    }
+    for (let i = 2; i < sx - 2; i++) for (let j = topRow - 3; j < topRow - 1; j++) put(i, j, k, trim);
+  }
+  // End pile pair and four mooring cleats.
+  for (const i of [2, sx - 4]) for (let j = 0; j < topRow - 1; j++) for (let di = 0; di < 2; di++) for (let dk = 0; dk < 2; dk++) put(i + di, j, sz - 3 + dk, j < waterRow + 1 ? VoxelMat.FoliageDeep : trim);
+  for (const [i, k] of [[1, 3], [sx - 3, 3], [1, sz - 5], [sx - 3, sz - 5]] as const) {
+    for (let j = topRow + 1; j <= topRow + 4; j++) {
+      put(i, j, k, j === topRow + 4 ? brass : iron);
+      put(i + 1, j, k, j === topRow + 4 ? brass : iron);
+      put(i, j, k + 1, j === topRow + 4 ? brass : iron);
+      put(i + 1, j, k + 1, j === topRow + 4 ? brass : iron);
+    }
+  }
+  return volume;
+}
 
 /** A bonded granite seawall, coping and iron guardrail. The short return at
  * the southern slip wraps the two metres between the quay and the last lot. */
