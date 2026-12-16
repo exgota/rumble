@@ -131,6 +131,11 @@ export const WEAPON_TUNING = {
     strength: 3.5,
     maxHeatSec: 1.6,
     coolLockSec: 1.2,
+    /** Heat gain while the beam bites nothing (punched through into open air). */
+    idleHeatScale: 0.15,
+    /** Punched through: the next pulses widen the hole round the last cut, up to this radius. */
+    rimRadiusM: 0.42,
+    rimBites: 5,
     /** Kerf spacing along a sweep between pulses, and the longest jump still cut as one slot. */
     sweepStepM: 0.12,
     sweepMaxM: 0.9,
@@ -242,6 +247,11 @@ const DUMMY_MASS_KG = 70;
 /** Seconds to ticks (rounded up, at least one). */
 export const ticksFor = (seconds: number) => Math.max(1, Math.ceil(seconds * TICKS_PER_SECOND - 1e-9));
 const copyQuat = (q: Quat): Quat => [q[0], q[1], q[2], q[3]];
+/** A traversal that turns the view by more than this carries the turn onto stale input yaw. */
+const PORTAL_YAW_CARRY_MIN_RAD = 0.35;
+/** Longest a client may keep sending its pre-portal yaw before the carry lapses. */
+const PORTAL_YAW_CARRY_SEC = 5;
+
 /**
  * Footprint samples of a portal opening as (angle, fraction of the radius): the centre, an inner
  * ring and the rim. Rim samples lie about 12 cm apart, closer than one 20 cm cell, so no gap in the
@@ -1176,10 +1186,13 @@ export class CombatSystem {
     const cutter = player.cutter;
     if (!input.fire || !player.triggerReady || cutter.lockTicks > 0) {
       cutter.lastCut = null;
+      cutter.idle = false;
+      cutter.rimBites = 0;
       return;
     }
     player.spawnProtectionTicks = 0;
-    cutter.heatSec += FIXED_STEP_SEC;
+    // A beam that has burned through into open air barely heats: the overheat is for cutting.
+    cutter.heatSec += FIXED_STEP_SEC * (cutter.idle ? t.idleHeatScale : 1);
     cutter.contactSec += FIXED_STEP_SEC;
     while (cutter.contactSec >= t.pulseSec - 1e-9) {
       cutter.contactSec -= t.pulseSec;
@@ -1217,7 +1230,24 @@ export class CombatSystem {
     player.shotsFired++;
     const previous = player.cutter.lastCut;
     player.cutter.lastCut = null;
+    player.cutter.idle = false;
+    if (!defused && (!hit || hit.type === 'water')) {
+      // Punched through a wall into open air: bite the rim of the hole wider for a few pulses so a
+      // held beam opens a gap a body can see through, then idle without heating to overheat.
+      if (previous && player.cutter.rimBites < t.rimBites) {
+        player.cutter.rimBites++;
+        const radius = t.cutRadius + ((t.rimRadiusM - t.cutRadius) * player.cutter.rimBites) / t.rimBites;
+        const start = addScaledVec3(previous.point, traced.direction, -0.1);
+        const removed = host.fracture.carveBeam({ kind: 'beam', start, end: addScaledVec3(previous.point, traced.direction, t.depthM), radiusM: radius, strength: t.strength }, 'cutter', player.index).voxelsRemoved;
+        this.creditDestruction(player.index, removed);
+        player.cutter.lastCut = previous;
+        if (removed > 0) return;
+      }
+      player.cutter.idle = true;
+      return;
+    }
     if (defused || !hit) return;
+    player.cutter.rimBites = 0;
     const beam = traced.direction;
     if (hit.type === 'player') {
       if (host.isEnemy(player.index, hit.playerIndex)) host.damagePlayer(hit.playerIndex, t.damage, player.index, 'ELIMINATION', eye);
@@ -1570,22 +1600,17 @@ export class CombatSystem {
       if (!this.insideOpening(onPlane, entry)) continue;
       const exitExtent = Math.abs(exit.normal[0]) * APEX_TUNING.halfWidth + Math.abs(exit.normal[1]) * (height / 2) + Math.abs(exit.normal[2]) * APEX_TUNING.halfWidth;
       const across = this.clampToOpening(CombatSystem.portalDirection(entry, exit, subtractVec3(onPlane, entry.center)), exit, 0.3);
-      let exitCenter = addScaledVec3(addVec3(exit.center, across), exit.normal, exitExtent + 0.12);
-      let clear = false;
-      for (let attempt = 0; attempt < 4 && !clear; attempt++) {
-        const feet: Vec3 = [exitCenter[0], exitCenter[1] - height / 2, exitCenter[2]];
-        clear =
-          feet[1] >= host.groundHeightAt(feet[0], feet[2]) - 0.45 &&
-          !boxOverlapsSolid(this.movementSolid, feet[0] - APEX_TUNING.halfWidth, feet[1], feet[2] - APEX_TUNING.halfWidth, feet[0] + APEX_TUNING.halfWidth, feet[1] + height, feet[2] + APEX_TUNING.halfWidth);
-        if (!clear) exitCenter = addScaledVec3(exitCenter, exit.normal, 0.25);
-      }
-      if (!clear) continue;
+      const exitCenter = this.portalExitCenter(addScaledVec3(addVec3(exit.center, across), exit.normal, exitExtent + 0.12), exit, height);
+      if (!exitCenter) continue;
       const mapped = CombatSystem.portalExitVelocity(mover.velocity, entry, exit, player.portalBoostSpent ? 1 : WEAPON_TUNING.portal.exitScale);
       // The view turns with the pair, as walking through a doorway into another street.
       const look = CombatSystem.portalDirection(entry, exit, viewDirection(mover.yaw, mover.pitch));
       const level = Math.hypot(look[0], look[2]);
       const yaw = level > 0.05 ? Math.atan2(-look[0], -look[2]) : Math.abs(mapped.velocity[0]) + Math.abs(mapped.velocity[2]) > 0.2 ? Math.atan2(-mapped.velocity[0], -mapped.velocity[2]) : mover.yaw;
       const pitch = clamp(Math.atan2(look[1], Math.max(level, 1e-6)), -1.45, 1.45);
+      const turn = Math.atan2(Math.sin(yaw - mover.yaw), Math.cos(yaw - mover.yaw));
+      // Until the client's own view catches up, its input still faces the old street; carry the turn.
+      player.portalYawCarry = Math.abs(turn) > PORTAL_YAW_CARRY_MIN_RAD ? { fromYaw: mover.yaw, turn, untilTick: host.tick + ticksFor(PORTAL_YAW_CARRY_SEC) } : null;
       placeMover(mover, [exitCenter[0], exitCenter[1] - height / 2, exitCenter[2]], yaw, mapped.velocity);
       mover.pitch = pitch;
       player.previousPosition = copyVec3(mover.position);
@@ -1600,6 +1625,42 @@ export class CombatSystem {
       return true;
     }
     return false;
+  }
+
+  /**
+   * Where a player leaving `exit` may stand: the mapped spot first, then pushed further out along
+   * the normal (up to 1.5 m) and stepped up (up to 0.75 m) onto a planter, bench or stoop in front
+   * of the wall, nearest first. Null when every candidate is blocked.
+   */
+  private portalExitCenter(start: Vec3, exit: PortalEnd, height: number): Vec3 | null {
+    const host = this.host;
+    const halfWidth = APEX_TUNING.halfWidth;
+    const candidates: { push: number; lift: number }[] = [];
+    for (let push = 0; push <= 1.5 + 1e-9; push += 0.25) for (let lift = 0; lift <= 0.75 + 1e-9; lift += 0.25) candidates.push({ push, lift });
+    candidates.sort((a, b) => a.push + a.lift * 1.5 - (b.push + b.lift * 1.5) || a.push - b.push);
+    for (const { push, lift } of candidates) {
+      const center = addScaledVec3(start, exit.normal, push);
+      const feet: Vec3 = [center[0], center[1] - height / 2 + lift, center[2]];
+      const ground = host.groundHeightAt(feet[0], feet[2]);
+      if (feet[1] < ground - 0.45) continue;
+      // A stepped-up spot must stand on something (within a quarter metre), not hang in the air.
+      if (lift > 0 && feet[1] - ground > 0.26 && !boxOverlapsSolid(this.movementSolid, feet[0] - halfWidth, feet[1] - 0.26, feet[2] - halfWidth, feet[0] + halfWidth, feet[1] - 0.01, feet[2] + halfWidth)) continue;
+      if (boxOverlapsSolid(this.movementSolid, feet[0] - halfWidth, feet[1], feet[2] - halfWidth, feet[0] + halfWidth, feet[1] + height, feet[2] + halfWidth)) continue;
+      return [feet[0], feet[1] + height / 2, feet[2]];
+    }
+    return null;
+  }
+
+  /** The yaw a player's movement should face this tick: their input, turned by a portal they just crossed. */
+  movementYaw(player: V4PlayerRuntime, inputYaw: number) {
+    const carry = player.portalYawCarry;
+    if (!carry) return inputYaw;
+    const stale = Math.abs(Math.atan2(Math.sin(inputYaw - carry.fromYaw), Math.cos(inputYaw - carry.fromYaw))) < PORTAL_YAW_CARRY_MIN_RAD;
+    if (this.host.tick > carry.untilTick || !stale) {
+      player.portalYawCarry = null;
+      return inputYaw;
+    }
+    return inputYaw + carry.turn;
   }
 
   /** Wrecked cabs, loose rubble and dummy torsos crossing an opening keep momentum, spin and attitude. */

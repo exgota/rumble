@@ -60,6 +60,30 @@ const indexX = (x: number) => Math.floor((x - SF_WORLD_BOUNDS.minX) / VOXEL_SIZE
 const indexY = (y: number) => Math.floor((y - SF_WORLD_BOUNDS.minY) / VOXEL_SIZE_M + 1e-9);
 const indexZ = (z: number) => Math.floor((z - SF_WORLD_BOUNDS.minZ) / VOXEL_SIZE_M + 1e-9);
 
+/** Wavelength, in 20 cm cells, of the noise that shapes a scorch patch's edge. */
+const SCORCH_NOISE_CELLS = 4;
+
+/** Smooth 3D value noise in [0, 1): a hashed lattice, trilinearly blended with a smoothstep. */
+function latticeNoise(x: number, y: number, z: number, seed: number) {
+  const x0 = Math.floor(x),
+    y0 = Math.floor(y),
+    z0 = Math.floor(z);
+  const fx = x - x0,
+    fy = y - y0,
+    fz = z - z0;
+  const sx = fx * fx * (3 - 2 * fx),
+    sy = fy * fy * (3 - 2 * fy),
+    sz = fz * fz * (3 - 2 * fz);
+  const corner = (a: number, b: number, c: number) =>
+    (((Math.imul(x0 + a, 73856093) ^ Math.imul(y0 + b, 19349663) ^ Math.imul(z0 + c, 83492791) ^ seed) >>> 0) % 1024) / 1024;
+  const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+  return lerp(
+    lerp(lerp(corner(0, 0, 0), corner(1, 0, 0), sx), lerp(corner(0, 1, 0), corner(1, 1, 0), sx), sy),
+    lerp(lerp(corner(0, 0, 1), corner(1, 0, 1), sx), lerp(corner(0, 1, 1), corner(1, 1, 1), sx), sy),
+    sz
+  );
+}
+
 interface FineCell {
   material: number;
   detail: ArchitecturalDetail;
@@ -250,7 +274,11 @@ export class SharedVoxelStore {
     return cleared;
   }
 
-  /** Char the solid cells around a blast. Appearance only: the material is unchanged. */
+  /**
+   * Char the solid cells around a blast. Appearance only: the material is unchanged. The charred
+   * patch is one irregular blob: its edge wanders with a 0.8 m value noise, so neighbouring cells
+   * agree. Independent per-cell odds would leave a checkerboard of black and bare tiles.
+   */
   private scorch(center: Vec3, radius: number, seed: number) {
     for (let k = indexZ(center[2] - radius); k <= indexZ(center[2] + radius); k++)
       for (let j = indexY(center[1] - radius); j <= indexY(center[1] + radius); j++)
@@ -258,8 +286,8 @@ export class SharedVoxelStore {
           const raw = this.world.get(i, j, k);
           if (!raw || raw & VOXEL_FLAG_SCORCHED) continue;
           const distance = Math.hypot(centerX(i) - center[0], centerY(j) - center[1], centerZ(k) - center[2]) / radius;
-          const noise = (((Math.imul(i, 73856093) ^ Math.imul(j, 19349663) ^ Math.imul(k, 83492791) ^ seed) >>> 0) % 1000) / 1000;
-          if (distance < 1 && noise > distance * distance) this.write(i, j, k, raw | VOXEL_FLAG_SCORCHED);
+          const edge = 0.58 + 0.42 * latticeNoise(i / SCORCH_NOISE_CELLS, j / SCORCH_NOISE_CELLS, k / SCORCH_NOISE_CELLS, seed);
+          if (distance < edge) this.write(i, j, k, raw | VOXEL_FLAG_SCORCHED);
         }
   }
 

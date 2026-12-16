@@ -78,6 +78,29 @@ const MAX_DEBRIS_ANGULAR_SPEED = 8;
  */
 const MAX_CONTACT_SPEED_GAIN = 10;
 
+/**
+ * Load-bearing members (posts, piers, walls) are built to be broken: their voxels resist a blast
+ * no more than this, whatever they are made of. Without the cap a strength-3 rocket can never
+ * carve a gunmetal or brass pier (strength 3.5-4.0).
+ */
+const STRUCTURAL_RESISTANCE_CAP = 2.5;
+/**
+ * Horizontal support distance: the longest run, in 20 cm cells, that a voxel may hang sideways
+ * (or up) from a load path straight down to the ground. A cell whose support a carve removed and
+ * that now hangs further than this, while the pristine city held it within it, breaks off.
+ */
+const CANTILEVER_CELLS = 8;
+/** Cells one support search may visit before it gives up and assumes the structure holds. */
+const SUPPORT_SEARCH_BUDGET = 4000;
+/** Support searches per carve, spread evenly over the cells that lost the cell below them. */
+const SUPPORT_SEEDS_PER_CARVE = 24;
+/** A broken-off chunk smaller than this crumbles to rubble instead of falling as a body. */
+const CHUNK_CRUMBLE_CELLS = 8;
+/** A broken-off chunk this large creaks for the 0.6 s collapse warning before it drops. */
+const CHUNK_WARNING_CELLS = 90;
+const GRID_PLANE = GRID_DIM_X * GRID_DIM_Y;
+const cellKey = (x: number, y: number, z: number) => x + GRID_DIM_X * (y + GRID_DIM_Y * z);
+
 /** Removed-voxel fraction at which a member gives way. */
 const FAILURE_FRACTION: Record<StructuralMemberDef['kind'], number> = {
   foundation: 0.7,
@@ -158,6 +181,16 @@ export type FractureEvent =
   | { kind: 'collapse_cascade'; buildingId: number; story: number; position: Vec3; tick: number }
   | { kind: 'collapse_warning'; memberId: number; buildingId: number; story: number; position: Vec3; secondsUntilDrop: number; tick: number };
 
+/** A broken-off chunk of cells (not a whole member) creaking toward its drop. */
+interface PendingChunk {
+  tick: number;
+  cells: number[];
+  position: Vec3;
+  lean: Vec3;
+  cause: FractureCause;
+  instigator: number;
+}
+
 interface PendingCollapse {
   tick: number;
   memberId: number;
@@ -187,6 +220,11 @@ export class FractureSystem {
   private readonly lastPunchTick: Int32Array;
   private readonly staticColliders: (R.Collider | null)[];
   private pending: PendingCollapse[] = [];
+  private pendingChunks: PendingChunk[] = [];
+  /** Cells that lost the cell beneath them (carves, falls) and still need a support search. */
+  private supportSeeds: number[] = [];
+  /** Chunks broken off by the support search (warned or immediate). */
+  chunksReleased = 0;
   private readonly hinges = new Map<number, { start: number; offsets: Int8Array }>();
   private readonly lowered = new Set<number>();
   private readonly islandLimit: number;
@@ -328,8 +366,10 @@ export class FractureSystem {
     const layers = this.layerRemoved[memberId],
       totals = this.layerTotals[memberId];
     if (layers && totals && (member.kind === 'post' || member.kind === 'pile' || member.kind === 'wall')) {
+      // A post or pile two cells thick is cut through as surely as a wide one.
+      const minimum = member.kind === 'wall' ? 3 : 2;
       for (let index = 0; index < layers.length; index++) {
-        if (totals[index] >= 3 && layers[index] >= totals[index] * 0.8) return true;
+        if (totals[index] >= minimum && layers[index] >= totals[index] * 0.8) return true;
       }
     }
     return false;
@@ -342,6 +382,7 @@ export class FractureSystem {
     const reach = radius * 1.32;
     const dirty = new Set<number>();
     const touched = new Set<number>();
+    const carved: number[] = [];
     let removedCount = 0,
       studs = 0;
     const x0 = Math.max(0, voxelIndexX(cx - reach)),
@@ -373,7 +414,7 @@ export class FractureSystem {
           if (!glass) {
             const q = Math.min(1, distance / effective);
             const blast = op.strength * (1 - 0.65 * q * q);
-            if (blast < MATERIAL_PROPERTIES[material].strength) {
+            if (blast < this.carveResistance(material, member)) {
               if (material === VoxelMat.WoodStud && op.exposeStuds !== false) studs++;
               continue;
             }
@@ -382,6 +423,7 @@ export class FractureSystem {
           if (key < 0) continue;
           dirty.add(key);
           removedCount++;
+          carved.push(ix, iy, iz);
           if (member >= 0 && pristine === material) this.countRemoval(member, iy, touched);
         }
       }
@@ -399,6 +441,8 @@ export class FractureSystem {
     }
     this.field.afterCarve(op);
     const detachedIslands = this.evaluateTouched(touched, op.center, op.strength, cause, instigator);
+    this.seedAbove(carved);
+    detachedIslands.push(...this.releaseUnsupported(op.center, cause, instigator));
     const result: VoxelCarveResult = {
       voxelsRemoved: removedCount,
       dirtyChunkKeys: [...dirty].sort((a, b) => a - b).map(chunkKeyLabel),
@@ -416,6 +460,7 @@ export class FractureSystem {
     const radius = op.radiusM;
     const dirty = new Set<number>();
     const touched = new Set<number>();
+    const carved: number[] = [];
     let removedCount = 0;
     const x0 = Math.max(0, voxelIndexX(Math.min(start[0], end[0]) - radius)),
       x1 = Math.min(GRID_DIM_X - 1, voxelIndexX(Math.max(start[0], end[0]) + radius));
@@ -440,11 +485,12 @@ export class FractureSystem {
           if (material === AIR || material === VoxelMat.WaterBay) continue;
           if (building >= 0 && generator.volumes[building].indestructible) continue;
           if (distance > radius * (0.94 + 0.12 * hashUnit3(ix, iy, iz, 0x5eed))) continue;
-          if (op.strength < MATERIAL_PROPERTIES[material].strength * 0.5) continue;
+          if (op.strength < this.carveResistance(material, member) * 0.5) continue;
           const key = this.field.set(ix, iy, iz, AIR);
           if (key < 0) continue;
           dirty.add(key);
           removedCount++;
+          carved.push(ix, iy, iz);
           if (member >= 0 && pristine === material) this.countRemoval(member, iy, touched);
         }
       }
@@ -460,6 +506,8 @@ export class FractureSystem {
     this.field.afterCarve(op);
     const center: Vec3 = [(start[0] + end[0]) / 2, (start[1] + end[1]) / 2, (start[2] + end[2]) / 2];
     const detachedIslands = this.evaluateTouched(touched, center, 1.5, cause, instigator);
+    this.seedAbove(carved);
+    detachedIslands.push(...this.releaseUnsupported(center, cause, instigator));
     const result: VoxelCarveResult = {
       voxelsRemoved: removedCount,
       dirtyChunkKeys: [...dirty].sort((a, b) => a - b).map(chunkKeyLabel),
@@ -469,6 +517,210 @@ export class FractureSystem {
     };
     this.emit({ kind: 'carve', op, result, cause, tick: this.tick });
     return result;
+  }
+
+  /** Blast resistance of a structure cell: load-bearing members are capped (STRUCTURAL_RESISTANCE_CAP). */
+  private carveResistance(material: number, member: number) {
+    const strength = MATERIAL_PROPERTIES[material].strength;
+    if (member < 0) return strength;
+    const def = this.generator.members[member];
+    return def && !def.indestructible ? Math.min(strength, STRUCTURAL_RESISTANCE_CAP) : strength;
+  }
+
+  /**
+   * Break off what a carve left hanging. The cells directly above removed cells lost the cell
+   * that carried them; each (up to SUPPORT_SEEDS_PER_CARVE) searches for a load path to the
+   * ground. Where none lies within CANTILEVER_CELLS of sideways or upward run, but the pristine
+   * city had one, every cell the search reached breaks off: small pieces drop at once, larger
+   * chunks creak for COLLAPSE_WARNING_TICKS first. Cut-through posts, fascias over a blown-out
+   * corner and facade above a gutted ground floor fall instead of hovering; balconies, cornices
+   * and floor slabs that the pristine city already held some other way are left alone.
+   */
+  private releaseUnsupported(source: Vec3, cause: FractureCause, instigator: number): DynamicVoxelIslandDesc[] {
+    if (this.supportSeeds.length === 0) return [];
+    const field = this.field;
+    const candidates: number[] = [];
+    const seen = new Set<number>();
+    for (const key of this.supportSeeds) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const x = key % GRID_DIM_X,
+        rest = (key - x) / GRID_DIM_X,
+        y = rest % GRID_DIM_Y,
+        z = (rest - y) / GRID_DIM_Y;
+      if (field.get(x, y, z) !== AIR) candidates.push(key);
+    }
+    this.supportSeeds = [];
+    if (candidates.length === 0) return [];
+    candidates.sort((a, b) => a - b);
+    const stride = Math.max(1, candidates.length / SUPPORT_SEEDS_PER_CARVE);
+    const falling = new Set<number>();
+    for (let pick = 0; pick < candidates.length; pick += stride) {
+      const seed = candidates[Math.floor(pick)];
+      if (falling.has(seed)) continue;
+      const now = this.searchSupport(seed, false);
+      if (now === null) continue;
+      if (this.searchSupport(seed, true) !== null) continue;
+      for (const key of now) falling.add(key);
+    }
+    if (falling.size === 0) return [];
+    const islands: DynamicVoxelIslandDesc[] = [];
+    for (const chunk of connectedChunks(falling)) {
+      let sx = 0,
+        sy = 0,
+        sz = 0;
+      for (const key of chunk) {
+        const x = key % GRID_DIM_X,
+          rest = (key - x) / GRID_DIM_X,
+          y = rest % GRID_DIM_Y,
+          z = (rest - y) / GRID_DIM_Y;
+        sx += voxelCenterX(x);
+        sy += voxelCenterY(y);
+        sz += voxelCenterZ(z);
+      }
+      const position: Vec3 = [sx / chunk.length, sy / chunk.length, sz / chunk.length];
+      const lean = horizontalDirection(position, source);
+      this.chunksReleased++;
+      if (chunk.length >= CHUNK_WARNING_CELLS) {
+        const tick = this.tick + COLLAPSE_WARNING_TICKS;
+        this.pendingChunks.push({ tick, cells: chunk, position, lean, cause, instigator });
+        this.cascadeEvents++;
+        this.emit({ kind: 'collapse_warning', memberId: -1, buildingId: this.buildingAt(chunk[0]), story: -1, position, secondsUntilDrop: COLLAPSE_WARNING_TICKS * FIXED_STEP_SEC, tick: this.tick });
+        continue;
+      }
+      const island = this.detachChunk(chunk, lean, cause, 0.8, instigator);
+      if (island) islands.push(island.desc);
+    }
+    return islands;
+  }
+
+  /** Where the most recent island started, for the lean of whatever it leaves hanging. */
+  private lastFallSource(): Vec3 {
+    const last = this.islands[this.islands.length - 1];
+    return last ? last.position : [0, 0, 0];
+  }
+
+  /** Seed the support search with the cell above each listed cell (x, y, z triples) that is not itself listed. */
+  private seedAbove(cells: number[]) {
+    if (cells.length === 0) return;
+    const listed = new Set<number>();
+    for (let index = 0; index < cells.length; index += 3) listed.add(cellKey(cells[index], cells[index + 1], cells[index + 2]));
+    for (let index = 0; index < cells.length; index += 3) {
+      const y = cells[index + 1] + 1;
+      if (y >= GRID_DIM_Y) continue;
+      const key = cellKey(cells[index], y, cells[index + 2]);
+      if (!listed.has(key)) this.supportSeeds.push(key);
+    }
+  }
+
+  private buildingAt(key: number) {
+    const x = key % GRID_DIM_X,
+      rest = (key - x) / GRID_DIM_X,
+      y = rest % GRID_DIM_Y,
+      z = (rest - y) / GRID_DIM_Y;
+    this.generator.classify(x, y, z);
+    return this.generator.lastBuilding;
+  }
+
+  /**
+   * 0-1 breadth-first search for a load path from `seed` to the ground: a step down is free,
+   * a step sideways or up costs one cell of run, and no path may run more than CANTILEVER_CELLS.
+   * Returns null when supported (or when the budget runs out, which counts as supported), else
+   * every cell reached. `pristine` searches the city as built (minus members already fallen).
+   */
+  private searchSupport(seed: number, pristine: boolean): number[] | null {
+    const generator = this.generator,
+      field = this.field,
+      craters = this.craters;
+    // Glass and foliage fill openings; they carry nothing.
+    const bearing = (material: number) => material !== AIR && !isGlass(material) && material !== VoxelMat.FoliageOlive && material !== VoxelMat.FoliageDeep;
+    const solid = pristine ? (x: number, y: number, z: number) => bearing(generator.classify(x, y, z)) : (x: number, y: number, z: number) => bearing(field.get(x, y, z));
+    const cost = new Map<number, number>();
+    const buckets: number[][] = [];
+    for (let index = 0; index <= CANTILEVER_CELLS; index++) buckets.push([]);
+    buckets[0].push(seed);
+    cost.set(seed, 0);
+    let visited = 0;
+    for (let run = 0; run <= CANTILEVER_CELLS; run++) {
+      const bucket = buckets[run];
+      for (let head = 0; head < bucket.length; head++) {
+        const key = bucket[head];
+        if (cost.get(key) !== run) continue;
+        if (++visited > SUPPORT_SEARCH_BUDGET) return null;
+        const x = key % GRID_DIM_X,
+          rest = (key - x) / GRID_DIM_X,
+          y = rest % GRID_DIM_Y,
+          z = (rest - y) / GRID_DIM_Y;
+        const cx = voxelCenterX(x),
+          cz = voxelCenterZ(z);
+        const ground = pristine ? streetElevationAt(cx, cz) : craters.groundHeightAt(cx, cz);
+        if (voxelMinY(y) <= ground + VOXEL_SIZE_M * 0.5) return null;
+        // Down first (free), then the four sides and up (one cell of run each).
+        for (let step = 0; step < 6; step++) {
+          let nx = x,
+            ny = y,
+            nz = z;
+          if (step === 0) ny--;
+          else if (step === 1) nx--;
+          else if (step === 2) nx++;
+          else if (step === 3) nz--;
+          else if (step === 4) nz++;
+          else ny++;
+          if (nx < 0 || ny < 0 || nz < 0 || nx >= GRID_DIM_X || ny >= GRID_DIM_Y || nz >= GRID_DIM_Z) continue;
+          const next = step === 0 ? run : run + 1;
+          if (next > CANTILEVER_CELLS) continue;
+          const neighbor = step === 0 ? key - GRID_DIM_X : step === 1 ? key - 1 : step === 2 ? key + 1 : step === 3 ? key - GRID_PLANE : step === 4 ? key + GRID_PLANE : key + GRID_DIM_X;
+          const known = cost.get(neighbor);
+          if (known !== undefined && known <= next) continue;
+          if (!solid(nx, ny, nz)) continue;
+          cost.set(neighbor, next);
+          buckets[next].push(neighbor);
+        }
+      }
+    }
+    return [...cost.keys()];
+  }
+
+  /** Turn a set of loose cells (any owners) into one island now, counting the loss against their members. */
+  private detachChunk(cells: number[], lean: Vec3, cause: FractureCause, kick: number, instigator: number): VoxelIsland | null {
+    const generator = this.generator;
+    const found: number[] = [];
+    const touched = new Set<number>();
+    const dirty = new Set<number>();
+    for (const key of [...cells].sort((a, b) => a - b)) {
+      const x = key % GRID_DIM_X,
+        rest = (key - x) / GRID_DIM_X,
+        y = rest % GRID_DIM_Y,
+        z = (rest - y) / GRID_DIM_Y;
+      const material = this.field.get(x, y, z);
+      if (material === AIR || material === VoxelMat.WaterBay) continue;
+      const pristine = generator.classify(x, y, z);
+      const owner = generator.lastMember;
+      const building = generator.lastBuilding;
+      if (building >= 0 && generator.volumes[building].indestructible) continue;
+      const changed = this.field.set(x, y, z, AIR);
+      if (changed < 0) continue;
+      dirty.add(changed);
+      found.push(x, y, z, material, owner);
+      if (owner >= 0 && pristine === material) this.countRemoval(owner, y, touched);
+    }
+    if (found.length === 0) return null;
+    const lifted: number[] = [];
+    for (let index = 0; index < found.length; index += 5) lifted.push(found[index], found[index + 1], found[index + 2]);
+    this.seedAbove(lifted);
+    // A sliver crumbles: the cleared cells already fly as cosmetic rubble.
+    if (found.length / 5 < CHUNK_CRUMBLE_CELLS) {
+      this.evaluateTouched(touched, [voxelCenterX(found[0]), voxelCenterY(found[1]), voxelCenterZ(found[2])], 1, 'collapse', instigator);
+      return null;
+    }
+    const island = this.createIsland(found, [], lean, cause, kick);
+    if (island && instigator >= 0) {
+      island.instigator = instigator;
+      island.instigatorUntilTick = this.tick + INSTIGATOR_CREDIT_TICKS;
+    }
+    // What the chunk carried away may fail its members in turn, and so on up the building.
+    if (island) this.evaluateTouched(touched, island.position, 1, 'collapse', instigator);
+    return island;
   }
 
   private evaluateTouched(touched: Set<number>, source: Vec3, strength: number, cause: FractureCause, instigator: number) {
@@ -498,9 +750,12 @@ export class FractureSystem {
 
   /** Every section currently creaking. */
   collapseWarnings() {
-    return this.pending
-      .filter((entry) => entry.warned)
-      .map((entry) => ({ memberId: entry.memberId, position: this.generator.members[entry.memberId].center, dropTick: entry.tick }));
+    return [
+      ...this.pending
+        .filter((entry) => entry.warned)
+        .map((entry) => ({ memberId: entry.memberId, position: this.generator.members[entry.memberId].center, dropTick: entry.tick })),
+      ...this.pendingChunks.map((entry) => ({ memberId: -1, position: entry.position, dropTick: entry.tick })),
+    ];
   }
 
   /** A grouped tower tier creaks and drops as one section. */
@@ -712,15 +967,8 @@ export class FractureSystem {
       by1 = Math.max(by1, box[4]);
       bz1 = Math.max(bz1, box[5]);
     }
-    // Gather voxels with their owners, tracking tight bounds per member and overall.
+    // Gather voxels with their owners.
     const found: number[] = [];
-    const bounds = new Map<number, number[]>();
-    let tx0 = Infinity,
-      ty0 = Infinity,
-      tz0 = Infinity,
-      tx1 = -Infinity,
-      ty1 = -Infinity,
-      tz1 = -Infinity;
     for (let z = bz0; z < bz1; z++)
       for (let y = by0; y < by1; y++)
         for (let x = bx0; x < bx1; x++) {
@@ -730,21 +978,6 @@ export class FractureSystem {
           const material = this.field.get(x, y, z);
           if (material === AIR || (material !== pristine && pristine !== AIR)) continue;
           found.push(x, y, z, material, owner);
-          tx0 = Math.min(tx0, x);
-          ty0 = Math.min(ty0, y);
-          tz0 = Math.min(tz0, z);
-          tx1 = Math.max(tx1, x + 1);
-          ty1 = Math.max(ty1, y + 1);
-          tz1 = Math.max(tz1, z + 1);
-          let b = bounds.get(owner);
-          if (!b) bounds.set(owner, (b = [x, y, z, x + 1, y + 1, z + 1, 0]));
-          b[0] = Math.min(b[0], x);
-          b[1] = Math.min(b[1], y);
-          b[2] = Math.min(b[2], z);
-          b[3] = Math.max(b[3], x + 1);
-          b[4] = Math.max(b[4], y + 1);
-          b[5] = Math.max(b[5], z + 1);
-          b[6] += MATERIAL_PROPERTIES[material].density * VOXEL_VOLUME_M3;
         }
     const dirty = new Set<number>();
     for (const id of ids) {
@@ -752,6 +985,48 @@ export class FractureSystem {
       this.field.clearDetachedMember(generator.members[id], dirty);
     }
     if (found.length === 0) return null;
+    const lifted: number[] = [];
+    for (let index = 0; index < found.length; index += 5) lifted.push(found[index], found[index + 1], found[index + 2]);
+    this.seedAbove(lifted);
+    return this.createIsland(found, ids, lean, cause, kick);
+  }
+
+  /**
+   * A dynamic island from gathered cells (`found` holds x, y, z, material, owner per cell; the
+   * cells are already cleared from the field). One box collider per owning member, tight to its
+   * cells; cells owned by no member share one box.
+   */
+  private createIsland(found: number[], ids: number[], lean: Vec3, cause: FractureCause, kick: number): VoxelIsland | null {
+    const generator = this.generator;
+    const bounds = new Map<number, number[]>();
+    let tx0 = Infinity,
+      ty0 = Infinity,
+      tz0 = Infinity,
+      tx1 = -Infinity,
+      ty1 = -Infinity,
+      tz1 = -Infinity;
+    for (let index = 0; index < found.length; index += 5) {
+      const x = found[index],
+        y = found[index + 1],
+        z = found[index + 2],
+        material = found[index + 3],
+        owner = found[index + 4];
+      tx0 = Math.min(tx0, x);
+      ty0 = Math.min(ty0, y);
+      tz0 = Math.min(tz0, z);
+      tx1 = Math.max(tx1, x + 1);
+      ty1 = Math.max(ty1, y + 1);
+      tz1 = Math.max(tz1, z + 1);
+      let b = bounds.get(owner);
+      if (!b) bounds.set(owner, (b = [x, y, z, x + 1, y + 1, z + 1, 0]));
+      b[0] = Math.min(b[0], x);
+      b[1] = Math.min(b[1], y);
+      b[2] = Math.min(b[2], z);
+      b[3] = Math.max(b[3], x + 1);
+      b[4] = Math.max(b[4], y + 1);
+      b[5] = Math.max(b[5], z + 1);
+      b[6] += MATERIAL_PROPERTIES[material].density * VOXEL_VOLUME_M3;
+    }
     const dims: [number, number, number] = [tx1 - tx0, ty1 - ty0, tz1 - tz0];
     const voxels = new Uint8Array(dims[0] * dims[1] * dims[2]);
     let mass = 0;
@@ -789,14 +1064,14 @@ export class FractureSystem {
     const sortedOwners = [...bounds.keys()].sort((a, b) => a - b);
     for (const owner of sortedOwners) {
       const b = bounds.get(owner)!;
-      const member = generator.members[owner];
+      const member = owner >= 0 ? generator.members[owner] : undefined;
       let hx = ((b[3] - b[0]) * VOXEL_SIZE_M) / 2 - 0.02,
         hy = ((b[4] - b[1]) * VOXEL_SIZE_M) / 2 - 0.02,
         hz = ((b[5] - b[2]) * VOXEL_SIZE_M) / 2 - 0.02;
       let ox = voxelMinX(b[0]) + hx + 0.02 - center[0],
         oy = voxelMinY(b[1]) + hy + 0.02 - center[1],
         oz = voxelMinZ(b[2]) + hz + 0.02 - center[2];
-      if (member.group >= 0 && member.kind === 'wall') {
+      if (member && member.group >= 0 && member.kind === 'wall') {
         // Tapered pyramid faces: a thin plate at the face's mid-depth, clear of the corner ribs.
         const alongX = hx < hz;
         if (alongX) {
@@ -825,7 +1100,8 @@ export class FractureSystem {
       shapes.push(new R.Cuboid(hx, hy, hz));
       this.registry.set(collider.handle, { type: 'island', islandId });
     }
-    const first = generator.members[ids[0]];
+    const firstOwner = ids.length > 0 ? ids[0] : (sortedOwners.find((owner) => owner >= 0) ?? -1);
+    const buildingId = firstOwner >= 0 ? generator.members[firstOwner].buildingId : -1;
     const desc: DynamicVoxelIslandDesc = {
       islandId,
       voxelSizeM: VOXEL_SIZE_M,
@@ -842,7 +1118,7 @@ export class FractureSystem {
       body,
       colliders,
       shapes,
-      buildingId: first.buildingId,
+      buildingId,
       memberIds: ids,
       originVoxel: [tx0, ty0, tz0],
       createdTick: this.tick,
@@ -868,7 +1144,7 @@ export class FractureSystem {
       kind: 'island_detached',
       island: desc,
       originVoxel: [tx0, ty0, tz0],
-      buildingId: first.buildingId,
+      buildingId,
       memberIds: ids,
       cause,
       tick: this.tick,
@@ -1111,6 +1387,12 @@ export class FractureSystem {
       if (entry.warned) this.dropMember(entry.memberId, entry.lean, entry.cause, entry.kick, entry.instigator);
       else this.detachMember(entry.memberId, entry.lean, entry.cause, entry.kick, entry.instigator);
     }
+    while (this.pendingChunks.length > 0 && this.pendingChunks[0].tick <= this.tick) {
+      const chunk = this.pendingChunks.shift()!;
+      this.detachChunk(chunk.cells, chunk.lean, chunk.cause, 0.6, chunk.instigator);
+    }
+    // Whatever just fell may have carried the support of what stood on it.
+    if (this.supportSeeds.length > 0) this.releaseUnsupported(this.lastFallSource(), 'collapse', -1);
     let active = 0;
     for (let index = this.islands.length - 1; index >= 0; index--) {
       const island = this.islands[index];
@@ -1200,7 +1482,7 @@ export class FractureSystem {
   }
 
   get pendingCollapseCount() {
-    return this.pending.length;
+    return this.pending.length + this.pendingChunks.length;
   }
 
   hashInto(hasher: StateHasher) {
@@ -1211,6 +1493,8 @@ export class FractureSystem {
     hasher.addInteger(this.railSegmentsBroken);
     hasher.addInteger(this.membersFailed);
     hasher.addInteger(this.pending.length);
+    hasher.addInteger(this.pendingChunks.length);
+    hasher.addInteger(this.chunksReleased);
     hasher.addInteger(this.islands.length);
     for (const island of this.islands) {
       hasher.addInteger(island.islandId);
@@ -1224,6 +1508,27 @@ export class FractureSystem {
 /** Foundations, retaining walls and piles sit in the ground: they lose voxels but never detach. */
 export function isAnchored(member: StructuralMemberDef) {
   return member.supportRule === 'ground';
+}
+
+/** Split a set of cell keys into face-connected chunks, each sorted, in ascending order of first cell. */
+function connectedChunks(cells: Set<number>): number[][] {
+  const chunks: number[][] = [];
+  const left = new Set(cells);
+  for (const start of [...cells].sort((a, b) => a - b)) {
+    if (!left.has(start)) continue;
+    left.delete(start);
+    const chunk = [start];
+    for (let head = 0; head < chunk.length; head++) {
+      const key = chunk[head];
+      for (const neighbor of [key - 1, key + 1, key - GRID_DIM_X, key + GRID_DIM_X, key - GRID_PLANE, key + GRID_PLANE]) {
+        if (!left.has(neighbor)) continue;
+        left.delete(neighbor);
+        chunk.push(neighbor);
+      }
+    }
+    chunks.push(chunk.sort((a, b) => a - b));
+  }
+  return chunks;
 }
 
 /** Unit horizontal direction from `from` toward `to`; zero vector when coincident. */

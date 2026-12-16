@@ -101,6 +101,12 @@ export const APEX_TUNING = {
   grappleMinRope: 3,
   grappleMaxSec: 2.0,
   grappleArrivalDistance: 2.0,
+  /** Gap a reeling grapple keeps between the body and a wall it pulls toward (m). */
+  grappleWallClearance: 0.45,
+  /** A ledge this far above the anchor still counts as the top the rope reaches for (m). */
+  grappleLedgeReach: 1.2,
+  /** Deceleration a reeling grapple applies to stop short of a wall ahead (m/s^2). */
+  grappleWallBrake: 28,
   /**
    * A push of at least this delta-v is a launch: the body tumbles (visual only, control is never
    * taken away) and a wall hit inside the slam window can hurt.
@@ -198,6 +204,8 @@ export interface GrappleState {
   latchStart: Vec3;
   latchCount: number;
   maxHorizontalTravel: number;
+  /** Seconds after the rope ends during which the body still brakes short of a wall ahead. */
+  arrivalTimer: number;
 }
 
 export interface ApexMover {
@@ -314,6 +322,7 @@ export function createApexMover(position: Vec3, yaw: number): ApexMover {
       timer: 0,
       latchStart: [0, 0, 0],
       latchCount: 0,
+      arrivalTimer: 0,
       maxHorizontalTravel: 0,
     },
     previousYaw: yaw,
@@ -621,6 +630,12 @@ function stepControlled(mover: ApexMover, input: MovementInput, env: MovementEnv
     mover.velocity[1] -= T.gravity * scale * dt;
   }
   if (mover.grapple.active) applyRope(mover, wishUnit, env, dt, report);
+  else if (mover.grapple.arrivalTimer > 0) {
+    // Momentum left over from a reel still stops at clearance instead of slamming the face.
+    mover.grapple.arrivalTimer = Math.max(0, mover.grapple.arrivalTimer - dt);
+    const wall = ropeWall(mover, env, mover.velocity[0], mover.velocity[2]);
+    if (wall) holdClearance(mover, wall);
+  }
   clampSpeed(mover);
 
   const wasGrounded = mover.grounded && !jumpedThisTick;
@@ -1053,7 +1068,11 @@ function handleGrapple(mover: ApexMover, input: MovementInput, env: MovementEnvi
 function endGrapple(mover: ApexMover) {
   mover.grapple.active = false;
   mover.grapple.follow = null;
+  mover.grapple.arrivalTimer = GRAPPLE_ARRIVAL_SEC;
 }
+
+/** How long a released or arrived rope keeps braking the body short of the wall it was reeled at. */
+const GRAPPLE_ARRIVAL_SEC = 0.6;
 
 /** Pendulum rope: inextensible constraint plus a modest reel-in pull, not a rigid linear yank. */
 function applyRope(mover: ApexMover, wishUnit: Vec3, env: MovementEnvironment, dt: number, report: MovementReport) {
@@ -1077,9 +1096,30 @@ function applyRope(mover: ApexMover, wishUnit: Vec3, env: MovementEnvironment, d
     report.grappleBroke = true;
     return;
   }
-  const ux = dx / distance,
+  let ux = dx / distance,
     uy = dy / distance,
     uz = dz / distance;
+  // A facade between the body and the anchor: hold clearance, climb, and vault a ledge near the anchor.
+  // Nearly under the anchor the rope points up; the wall that matters is the one the body is moving at.
+  const wall = ropeWall(mover, env, ux, uz) ?? ropeWall(mover, env, mover.velocity[0], mover.velocity[2]);
+  if (wall && wall.distance <= T.halfWidth + T.grappleWallClearance + 0.3) {
+    const ledge = ledgeAbove(env, mover, wall, grapple.anchor[1] - T.grappleLedgeReach, grapple.anchor[1] + T.grappleLedgeReach);
+    if (ledge !== null && ledge - mover.position[1] <= T.mantleMaxHeight && startMantle(mover, env, [wall.x, 0, wall.z], wall.distance, ledge, report)) {
+      endGrapple(mover);
+      report.grappleBroke = true;
+      return;
+    }
+    if (attach[1] >= grapple.anchor[1] - 0.25) {
+      // Level with an anchor that has no ledge above it: let go and drop clear of the wall.
+      endGrapple(mover);
+      report.grappleBroke = true;
+      holdClearance(mover, wall);
+      return;
+    }
+    ux = 0;
+    uz = 0;
+    uy = 1;
+  }
   grapple.ropeLength = Math.max(T.grappleMinRope, Math.min(grapple.ropeLength, distance) - T.grappleReelSpeed * dt);
   const closing = mover.velocity[0] * ux + mover.velocity[1] * uy + mover.velocity[2] * uz;
   const pull = closing < T.grappleMaxPullSpeed ? Math.min(T.grapplePullAccel * dt, T.grappleMaxPullSpeed - closing) : 0;
@@ -1100,6 +1140,103 @@ function applyRope(mover: ApexMover, wishUnit: Vec3, env: MovementEnvironment, d
     mover.velocity[1] += uy * correction;
     mover.velocity[2] += uz * correction;
   }
+  if (wall) holdClearance(mover, wall);
+}
+
+interface RopeWall {
+  /** Unit horizontal direction toward the wall. */
+  x: number;
+  z: number;
+  /** Horizontal distance from the body centre to the wall face (m). */
+  distance: number;
+}
+
+/**
+ * The wall a rope is dragging the body into: solid along the rope's horizontal direction, anywhere
+ * from knee height to the top of the body, within half a body width plus `grappleWallClearance` plus the distance the
+ * body needs to stop from its current approach speed.
+ */
+function ropeWall(mover: ApexMover, env: MovementEnvironment, ux: number, uz: number): RopeWall | null {
+  const level = Math.hypot(ux, uz);
+  if (level < 0.2) return null;
+  const x = ux / level,
+    z = uz / level;
+  const approach = Math.max(0, mover.velocity[0] * x + mover.velocity[2] * z);
+  const reach = T.halfWidth + T.grappleWallClearance + Math.min(4, (approach * approach) / (2 * T.grappleWallBrake) + approach / 60);
+  const [px, py, pz] = mover.position;
+  const top = bodyHeight(mover);
+  for (let d = 0.1; d <= reach + 1e-9; d += 0.1) {
+    for (let h = 0.3; h < top; h += VOXEL_SIZE_M) {
+      if (env.isSolidVoxel(indexX(px + x * d), indexY(py + h), indexZ(pz + z * d))) return { x, z, distance: d };
+    }
+  }
+  return null;
+}
+
+/**
+ * Keep the body from closing on the wall: approach no faster than it can still stop at the
+ * clearance gap, and a gentle push out if already too near.
+ */
+function holdClearance(mover: ApexMover, wall: RopeWall) {
+  const into = mover.velocity[0] * wall.x + mover.velocity[2] * wall.z;
+  const gap = Math.max(0, wall.distance - T.halfWidth - T.grappleWallClearance);
+  const allowed = Math.sqrt(2 * T.grappleWallBrake * gap);
+  if (into > allowed) {
+    mover.velocity[0] -= wall.x * (into - allowed);
+    mover.velocity[2] -= wall.z * (into - allowed);
+  }
+  const short = T.halfWidth + T.grappleWallClearance * 0.6 - wall.distance;
+  if (short > 0) {
+    mover.velocity[0] -= wall.x * short * 8;
+    mover.velocity[2] -= wall.z * short * 8;
+  }
+}
+
+/**
+ * Top of the wall face at `wall` between `minY` and `maxY`: the lowest solid top with crouching
+ * headroom above it and room to stand just past the face. Null if none.
+ */
+function ledgeAbove(env: MovementEnvironment, mover: ApexMover, wall: RopeWall, minY: number, maxY: number): number | null {
+  const ix = indexX(mover.position[0] + wall.x * (wall.distance + 0.1)),
+    iz = indexZ(mover.position[2] + wall.z * (wall.distance + 0.1));
+  const headroom = Math.ceil(T.crouchHeight / VOXEL_SIZE_M);
+  let sawSolid = false;
+  for (let iy = indexY(mover.position[1] + 0.3); MIN_Y + iy * VOXEL_SIZE_M <= maxY; iy++) {
+    if (env.isSolidVoxel(ix, iy, iz)) {
+      sawSolid = true;
+      continue;
+    }
+    if (!sawSolid) continue;
+    let open = true;
+    for (let k = 1; k < headroom && open; k++) open = !env.isSolidVoxel(ix, iy + k, iz);
+    const top = MIN_Y + iy * VOXEL_SIZE_M;
+    const standX = mover.position[0] + wall.x * (wall.distance + 0.45),
+      standZ = mover.position[2] + wall.z * (wall.distance + 0.45);
+    if (open && top >= minY && !overlapsAt(env, mover, standX, top + 0.01, standZ, T.crouchHeight)) return top;
+    sawSolid = false;
+  }
+  return null;
+}
+
+/** Begin a mantle onto `ledge`, over a wall `distance` ahead along `forward`. False if the top is blocked. */
+function startMantle(mover: ApexMover, env: MovementEnvironment, forward: Vec3, distance: number, ledge: number, report: MovementReport) {
+  const rise = ledge - mover.position[1];
+  if (rise < 0) return false;
+  const targetX = mover.position[0] + forward[0] * (distance + 0.45),
+    targetZ = mover.position[2] + forward[2] * (distance + 0.45);
+  if (overlapsAt(env, mover, targetX, ledge + 0.01, targetZ, T.crouchHeight)) return false;
+  mover.mantleActive = true;
+  mover.mantleTimer = 0;
+  mover.mantleDuration = T.mantleDurationSec * (0.6 + 0.4 * Math.min(1, rise / T.mantleMaxHeight));
+  mover.mantleFrom = copyVec3(mover.position);
+  mover.mantleTo = [targetX, ledge + 0.01, targetZ];
+  mover.mantleForward = forward;
+  mover.mantleEntrySpeed = Math.hypot(mover.velocity[0], mover.velocity[2]);
+  mover.velocity = [0, 0, 0];
+  mover.wallrunActive = false;
+  mover.stats.mantles++;
+  report.mantleStarted = true;
+  return true;
 }
 
 interface BlockInfo {
@@ -1155,9 +1292,10 @@ function sweepHorizontal(mover: ApexMover, env: MovementEnvironment, axis: 0 | 2
     const previous = mover.position[axis];
     mover.position[axis] = previous + step * sign;
     const [x, y, z] = mover.position;
-    // Terrain walls (seawall, crater rims) block when taller than a step.
+    // Terrain walls (seawall, crater rims) block when taller than a step, or when stepping up onto
+    // them would put the head into an overhang (out of a crater dug under a low balcony).
     const ground = env.groundHeightAt(x, z);
-    const terrainWall = ground - y > T.stepHeight + 0.1;
+    const terrainWall = ground - y > T.stepHeight + 0.1 || (ground > y + EPS && overlapsAt(env, mover, x, ground, z));
     if (terrainWall) {
       mover.position[axis] = previous;
       return { blocked: true, terrain: true };

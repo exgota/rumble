@@ -122,6 +122,8 @@ ${FRAME_STRUCT.split('@group(1)')[0]}
 @group(0) @binding(7) var sunSampler: sampler_comparison;
 @group(0) @binding(8) var previousVolume: texture_3d<f32>;
 
+const DUST_TAU_LIMIT = 1.15;
+
 fn sunVisibility(p: vec3<f32>) -> f32 {
   let c = frame.sunViewProj * vec4<f32>(p, 1.0);
   if (any(abs(c.xy) > vec2<f32>(1.0))) { return 1.0; }
@@ -151,6 +153,7 @@ fn integrate(@builtin(global_invocation_id) id: vec3<u32>) {
   var accumulated = vec3<f32>(0.0);
   var trans = 1.0;
   var last = 0.0;
+  var dustDepth = 0.0;
   textureStore(volume, vec3<u32>(id.xy, 0u), vec4<f32>(0.0, 0.0, 0.0, 1.0));
   for (var i = 1u; i < dims.z; i++) {
     let distanceM = 2.0 * (exp2(f32(i) * 7.0 / f32(dims.z - 1u)) - 1.0);
@@ -167,9 +170,13 @@ fn integrate(@builtin(global_invocation_id) id: vec3<u32>) {
       let r = length(a.xyz - p) / a.w;
       dust += max(0.0, 1.0 - r * r) * -b.z * 1.65 / a.w;
     }
-    let sigma = density + dust;
+    // Cold dust thins near the lens and its total optical depth is capped, so
+    // a camera standing in a collapse haze still reads the room around it.
+    let dustTau = min(dust * smoothstep(0.3, 2.8, distanceM) * (distanceM - last), max(0.0, DUST_TAU_LIMIT - dustDepth));
+    dustDepth += dustTau;
+    let sigma = density + dustTau / max(1e-4, distanceM - last);
     let stepT = exp(-sigma * (distanceM - last));
-    let source = mix(ambient + shaft * lit, frame.ambient.rgb * 0.26 + shaft * lit * 3.2, dust / max(1e-6, sigma));
+    let source = mix(ambient + shaft * lit, frame.ambient.rgb * 0.26 + shaft * lit * 3.2, (sigma - density) / max(1e-6, sigma));
     accumulated += trans * (1.0 - stepT) * source;
     trans *= stepT;
     let boundary = frame.camPos.xyz + direction * distanceM;
