@@ -1005,9 +1005,9 @@ async function playBotMatch(seed, skill, replay) {
   const bot = sim.bots.get(RIVAL);
   const recorded = [];
   const hashes = [];
-  const stats = { fired: 0, grapples: 0, slides: 0, charges: 0, kos: 0, travelM: 0, lowest: bot.difficulty, highest: bot.difficulty, largestStep: 0, evadeTicks: 0 };
+  const stats = { fired: 0, grapples: 0, slides: 0, charges: 0, kos: 0, travelM: 0, lowest: bot.adapt, highest: bot.adapt, largestStep: 0, evadeTicks: 0 };
   let previous = [...moverOf(sim, RIVAL).position];
-  let difficulty = bot.difficulty;
+  let adapt = bot.adapt;
   const limit = replay ? replay.length : 14000;
   for (let index = 0; index < limit && sim.match.phase !== 'match_end'; index++) {
     const command = replay ? replay[index] : scriptedHuman(sim, skill, index);
@@ -1025,14 +1025,14 @@ async function playBotMatch(seed, skill, replay) {
     if (moved < 2) stats.travelM += moved;
     previous = [...position];
     if (bot.intent === 'evade') stats.evadeTicks++;
-    stats.largestStep = Math.max(stats.largestStep, Math.abs(bot.difficulty - difficulty));
-    difficulty = bot.difficulty;
-    stats.lowest = Math.min(stats.lowest, difficulty);
-    stats.highest = Math.max(stats.highest, difficulty);
+    stats.largestStep = Math.max(stats.largestStep, Math.abs(bot.adapt - adapt));
+    adapt = bot.adapt;
+    stats.lowest = Math.min(stats.lowest, adapt);
+    stats.highest = Math.max(stats.highest, adapt);
     if (sim.tick % 300 === 0) hashes.push(sim.stateHash());
   }
   hashes.push(sim.stateHash());
-  const outcome = { recorded, hashes, stats, difficulty, scores: [...sim.match.scores], phase: sim.match.phase, ticks: sim.tick };
+  const outcome = { recorded, hashes, stats, adapt, scores: [...sim.match.scores], phase: sim.match.phase, ticks: sim.tick };
   retire(sim);
   return outcome;
 }
@@ -1042,14 +1042,14 @@ async function checkBot(seed) {
   for (const skill of ['passive', 'sharp']) {
     const live = await playBotMatch(seed, skill);
     const replay = await playBotMatch(seed, skill, live.recorded);
-    const identical = live.hashes.length === replay.hashes.length && live.hashes.every((hash, index) => hash === replay.hashes[index]) && live.difficulty === replay.difficulty;
+    const identical = live.hashes.length === replay.hashes.length && live.hashes.every((hash, index) => hash === replay.hashes[index]) && live.adapt === replay.adapt;
     runs[skill] = { ...live, identical };
   }
   const { passive, sharp } = runs;
   const summary = (outcome) => ({
     score: outcome.scores.join('-'),
     seconds: round(outcome.ticks / 60, 1),
-    difficulty: round(outcome.difficulty, 3),
+    adapt: round(outcome.adapt, 3),
     lowest: round(outcome.stats.lowest, 3),
     highest: round(outcome.stats.highest, 3),
     botShots: outcome.stats.fired,
@@ -1066,30 +1066,41 @@ async function checkBot(seed) {
     {
       botCanWin: passive.phase === 'match_end' && passive.scores[1] === 5,
       skilledPlayerCanWin: sharp.phase === 'match_end' && sharp.scores[0] === 5,
-      easesOff: passive.difficulty < BOT_TUNING.initialDifficulty - 0.15,
-      stepsUp: sharp.stats.highest > BOT_TUNING.initialDifficulty + 0.15,
+      // The adaptive layer is bounded to ±adaptLimit inside the tier (B11): it still moves both ways.
+      easesOff: passive.adapt < -BOT_TUNING.adaptLimit / 2,
+      stepsUp: sharp.stats.highest > BOT_TUNING.adaptLimit / 2,
       smooth: passive.stats.largestStep <= BOT_TUNING.maxStepPerWindow + 1e-9 && sharp.stats.largestStep <= BOT_TUNING.maxStepPerWindow + 1e-9,
       fights: passive.stats.fired + sharp.stats.fired > 0,
-      moves: passive.stats.travelM > 60 && passive.stats.grapples + sharp.stats.grapples > 0 && passive.stats.slides + sharp.stats.slides > 0,
+      // Grapples are route-graph moves now (spec B8 retires grapples at random surfaces), and the
+      // default LEVEL 2 bot takes no high ground, so grapple use is proven by the Level 3-4 soak in
+      // qa/verify_v85_bots.mjs and only reported here.
+      moves: passive.stats.travelM > 60 && passive.stats.slides + sharp.stats.slides > 0,
       deterministic: passive.identical && sharp.identical,
     },
     { passive: summary(passive), sharp: summary(sharp) }
   );
 }
 
+const DODGE_VOLLEYS = 40;
+
 async function checkBotTactics(seed) {
-  // A target hiding behind a house: the bot shoots or breaches the cover.
+  // A target hiding in a house: the bot shoots or breaches the cover. The bot only knows what it
+  // has seen (fair information), so the target peeks out into view for 0.6 s every 6 s.
   let sim = await V4Simulation.create({ seed, mode: '1v1', autoBegin: true });
   goLive(sim);
-  sim.placePlayer(PLAYER, onStreet(-16, 48), 0);
+  sim.placePlayer(PLAYER, onStreet(-11, 48), 0);
   sim.placePlayer(RIVAL, onStreet(-6, 34), 0);
   const bot = sim.bots.get(RIVAL);
   let sieged = false,
     breaches = 0,
     chargesThrown = 0,
     chargesDetonated = 0;
-  for (let i = 0; i < 1200; i++) {
-    sim.players[PLAYER].hp = 100;
+  for (let i = 0; i < 1800; i++) {
+    // An unkillable dummy: one full-damage rocket (140) would otherwise end the hiding.
+    sim.players[PLAYER].hp = 1000;
+    sim.players[PLAYER].shield = sim.players[PLAYER].maxShield;
+    if (i % 360 === 36) sim.placePlayer(PLAYER, onStreet(-16, 48), 0);
+    if (i % 360 === 0 && i > 0) sim.placePlayer(PLAYER, onStreet(-11, 48), 0);
     sim.step([]);
     sieged ||= bot.intent === 'siege';
     for (const event of sim.drainEvents()) {
@@ -1102,14 +1113,16 @@ async function checkBotTactics(seed) {
   const carved = sim.field.voxelsRemoved;
   retire(sim);
 
-  // Rockets from the player: the bot gets out of the way of some of them.
+  // Rockets from the player: the bot gets out of the way of some of them. The default bot
+  // (LEVEL 2) dodges only shells it has watched for its reaction time, at a 35% rate (spec B7),
+  // so the sample is 40 volleys and the bar is one in eight.
   sim = await V4Simulation.create({ seed, mode: '1v1', autoBegin: true });
   goLive(sim);
   sim.placePlayer(PLAYER, onStreet(0, 60), 0);
   sim.placePlayer(RIVAL, onStreet(0, 30), Math.PI);
   const dodger = sim.bots.get(RIVAL);
   let evasions = 0;
-  for (let volley = 0; volley < 10; volley++) {
+  for (let volley = 0; volley < DODGE_VOLLEYS; volley++) {
     sim.players[RIVAL].hp = 100;
     sim.players[PLAYER].hp = 100;
     const from = [0, sim.players[RIVAL].mover.position[1] + 14, sim.players[RIVAL].mover.position[2] + 14];
@@ -1125,7 +1138,7 @@ async function checkBotTactics(seed) {
   }
   retire(sim);
 
-  check(seed, 'bot_tactics', 'blasts cover with rockets and charges when the target hides, and dodges incoming rockets', { siege: sieged && breaches > 0 && carved > 0, charges: chargesThrown > 0 && chargesDetonated > 0, dodge: evasions >= 3 }, { coverBlasts: breaches, chargesThrown, chargesDetonated, voxelsRemoved: carved, rocketsDodgedOf10: evasions });
+  check(seed, 'bot_tactics', 'blasts cover with rockets and charges when the target hides, and dodges incoming rockets', { siege: sieged && breaches > 0 && carved > 0, charges: chargesThrown > 0 && chargesDetonated > 0, dodge: evasions >= DODGE_VOLLEYS / 8 }, { coverBlasts: breaches, chargesThrown, chargesDetonated, voxelsRemoved: carved, rocketsDodged: evasions, volleys: DODGE_VOLLEYS });
 }
 
 // ------------------------------------------------------------------ main

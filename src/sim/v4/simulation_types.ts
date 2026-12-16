@@ -198,7 +198,7 @@ export interface V4PlayerRuntime {
   comboTotal: number;
   comboTick: number;
   koEvent: V4KoEvent | null;
-  /** Shots and hits this match, for the bot's difficulty adjustment. */
+  /** Shots and hits this match, for the bot's in-match adaptation. */
   shotsFired: number;
   shotsHit: number;
   stats: { kos: number; deaths: number; damageDealt: number; voxelsDestroyed: number };
@@ -280,7 +280,9 @@ export type CombatEvent =
   | { kind: 'movement'; player: number; action: 'jump' | 'slide' | 'slide_hop' | 'wallrun' | 'wall_kick' | 'wall_jump' | 'mantle' | 'superglide' | 'lurch' | 'grapple_latch' | 'grapple_release' | 'land'; speed: number; tick: number }
   | { kind: 'phase_change'; phase: V4MatchPhase; previous: V4MatchPhase; tick: number }
   | { kind: 'match_end'; winnerTeam: number; scores: [number, number]; tick: number }
-  | { kind: 'map_reset'; tick: number };
+  | { kind: 'map_reset'; tick: number }
+  /** A bot announces a decision (readable intent). Cosmetic: drained like the rest, never hashed. */
+  | { kind: 'bot_bark'; player: number; bark: 'shield_down' | 'flanking' | 'reloading' | 'grabbing_canister' | 'lost_you' | 'breaching'; position: Vec3; tick: number };
 
 export type V4SimEvent = FractureEvent | TrafficEvent | CombatEvent;
 

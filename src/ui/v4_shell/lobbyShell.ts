@@ -1,4 +1,5 @@
 import wordmark from './wordmark.svg?raw';
+import { DEFAULT_BOT_TIER, botSeatLabel } from '../../sim/v4/bot_policy';
 import './lobbyShell.css';
 
 export type Mode = '1V1' | '2V2' | 'SOLO';
@@ -111,7 +112,8 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
     closeTools();
     if (quickStart) {
       events.onCancel();
-      notice.textContent = 'OPPONENT READY · BOT MATCH';
+      // Bots are always labelled with their tier (`LEVEL 2 · BOT`), never passed off as players.
+      notice.textContent = `OPPONENT READY · ${botSeatLabel(DEFAULT_BOT_TIER)} MATCH`;
       notice.hidden = false;
       noticeTimer = window.setTimeout(() => notice.hidden = true, 2800);
     }
