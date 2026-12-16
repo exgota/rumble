@@ -232,12 +232,109 @@ lot('fish', 128, 148, 154, 158, 2, 4.2);
 lot('sail', 128, 162, 146, 174, 1);
 lot('bell', 82, 74, 110, 102, 2, 5.2, 27.6);
 
+export type FaceSide = 'north' | 'south' | 'east' | 'west';
+export interface CommercialLot {
+  id: number;
+  purpose: string;
+  x: number;
+  z: number;
+  east: number;
+  south: number;
+  base: number;
+  floors: number;
+}
+
+export const FACE_SIDES: readonly FaceSide[] = ['south', 'north', 'east', 'west'];
+
+/** Window bays of one lot face in metres from the lot corner on the street viewer's left. */
+export interface FaceLayout {
+  side: FaceSide;
+  /** Corner to corner along the face. */
+  length: number;
+  bays: Array<{ centre: number; half: number }>;
+  /** Bay holding the street door at ground level. */
+  entry: number;
+}
+
+/** South end of a commercial lot's stair landing, metres from its north line. */
+const STAIR_END_M = 7.6;
+
+/**
+ * Bays of a face, laid out in the face's own frame so the shell behind it and a template shared by
+ * the opposite face (turned half a turn) agree cell for cell.
+ */
+export function faceLayout(lot: CommercialLot, side: FaceSide): FaceLayout {
+  const length = side === 'north' || side === 'south' ? lot.east - lot.x : lot.south - lot.z;
+  const count = Math.max(2, Math.floor(length / 3));
+  const bays = Array.from({ length: count }, (_, i) => ({
+    centre: snap(((i + 0.5) * length) / count),
+    half: snap(length / count / 2 - 0.6),
+  }));
+  let entry = Math.floor(count / 2);
+  // A deep lot's stair climbs along its west wall from 1.8 m to 7.6 m: the west door opens past it.
+  // Without a fire escape over the east alley, the east door takes the same bay counted from its own
+  // corner, so the two side faces stay one template turned half a turn.
+  const fireEscape = lot.purpose === 'shop' && lot.floors > 1;
+  const turned = side === 'west' || (side === 'east' && !fireEscape);
+  if (turned && lot.south - lot.z >= 10 && bays[entry].centre - 1.2 < STAIR_END_M) {
+    const clear = bays.findIndex(({ centre }) => centre - 1.2 >= STAIR_END_M);
+    entry = clear >= 0 ? clear : count - 1;
+  }
+  return { side, length, bays, entry };
+}
+
+/** Survey coordinate along the face axis of face-frame distance `u`. */
+export function alongFace(lot: CommercialLot, side: FaceSide, u: number): number {
+  switch (side) {
+    case 'south':
+      return lot.x + u;
+    case 'north':
+      return lot.east - u;
+    case 'east':
+      return lot.south - u;
+    default:
+      return lot.z + u;
+  }
+}
+
+// Cut or raise each approach on the street lattice. Both the grade exclusions and movement
+// sample these same treads. On a steep cross street, continue until both jambs meet grade.
+const approaches = new Map<number, number>();
+const approachKey = (x: number, z: number) => Math.floor(z * 5) * 1024 + Math.floor(x * 5);
+export const approachHeight = (x: number, z: number) => approaches.get(approachKey(x, z));
+for (const lot of parcels) {
+  if (!['bakery', 'gallery', 'shop'].includes(lot.purpose)) continue;
+  for (const side of FACE_SIDES) {
+    const layout = faceLayout(lot, side);
+    const at = alongFace(lot, side, layout.bays[layout.entry].centre);
+    const parallel = side === 'east' || side === 'west';
+    const edge = side === 'west' ? lot.x : side === 'east' ? lot.east : side === 'south' ? lot.south : lot.z;
+    const sign = side === 'west' || side === 'north' ? -1 : 1;
+    for (let row = 0; row < 18; row++) {
+      const outward = edge + sign * (row + 0.5) / 5;
+      const rise = Math.max(0, row - 1) * 0.2;
+      let joined = true;
+      for (let column = -7; column < 7; column++) {
+        const along = at + (column + 0.5) / 5;
+        const x = parallel ? outward : along, z = parallel ? along : outward;
+        const grade = snap(street(x));
+        const top = snap(Math.max(lot.base - rise, Math.min(lot.base + rise, grade)));
+        if (top !== grade) joined = false;
+        approaches.set(approachKey(x, z), top);
+      }
+      if (joined) break;
+    }
+  }
+}
+
 // Retain a level floor on the uphill side of a cut, leaving a stepped plinth downhill.
 const cuts = Array.from({ length: 896 }, (_, row) => {
   const z = (row + 0.5) / 5;
   return parcels.filter((lot) => z >= lot.z && z < lot.south);
 });
 export function surfaceElevation(x: number, z: number) {
+  const approach = approachHeight(x, z);
+  if (approach !== undefined) return approach;
   const grade = substrate(x, z);
   const lot = cuts[Math.floor(z * 5)]?.find((lot) => x >= lot.x && x < lot.east);
   return lot ? Math.min(lot.base, grade) : grade;

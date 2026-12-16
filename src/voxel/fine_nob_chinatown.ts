@@ -42,7 +42,7 @@ import {
   coral,
   smoked,
 } from './city_construction';
-import { point, street } from './city_survey';
+import { point, street, FACE_SIDES, alongFace, faceLayout, type FaceSide, type CommercialLot } from './city_survey';
 import { pedimentRiseCells } from './fine_facades';
 import { VOXEL_MATERIAL_MASK } from './materials';
 import { hash3 } from './noise';
@@ -225,7 +225,7 @@ export function placeFine(
   });
 }
 
-export type FaceSide = 'north' | 'south' | 'east' | 'west';
+
 
 /**
  * Placement of a facade template on one lot face. `edge` is the lot line of that face, `start` the
@@ -1156,71 +1156,6 @@ function paperLantern(set: (x: number, y: number, z: number, m: number) => void,
 // ---------------------------------------------------------------------------- commercial facades
 
 /** Lot data a commercial facade needs. */
-export interface CommercialLot {
-  id: number;
-  purpose: string;
-  x: number;
-  z: number;
-  east: number;
-  south: number;
-  base: number;
-  floors: number;
-}
-
-export const FACE_SIDES: readonly FaceSide[] = ['south', 'north', 'east', 'west'];
-
-/** Window bays of one lot face in metres from the lot corner on the street viewer's left. */
-export interface FaceLayout {
-  side: FaceSide;
-  /** Corner to corner along the face. */
-  length: number;
-  bays: Array<{ centre: number; half: number }>;
-  /** Bay holding the street door at ground level. */
-  entry: number;
-}
-
-const snapMetres = (metres: number) => Math.round(metres * 5) / 5;
-/** South end of a commercial lot's stair landing, metres from its north line. */
-const STAIR_END_M = 7.6;
-
-/**
- * Bays of a face, laid out in the face's own frame so the shell behind it and a template shared by
- * the opposite face (turned half a turn) agree cell for cell.
- */
-export function faceLayout(lot: CommercialLot, side: FaceSide): FaceLayout {
-  const length = side === 'north' || side === 'south' ? lot.east - lot.x : lot.south - lot.z;
-  const count = Math.max(2, Math.floor(length / 3));
-  const bays = Array.from({ length: count }, (_, i) => ({
-    centre: snapMetres(((i + 0.5) * length) / count),
-    half: snapMetres(length / count / 2 - 0.6),
-  }));
-  let entry = Math.floor(count / 2);
-  // A deep lot's stair climbs along its west wall from 1.8 m to 7.6 m: the west door opens past it.
-  // Without a fire escape over the east alley, the east door takes the same bay counted from its own
-  // corner, so the two side faces stay one template turned half a turn.
-  const fireEscape = lot.purpose === 'shop' && lot.floors > 1;
-  const turned = side === 'west' || (side === 'east' && !fireEscape);
-  if (turned && lot.south - lot.z >= 10 && bays[entry].centre - 1.2 < STAIR_END_M) {
-    const clear = bays.findIndex(({ centre }) => centre - 1.2 >= STAIR_END_M);
-    entry = clear >= 0 ? clear : count - 1;
-  }
-  return { side, length, bays, entry };
-}
-
-/** Survey coordinate along the face axis of face-frame distance `u`. */
-export function alongFace(lot: CommercialLot, side: FaceSide, u: number): number {
-  switch (side) {
-    case 'south':
-      return lot.x + u;
-    case 'north':
-      return lot.east - u;
-    case 'east':
-      return lot.south - u;
-    default:
-      return lot.z + u;
-  }
-}
-
 /** Survey box between face-frame distances `u0..u1`, heights `y0..y1` and outward offsets `o0..o1`. */
 export function faceBox(lot: CommercialLot, side: FaceSide, u0: number, y0: number, u1: number, y1: number, o0: number, o1: number) {
   const a = alongFace(lot, side, u0), c = alongFace(lot, side, u1);

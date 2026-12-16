@@ -6,6 +6,7 @@ import { southEastSeawall } from './fine_bell_waterfront';
 import {
   CAB_ROAD_HALF_WIDTH,
   cabCircuit,
+  approachHeight,
   CREST_PAVING,
   CROSSWALKS,
   CURB_WIDTH,
@@ -102,7 +103,7 @@ export function buildExchangeStreets(b: CityBuilder) {
         if (tramRoad && track < 0.14) top = iron;
         if (tramRoad && onRail(track)) top = steel;
       } else if (track < TRAM_ROAD_HALF_WIDTH + CURB_WIDTH || lane < CAB_ROAD_HALF_WIDTH + CURB_WIDTH || crest(CURB_WIDTH)) top = stone;
-      put(y - 1, top);
+      put(y - 1, approachHeight(x, z) === undefined ? top : stone);
       // Concrete barriers with a striped cap meet the non-playable cross streets.
       if (i < 2 || k < 2 || (i >= WIDTH * 5 - 2 && z < EAST_FRONTAGE_END) ||
           (k >= DEPTH * 5 - 2 && x < SOUTH_FRONTAGE_END)) {
@@ -175,7 +176,7 @@ export function dressExchangeStreets(b: CityBuilder, seed: number) {
     [108, 18],
     [126, 15],
     [126, 46],
-    [148, 15],
+    [148, 12],
     [164, 8],
     [188, 54],
     [155, 59],

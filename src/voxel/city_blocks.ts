@@ -23,22 +23,18 @@ import {
 } from './city_construction';
 import { lounge, rug, table } from './city_furniture';
 import { ENTRY_FLIGHT_DEPTH_M, entryFlight, fineStairs, gateCourtFurniture, gateWindowLattices, industrialRoof, industrialInterior, industrialStair } from './fine_bell_waterfront';
-import { snap, street, type Parcel } from './city_survey';
+import { snap, street, type Parcel, FACE_SIDES, type FaceSide, alongFace, faceLayout } from './city_survey';
 import {
   COMMERCIAL_BULKHEAD,
   COMMERCIAL_CHIMNEY_CORE,
-  FACE_SIDES,
-  type FaceSide,
   GATE_EAVE_M,
   VICTORIAN_CHIMNEY_CORE_TOP_M,
   GATE_ROOFS,
   TANK,
-  alongFace,
   commercialFacades,
   commercialInterior,
   commercialRoof,
   faceBox,
-  faceLayout,
   gateArcade,
   gateColonnade,
   gateRoof,
@@ -126,38 +122,10 @@ function facadeShell(b: CityBuilder, lot: Parcel, wall: number) {
       layout.bays.forEach(({ centre, half }, i) => {
         if (level === 0 && i === layout.entry) {
           face(centre - 1.2, y, centre + 1.2, y + 2.8, -0.6, 0.2, air);
-          entryThreshold(b, lot, side, centre);
         } else face(centre - half, y + (shop ? 0.4 : 1), centre + half, y + 3, -0.4, -0.2, (level + i) % 3 === 0 ? warm : glass);
       });
     }
   }
-}
-
-/**
- * A level stone threshold at a shop door on a sloping street. Downhill of the floor, stone steps
- * come down to the sidewalk; uphill of it, the sidewalk is cut back to a level stone landing at the
- * floor with a kerb along its sides and a step up to the sidewalk, so no door opens onto a slope.
- */
-function entryThreshold(b: CityBuilder, lot: Parcel, side: FaceSide, centre: number) {
-  const { base } = lot;
-  const face = (u0: number, y0: number, u1: number, y1: number, o0: number, o1: number, m: number) =>
-    b.box(...faceBox(lot, side, u0, y0, u1, y1, o0, o1), m);
-  const ground = (u: number) => {
-    const along = side === 'north' || side === 'south' ? alongFace(lot, side, u) : side === 'east' ? lot.east : lot.x;
-    return snap(street(along));
-  };
-  const jambs = [ground(centre - 1.4), ground(centre + 1.4)];
-  const low = Math.min(...jambs, ground(centre)),
-    high = Math.max(...jambs);
-  for (let step = 0; step < Math.round(5 * (base - low)); step++)
-    face(centre - 1.4, base - 0.4 - step * 0.2, centre + 1.4, base - 0.2 * step, step * 0.4, step * 0.4 + 0.4, stone);
-  if (high <= base) return;
-  // The landing is a full door width plus a reveal on each side, 1.2 m deep, with a riser up to the
-  // sidewalk at its outer edge where the walk stands two courses or more above the floor.
-  face(centre - 1.6, base, centre + 1.6, high + 0.4, 0, 1.2, air);
-  face(centre - 1.6, base - 0.4, centre + 1.6, base, 0, 1.2, stone);
-  for (const u of [centre - 1.8, centre + 1.6]) if (ground(u + 0.1) > base) face(u, base - 0.4, u + 0.2, ground(u + 0.1), 0, 1.2, stone);
-  if (high - base >= 0.4) face(centre - 1.6, base, centre + 1.6, base + 0.2, 1.0, 1.2, stone);
 }
 
 /** Ground-floor door positions of a lot: survey x for north and south faces, z for east and west. */

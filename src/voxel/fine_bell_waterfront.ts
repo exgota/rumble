@@ -709,7 +709,7 @@ function tramCanopy(width: number, depth: number) {
 // The plinth projects one fine cell past a roof corner. Keep the entire footprint
 // beyond both surveyed curbs, including the tangent arcs at the ends of the stops.
 export const TRAM_CANOPIES = [
-  [89, 58, 103, 65.4],
+  [89.6, 58, 102.4, 65.4],
   [89, 110.6, 103, 118],
   [68.6, 81, 73.4, 95],
   [118.6, 81, 123.4, 95],
