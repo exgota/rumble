@@ -123,7 +123,9 @@ function openingCover(b: CityBuilder) {
       b.box(left, street(east) - 0.2, north, east, top, south, material);
       b.box(left, top - 0.2, north, east, top, south, stone);
     };
-    cover(0, 0, 2, 10, 2.6, name === 'north' ? red : name === 'west' ? slate : name === 'east' ? cream : walnut);
+    // The south cabinet ends inside the well, clear of the spiral's lower flight.
+    if (name === 'south') cover(0, 1.6, 2, 6.8, 2.6, walnut);
+    else cover(0, 0, 2, 10, 2.6, name === 'north' ? red : name === 'west' ? slate : cream);
     for (const sign of [-1, 1])
       for (const side of [-1, 1]) {
         cover(sign * 16, side * 6.2, 0.8, 3.2, 2.6, slate);

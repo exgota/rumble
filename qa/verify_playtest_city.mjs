@@ -101,6 +101,19 @@ function start([x, y, z]) {
   player.pendingKo = null;
   for (let tick = 0; tick < 18; tick++) walk(0, 0);
 }
+let visible = 0, blockedPads = 0, rays = 0;
+for (let index = 0; index < 4; index++) {
+  const [west, east] = sfCity.openingPads(index);
+  for (const pad of [...west, ...east]) if (!sim.match.encounters.hasClearance(pad.position)) blockedPads++;
+  function eyes(pads, height) {
+    return pads.flatMap(({position:[x,y,z]}) => [-0.3,0,0.3].flatMap(dx => [-0.3,0,0.3].map(dz => [x+dx,y+height+0.02,z+dz])));
+  }
+  for (const height of [1.05,1.62]) for (const from of eyes(west,height)) for (const to of eyes(east,height)) {
+    rays++;
+    if (!sim.match.encounters.blocked(from,to)) visible++;
+  }
+}
+check('05 opening cover',rays === 2592 && !visible && !blockedPads,{rays,visible,blockedPads});
 const groups = new Map();
 function route(group, name, points) {
   if (!groups.has(group)) groups.set(group, { runs: 0, failures: [] });
@@ -117,7 +130,9 @@ function route(group, name, points) {
           reached = true;
           break;
         }
-        walk(x - a, z - c);
+        // Steer against momentum before a right-angle landing turn.
+        const [vx,,vz] = player.mover.velocity;
+        walk(x - a - vx * 0.09, z - c - vz * 0.09);
       }
       if (!reached) {
         result.failures.push([name, reverse ? 'back' : 'out', position().map((v) => +v.toFixed(2)), [x, y, z]]);

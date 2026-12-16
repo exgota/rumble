@@ -318,11 +318,11 @@ function lightCourt(b: CityBuilder) {
 function sightlineScreens(b: CityBuilder) {
   const S = COURT_STAIR;
   const archiveX = 94.8,
-    archiveZ = 133.8;
+    archiveZ = 137;
   const archive = screenCladdingTemplate({
     style: 'archive',
-    sizeM: [2.4, 3.6, 10.4],
-    boxes: [[0.2, 0.2, 2.2, 10.2]],
+    sizeM: [2.4, 3.6, 7.2],
+    boxes: [[0.2, 0.2, 2.2, 7]],
     topM: 2.6,
     // The stair's solid lower flights and the well planter already wrap these cells.
     skip: (x, y, z) => {
