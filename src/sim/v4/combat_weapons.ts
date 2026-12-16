@@ -514,16 +514,23 @@ export class CombatSystem {
   }
 
   private advanceTimers(player: V4PlayerRuntime, input: V4PlayerInput) {
+    const reload = (id: V4WeaponId, ammo: V4PlayerRuntime['ammo']['primary'], ticks: number) => {
+      if (!ammo || ticks <= 0) return 0;
+      if (ticks > 1) return ticks - 1;
+      if (id !== 'rocket_launcher') ammo.current = ammo.max;
+      else {
+        ammo.current = Math.min(ammo.max, ammo.current + 1);
+        if (ammo.current < ammo.max) return ticksFor(WEAPON_TUNING.rocket.reloadShellSec);
+      }
+      return 0;
+    };
     for (const slot of SLOT_ORDER) {
       if (player.cooldownTicks[slot] > 0) player.cooldownTicks[slot]--;
-      if (player.reloadTicks[slot] > 0 && --player.reloadTicks[slot] === 0) {
-        const ammo = player.ammo[slot];
-        if (!ammo) continue;
-        if (player.loadout[slot] === 'rocket_launcher') {
-          ammo.current = Math.min(ammo.max, ammo.current + 1);
-          if (ammo.current < ammo.max) player.reloadTicks[slot] = ticksFor(WEAPON_TUNING.rocket.reloadShellSec);
-        } else ammo.current = ammo.max;
-      }
+      player.reloadTicks[slot] = reload(player.loadout[slot], player.ammo[slot], player.reloadTicks[slot]);
+    }
+    for (const [id, state] of player.holstered) {
+      if (state.cooldown > 0) state.cooldown--;
+      state.reload = reload(id, state.ammo, state.reload);
     }
     if (player.drawTicks > 0) player.drawTicks--;
     if (player.slingRecoverTicks > 0) player.slingRecoverTicks--;

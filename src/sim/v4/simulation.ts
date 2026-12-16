@@ -443,6 +443,7 @@ export class V4Simulation implements CombatHost, MatchHost {
       triggerReady: true,
       cooldownTicks: { primary: 0, secondary: 0 },
       cooldownTotalTicks: { primary: 1, secondary: 1 },
+      holstered: new Map(),
       ammo: {},
       reloadTicks: { primary: 0, secondary: 0 },
       cutter: { heatSec: 0, lockTicks: 0, contactSec: 0, lastCut: null, idle: false, rimBites: 0 },
@@ -524,6 +525,7 @@ export class V4Simulation implements CombatHost, MatchHost {
   respawnPlayer(index: number) {
     const player = this.players[index];
     this.combat.releasePlayer(index, false);
+    player.holstered.clear();
     player.alive = true;
     player.hp = player.maxHp;
     player.shield = player.maxShield;
@@ -562,10 +564,27 @@ export class V4Simulation implements CombatHost, MatchHost {
   setLoadout(playerIndex: number, loadout: PlayerLoadout) {
     if (loadout.primary === loadout.secondary) return false;
     const player = this.players[playerIndex];
+    if (this.mode === 'solo') {
+      for (const slot of SLOT_ORDER) player.holstered.set(player.loadout[slot], {
+        ammo: player.ammo[slot], cooldown: player.cooldownTicks[slot],
+        total: player.cooldownTotalTicks[slot], reload: player.reloadTicks[slot],
+      });
+    }
     player.loadout = { ...loadout };
     player.pendingPicks = [];
     this.combat.releasePlayer(playerIndex, false);
-    for (const slot of SLOT_ORDER) this.refillSlot(player, slot);
+    for (const slot of SLOT_ORDER) {
+      const saved = player.holstered.get(loadout[slot]);
+      if (!saved) this.refillSlot(player, slot);
+      else {
+        player.holstered.delete(loadout[slot]);
+        if (saved.ammo) player.ammo[slot] = saved.ammo;
+        else delete player.ammo[slot];
+        player.cooldownTicks[slot] = saved.cooldown;
+        player.cooldownTotalTicks[slot] = saved.total;
+        player.reloadTicks[slot] = saved.reload;
+      }
+    }
     return true;
   }
 
@@ -1391,6 +1410,12 @@ export class V4Simulation implements CombatHost, MatchHost {
         hasher.addInteger(player.cooldownTicks[slot]);
         hasher.addString(player.loadout[slot]);
         hasher.addInteger(player.ammo[slot]?.current ?? -1);
+      }
+      for (const [id, state] of player.holstered) {
+        hasher.addString(id);
+        hasher.addInteger(state.ammo?.current ?? -1);
+        hasher.addInteger(state.cooldown);
+        hasher.addInteger(state.reload);
       }
       for (const slot of player.c4Slots) {
         hasher.addInteger(slot.chargeId);

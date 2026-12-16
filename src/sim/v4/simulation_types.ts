@@ -161,6 +161,7 @@ export interface V4PlayerRuntime {
   triggerReady: boolean;
   cooldownTicks: Record<LoadoutSlot, number>;
   cooldownTotalTicks: Record<LoadoutSlot, number>;
+  holstered: Map<V4WeaponId, { ammo?: { current: number; max: number }; cooldown: number; total: number; reload: number }>;
   ammo: Partial<Record<LoadoutSlot, { current: number; max: number }>>;
   reloadTicks: Record<LoadoutSlot, number>;
   /**

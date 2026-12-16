@@ -276,6 +276,12 @@ const magazine = () => [player.ammo.primary.current, player.cooldownTicks.primar
 const before = magazine();
 for (let i = 0; i < 2; i++) sim.setLoadout(0, { primary: player.loadout.secondary, secondary: player.loadout.primary });
 check('07 swap', before[0] === 2 && before[1] > 0 && String(before) === String(magazine()), [before, magazine()]);
+sim.setLoadout(0, { primary: 'thermal_cutter', secondary: 'kinetic_carbine' });
+sim.step();
+sim.setLoadout(0, { primary: 'rocket_launcher', secondary: 'kinetic_carbine' });
+check('07 holstered', magazine()[0] === before[0] && magazine()[1] === before[1]-1, magazine());
+sim.respawnPlayer(0);
+check('07 respawn',magazine()[0]===3 && magazine()[1]===0,magazine());
 sim.dispose();
 const crater = await create();
 for (let shot = 1; shot <= 3; shot++) {
