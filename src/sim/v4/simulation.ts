@@ -35,7 +35,10 @@ import {
   type MovementEnvironment,
   type MovementInput,
 } from './apex_movement.ts';
-import { DuelBot } from './botAi.ts';
+import { DuelBot, type BotToyboxHooks } from './botAi.ts';
+import type { BotTierId, MacroPolicyWeights } from './bot_policy.ts';
+import { CANISTER_BLAST } from './canisters.ts';
+import { overPier } from './environment_drops.ts';
 import {
   CombatSystem,
   HITMARKER_ORDER,
@@ -124,6 +127,8 @@ export interface V4RosterEntry {
   name: string;
   team: 0 | 1;
   isBot: boolean;
+  /** Bot seats: which named tier plays it (default `LEVEL 2`). */
+  botTier?: BotTierId;
 }
 
 export interface V4SimulationOptions {
@@ -134,6 +139,8 @@ export interface V4SimulationOptions {
   autoBegin?: boolean;
   /** Bots act on their own (default true). */
   botsEnabled?: boolean;
+  /** Trained macro-policy weights for `LEVEL 4` bots (see `bot_policy.ts`). */
+  botPolicy?: MacroPolicyWeights | null;
   /** A city with authored voxels. Without one the procedural California Street slice is built. */
   city?: CityDefinition;
 }
@@ -215,6 +222,7 @@ export class V4Simulation implements CombatHost, MatchHost {
   readonly players: V4PlayerRuntime[] = [];
   readonly bots = new Map<number, DuelBot>();
   readonly botsEnabled: boolean;
+  private readonly botPolicy: MacroPolicyWeights | null;
   tick = 0;
 
   get liveTick() {
@@ -233,6 +241,23 @@ export class V4Simulation implements CombatHost, MatchHost {
       }
     }
   }
+
+  readonly toybox: BotToyboxHooks = {
+    canisters: () =>
+      [...this.combat.canisters.items.values()]
+        .filter((item) => item.live && item.holder < 0)
+        .map((item) => ({ id: item.id, position: item.position, valve: item.valve, radiusM: CANISTER_BLAST.blastRadius })),
+    ventingCabs: () =>
+      this.traffic.cabs
+        .filter((cab) => cab.thermal === 'venting')
+        .map((cab) => ({ id: cab.id, position: cab.position, fuseSec: Math.max(0, (cab.fuseTick - this.tick) / 60) })),
+    crane: () => {
+      const crane = this.combat.crane;
+      if (!crane.enabled || !crane.armed) return null;
+      const shackle = crane.shackle;
+      return { shackle, dropShadow: [shackle[0], 2.8, shackle[2]], dwelling: overPier(shackle[2]) };
+    },
+  };
   private accumulator = 0;
   private readonly latch: FrameLatch[] = [];
   private lastFrameInputs: (V4PlayerInput | undefined)[] = [];
@@ -268,6 +293,7 @@ export class V4Simulation implements CombatHost, MatchHost {
     this.seed = options.seed | 0;
     this.mode = options.mode;
     this.botsEnabled = options.botsEnabled ?? true;
+    this.botPolicy = options.botPolicy ?? null;
     const city = options.city;
     installTerrainProfile(city?.terrain);
     if (city) {
@@ -315,7 +341,7 @@ export class V4Simulation implements CombatHost, MatchHost {
     roster.forEach((entry, index) => {
       this.players.push(this.createPlayer(index, entry));
       this.latch.push(this.emptyFrameLatch());
-      if (entry.isBot) this.bots.set(index, new DuelBot(this, index));
+      if (entry.isBot) this.bots.set(index, new DuelBot(this, index, { tier: entry.botTier, policy: this.botPolicy }));
     });
     for (const player of this.players) this.placeAtSpawn(player);
     if (options.autoBegin) this.begin();
@@ -570,6 +596,26 @@ export class V4Simulation implements CombatHost, MatchHost {
       this.droppedEvents++;
     }
     this.events.push(event);
+    // Bots hear shots, blasts and hits as they happen (perception, not omniscience).
+    if (this.botsEnabled) for (const bot of this.bots.values()) bot.observe(event);
+  }
+
+  /**
+   * Hand a seat to a bot of `tier`, or back to a human with null (online backfill and seat
+   * takeover). The player keeps its body, score and stats.
+   */
+  setSeatBot(index: number, tier: BotTierId | null) {
+    const player = this.players[index];
+    if (!player) return;
+    if (tier === null) {
+      this.bots.delete(index);
+      player.isBot = false;
+      return;
+    }
+    const existing = this.bots.get(index);
+    if (existing) existing.setTier(tier);
+    else this.bots.set(index, new DuelBot(this, index, { tier, policy: this.botPolicy }));
+    player.isBot = true;
   }
 
   drainEvents(): V4SimEvent[] {
