@@ -58,7 +58,7 @@ def acquire_slot(slots: int, label: str) -> tuple[int, Path]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--slots", type=int, default=3, help="Max concurrent jobs (default: 3)")
+    parser.add_argument("--slots", type=int, default=1, help="Max concurrent jobs (default: 1)")
     parser.add_argument("--status", action="store_true", help="Print slot status and exit")
     parser.add_argument("command", nargs=argparse.REMAINDER, help="Command to run (prefix with -- if flags conflict)")
     args = parser.parse_args()
