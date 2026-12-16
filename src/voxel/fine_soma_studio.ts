@@ -1514,3 +1514,82 @@ export function serviceTunnelTemplate(): VoxelVolume {
   }
   return c.volume;
 }
+
+// ------------------------------------------------------------------------------------- roof terrace
+
+/**
+ * The ridge rooflight over the light court (16.4 x 16.4 m at 87.8, 130.8 survey, base on the roof
+ * slab): a steel curb on the slab, a glazed ring that rises 1 m to a coaming round the open middle,
+ * glazing bars every 0.53 m with purlins between, and a guard rail on the coaming. Frame: x east,
+ * y up from the roof, z south, from the north-west corner of the curb.
+ */
+export function studioRooflightTemplate(): VoxelVolume {
+  const side = cells(16.4);
+  const c = new FineCanvas(side, cells(2.6), side);
+  const curb = cells(0.2),
+    ring = cells(3.2) + curb,
+    rise = cells(1.0);
+  for (let z = 0; z < side; z++)
+    for (let x = 0; x < side; x++) {
+      const edge = Math.min(x, z, side - 1 - x, side - 1 - z);
+      if (edge >= ring) continue;
+      if (edge < curb) {
+        c.fill(x, 0, z, x + 1, cells(0.3333), z + 1, edge === 0 ? BLACK_STEEL : ALUMINIUM);
+        continue;
+      }
+      const along = edge === Math.min(x, side - 1 - x) ? z : x;
+      const height = cells(0.3333) + Math.round(((edge - curb) * rise) / (ring - curb));
+      const bar = along % 8 === 0;
+      const purlin = (edge - curb) % 16 === 0;
+      const coaming = edge >= ring - 3;
+      if (coaming) {
+        c.fill(x, height - 2, z, x + 1, height + 2, z + 1, ALUMINIUM);
+        // Guard rail on the coaming: posts every 1.2 m, a mid rail and a top rail at 1 m.
+        if (edge === ring - 2) {
+          const post = along % 18 < 2;
+          for (let y = height + 2; y < height + 2 + cells(1.0); y++) {
+            const top = y >= height + cells(1.0);
+            const mid = y === height + 2 + cells(0.5);
+            if (post || top || mid) c.put(x, y, z, top ? STAINLESS : BLACK_STEEL);
+          }
+        }
+      } else c.fill(x, height - 1, z, x + 1, height + 1, z + 1, bar || purlin ? BLACK_STEEL : (Math.floor(along / 8) + Math.floor((edge - curb) / 16)) % 3 ? GLASS : AMBER_GLASS);
+    }
+  return c.volume;
+}
+
+/**
+ * Planted beds of the studio roof terrace in one volume, so the whole terrace is one renderer row.
+ * Each bed is [x, z, width, depth] in metres from the volume's north-west corner; the volume spans
+ * widthM x depthM. A bed has a concrete lip, a plaster kerb, walnut soil and mounded leaves with a
+ * few flowers.
+ */
+export function studioTerracePlantingTemplate(widthM: number, depthM: number, beds: readonly (readonly [number, number, number, number])[], seed: number): VoxelVolume {
+  const c = new FineCanvas(cells(widthM), cells(0.8), cells(depthM));
+  for (const [bx, bz, bw, bd] of beds) {
+    const ox = cells(bx),
+      oz = cells(bz),
+      bedX = cells(bw),
+      bedZ = cells(bd);
+    for (let z = 0; z < bedZ; z++)
+      for (let x = 0; x < bedX; x++) {
+        const gx = ox + x,
+          gz = oz + z;
+        const rim = Math.min(x, z, bedX - 1 - x, bedZ - 1 - z);
+        if (rim < 2) {
+          c.put(gx, 0, gz, rim === 0 ? CONCRETE : WHITE_PLASTER);
+          continue;
+        }
+        c.put(gx, 0, gz, WALNUT);
+        const clump = hash3(Math.floor(gx / 5), Math.floor(gz / 5), seed, 41);
+        const n = hash3(gx, gz, seed, 42);
+        const mound = Math.max(0, Math.min(rim - 1, 4)) + Math.round(clump * 5 + n * 2);
+        for (let y = 1; y <= Math.min(mound, c.sy - 1); y++) {
+          const top = y === Math.min(mound, c.sy - 1);
+          const flower = top && hash3(gx, gz, seed, 43) < 0.06;
+          c.put(gx, y, gz, flower ? (clump < 0.5 ? ORANGE : CREAM) : (y + Math.floor(clump * 4)) % 3 ? LEAF : DEEP_LEAF);
+        }
+      }
+  }
+  return c.volume;
+}

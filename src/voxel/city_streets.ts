@@ -2,6 +2,7 @@ import { VoxelMat } from '../shared/v4_protocol';
 import { CityBuilder, concrete, cream, glass, iron, oak, red, slate, steel, stone, trim, walnut } from './city_construction';
 import { CityContext } from './city_grid';
 import { hydrant, planter, tree } from './city_furniture';
+import { southEastSeawall } from './fine_bell_waterfront';
 import {
   CAB_ROAD_HALF_WIDTH,
   cabCircuit,
@@ -222,4 +223,5 @@ export function dressExchangeStreets(b: CityBuilder, seed: number) {
       planter(b, x + i, base, z, 2, 1.4);
     }
   }
+  southEastSeawall(b);
 }

@@ -13,9 +13,10 @@
  * cells are anchored and fall away when that structure breaks.
  */
 import { VoxelMat } from '../shared/v4_protocol';
-import type { ArchitecturalDetail, ArchitecturalKind, QuarterTurns } from './architectural_detail';
+import { yieldFilledCells, type ArchitecturalDetail, type ArchitecturalKind, type QuarterTurns } from './architectural_detail';
 import {
   CityBuilder,
+  air,
   black,
   brass,
   brick,
@@ -27,6 +28,7 @@ import {
   light,
   mint,
   oak,
+  ochre,
   red,
   slate,
   smoked,
@@ -40,7 +42,7 @@ import {
 } from './city_construction';
 import { hash3 } from './noise';
 import { VoxelVolume } from './sculpt';
-import { point, snap, type Parcel } from './city_survey';
+import { point, snap, surfaceElevation, type Parcel } from './city_survey';
 
 const CELLS = 15;
 const CELL = 1 / CELLS;
@@ -56,6 +58,12 @@ const PIER_CULL_M = 80;
 const CRANE_CULL_M = 120;
 const CANOPY_CULL_M = 110;
 const ROOF_CULL_M = 170;
+/** Added detail is culled tighter than the base set so every pose stays inside the renderer's row budget. */
+const STAIR_CULL_M = 32;
+const STAIR_HOUSE_CULL_M = 40;
+const BELL_INTERIOR_CULL_M = 32;
+const CANNERY_FLIGHT_CULL_M = 28;
+const CRANE_ACCESS_CULL_M = 75;
 
 // ------------------------------------------------------------------------------------ templates
 
@@ -160,6 +168,39 @@ function place(b: CityBuilder, t: Template, kind: ArchitecturalKind, centre: [nu
   }
   statistics.placements++;
   statistics.placedBytes += t.volume.data.length;
+  return detail;
+}
+
+/** Place a template that no other detail places, clearing its cells that earlier details already fill. */
+function placeOwn(b: CityBuilder, t: Template, kind: ArchitecturalKind, centre: [number, number], options: Placement = {}) {
+  const details = b.world.architecturalDetails;
+  const detail = place(b, t, kind, centre, options);
+  yieldFilledCells(detail, details.slice(0, -1));
+  return detail;
+}
+
+/** Write a 20 cm box only where the world is still air, so posts and walls it meets keep their material. */
+function fillAir(b: CityBuilder, x: number, y: number, z: number, east: number, top: number, south: number, m: number) {
+  const edge = (metres: number) => Math.round(metres * 5 + 1e-7);
+  for (let k = edge(z) + 32; k < edge(south) + 32; k++)
+    for (let j = edge(y) + 20; j < edge(top) + 20; j++)
+      for (let i = edge(x); i < edge(east); i++) if (b.world.get(i, j, k) === 0) b.world.set(i, j, k, m);
+}
+
+/** Material of the 20 cm voxel holding survey metres (x, y, z). */
+const coarseAt = (b: CityBuilder, x: number, y: number, z: number) => b.world.get(Math.floor(x * 5), Math.floor(y * 5) + 20, Math.floor(z * 5) + 32);
+
+/** Copy the filled cells of world-coordinate template `from` into the empty cells of `into`, which spans it. */
+function copyInto(into: Template, from: Template) {
+  const di = Math.round((from.u0 - into.u0) * CELLS),
+    dj = Math.round((from.y0 - into.y0) * CELLS),
+    dk = Math.round((from.d0 - into.d0) * CELLS);
+  for (let k = 0; k < from.sz; k++)
+    for (let j = 0; j < from.sy; j++)
+      for (let i = 0; i < from.sx; i++) {
+        const m = from.get(i, j, k);
+        if (m && !into.get(i + di, j + dj, k + dk)) into.set(i + di, j + dj, k + dk, m);
+      }
 }
 
 /** One template per key, built on first use. */
@@ -695,6 +736,348 @@ export function bellHallDetail(b: CityBuilder) {
       turn: dx > dz ? 0 : 1, shared: true, cullDistanceM: CANOPY_CULL_M,
     });
   }
+  bellHallInterior(b);
+}
+
+// ------------------------------------------------------------------------------------ fine stairs
+
+/** Finishes of the shared dog-leg stair. */
+export type StairFinish = 'hall' | 'timber' | 'lacquer';
+const STAIR_FINISHES: Record<StairFinish, { tread: number; nosing: number; riser: number; stringer: number; baluster: number; rail: number; spine: number }> = {
+  hall: { tread: stone, nosing: brass, riser: concrete, stringer: concrete, baluster: iron, rail: brass, spine: stone },
+  timber: { tread: walnut, nosing: oak, riser: trim, stringer: walnut, baluster: iron, rail: walnut, spine: trim },
+  lacquer: { tread: walnut, nosing: brass, riser: red, stringer: red, baluster: red, rail: walnut, spine: red },
+};
+
+/** Guard sides of a stair opening on the upper floor: west (u < 0), east (u > 3.4), the start end and the far end. */
+export const STAIR_GUARD = { west: 1, east: 2, start: 4, far: 8 } as const;
+
+/**
+ * The 3.4 x 5.8 m dog-leg of `CityBuilder.stairs` at 1/15 m: two 1.6 m flights of ten 0.2 m risers
+ * either side of a solid spine, a 2 m landing on posts, closed risers and soffits, outer balustrades and
+ * an optional guard on the upper floor around the opening. Tread tops sit on 20 cm rows, so the
+ * occupancy the simulation derives from them is the same staircase the coarse builder made.
+ * `reverse` starts the climb at d = 5.8 as `CityBuilder.stairs` does; the lanes keep their sides.
+ */
+function stairTemplate(finish: StairFinish, reverse: boolean, guards: number) {
+  const f = STAIR_FINISHES[finish];
+  const t = Template.span(-0.1333, 3.5333, 0, 5.0667, -0.1333, 5.9333);
+  const topA = (d: number) => 0.2 * (Math.floor(d / 0.4) + 1);
+  const topB = (d: number) => 4.0 - 0.2 * Math.floor(d / 0.4);
+  const baluster = (along: number) => Math.floor(along * CELLS + 1e-6) % 3 === 0;
+  const balustrade = (along: number, y: number, floor: number, rail: number) => {
+    if (y < floor || y >= rail + 0.0667) return 0;
+    if (y >= rail - 0.0667) return f.rail;
+    return baluster(along) ? f.baluster : 0;
+  };
+  for (let k = 0; k < t.sz; k++) {
+    const d = reverse ? 5.8 - t.d(k) : t.d(k);
+    for (let i = 0; i < t.sx; i++) {
+      const u = t.u(i);
+      for (let j = 0; j < t.sy; j++) {
+        const y = t.y(j);
+        let m = 0;
+        const inside = u > 0 && u < 3.4 && d > 0 && d < 5.8;
+        if (inside && d < 4) {
+          const lane = u < 1.6 ? 'A' : u > 1.8 ? 'B' : 'spine';
+          if (lane === 'spine') {
+            const top = Math.max(topA(d), topB(d)) + 1.0;
+            if (y < top) m = y >= top - 0.1333 ? f.rail : f.spine;
+          } else {
+            const a = lane === 'A';
+            const top = a ? topA(d) : topB(d);
+            const step = (d * CELLS) % 6;
+            const front = a ? step < 1 : step >= 5;
+            const soffit = a ? 0.5 * d - 0.2 : 3.6 - 0.5 * d;
+            if (y < top && y >= top - 0.1333) m = front ? f.nosing : f.tread;
+            else if (front && y < top && y >= top - 0.3333) m = f.riser;
+            else if (y >= soffit && y < soffit + 0.1333 && y < top) m = f.stringer;
+            const outer = a ? u < 0.1333 : u > 3.2667;
+            const inner = a ? u > 1.5333 : u < 1.8667;
+            if (outer && y >= soffit && y < top) m = f.stringer;
+            const rail = a ? 0.5 * d + 1.1 : 5.1 - 0.5 * d;
+            if (outer && !m) m = balustrade(d, y, top, rail);
+            if (inner && !m && Math.abs(y - rail) < 0.0667) m = f.rail;
+          }
+        } else if (inside) {
+          // Landing slab, its outer balustrade and two posts at the far corners.
+          if (y >= 1.7333 && y < 2.0) m = d > 5.6667 || u < 0.1333 || u > 3.2667 ? f.stringer : f.tread;
+          const edge = d > 5.6667 || u < 0.1333 || u > 3.2667;
+          if (edge && !m) m = balustrade(d > 5.6667 ? u : d, y, 2.0, 3.0);
+          if (d > 5.6 && (u < 0.2 || u > 3.2) && y < 1.7333) m = f.stringer;
+        } else if (y >= 4.0) {
+          // Upper-floor guard around the opening, standing on the slab.
+          const west = u < 0 && guards & STAIR_GUARD.west && d > -0.1333 && d < 5.9333;
+          const east = u > 3.4 && guards & STAIR_GUARD.east && d > -0.1333 && d < 5.9333;
+          const start = d < 0 && guards & STAIR_GUARD.start && u < 1.8;
+          const far = d > 5.8 && guards & STAIR_GUARD.far;
+          if (west || east) m = y < 4.0667 ? f.stringer : balustrade(d, y, 4.0, 4.9333);
+          else if (start || far) m = y < 4.0667 ? f.stringer : balustrade(u, y, 4.0, 4.9333);
+        }
+        if (m) t.set(i, j, k, m);
+      }
+    }
+  }
+  return t;
+}
+
+/** A fine dog-leg stair at the corner (x, y, z) of `CityBuilder.stairs`: it opens the upper floor the same way. */
+export function fineStairs(b: CityBuilder, x: number, y: number, z: number, finish: StairFinish, reverse = false, guards = 0, cullDistanceM = STAIR_CULL_M) {
+  b.box(x, y + 3.4, z, x + 3.4, y + 4.01, z + 5.8, air);
+  const t = cached(`stair-${finish}-${reverse ? 1 : 0}-${guards}`, () => stairTemplate(finish, reverse, guards));
+  place(b, t, 'interior', [x, z], { elevation: y, shared: true, cullDistanceM });
+}
+
+/**
+ * A roof stair house over the 3.4 x 5.8 m opening at (x, roof, z): 6.67 cm walls on the roof slab, a
+ * flat lid with a drip edge, and a doorway over the arriving flight (lane B, u 1.8..3.4) at the start end.
+ */
+function stairHouseTemplate(wall: number, lid: number, reverse: boolean) {
+  const t = Template.span(-0.2667, 3.6667, 0, 2.8667, -0.2667, 6.0667);
+  const height = 2.5333;
+  for (let k = 0; k < t.sz; k++) {
+    const d = reverse ? 5.8 - t.d(k) : t.d(k);
+    for (let i = 0; i < t.sx; i++) {
+      const u = t.u(i);
+      const shell = u < 0 || u > 3.4 || d < 0 || d > 5.8;
+      for (let j = 0; j < t.sy; j++) {
+        const y = t.y(j);
+        let m = 0;
+        if (y >= height) m = y < height + 0.1333 ? lid : u < -0.2 || u > 3.6 || d < -0.2 || d > 6.0 ? lid : 0;
+        else if (shell) {
+          const door = d < 0 && u > 1.8 && u < 3.4 && y < 2.2;
+          if (!door) m = y < 0.1333 || (y > 2.2667 && y < 2.4) ? concrete : wall;
+          if (door && u > 1.8 && u < 3.4 && y < 0.0667) m = concrete;
+          // Door casing.
+          if (d < 0 && (Math.abs(u - 1.7667) < 0.034 || Math.abs(u - 3.4333) < 0.034) && y < 2.2667) m = trim;
+          if (d < 0 && u > 1.7333 && u < 3.4667 && y >= 2.2 && y < 2.2667) m = trim;
+        }
+        if (m) t.set(i, j, k, m);
+      }
+    }
+  }
+  return t;
+}
+
+export function fineStairHouse(b: CityBuilder, x: number, roof: number, z: number, wall: number, reverse = false) {
+  const t = cached(`stair-house-${wall}-${reverse ? 1 : 0}`, () => stairHouseTemplate(wall, tile, reverse));
+  place(b, t, 'interior', [x, z], { elevation: roof, shared: true, cullDistanceM: STAIR_HOUSE_CULL_M });
+}
+
+// ------------------------------------------------------------------------------------ Bell Hall interior
+
+/** One cell thick skin over the faces of chosen 20 cm members inside a template, styled by the member's
+ * material; `normal` is the axis (0 x, 1 y, 2 z) of the member face the skin cell covers. */
+function skinMembers(
+  b: CityBuilder,
+  t: Template,
+  chosen: (m: number, x: number, y: number, z: number) => boolean,
+  paint: (m: number, x: number, y: number, z: number, normal: number) => number
+) {
+  const offsets = [
+    [CELL, 0, 0],
+    [-CELL, 0, 0],
+    [0, CELL, 0],
+    [0, -CELL, 0],
+    [0, 0, CELL],
+    [0, 0, -CELL],
+  ];
+  for (let k = 0; k < t.sz; k++)
+    for (let j = 0; j < t.sy; j++)
+      for (let i = 0; i < t.sx; i++) {
+        const x = t.u(i),
+          y = t.y(j),
+          z = t.d(k);
+        if (coarseAt(b, x, y, z) !== 0 || t.get(i, j, k)) continue;
+        for (const [dx, dy, dz] of offsets) {
+          const m = coarseAt(b, x + dx, y + dy, z + dz);
+          if (m && chosen(m, x + dx, y + dy, z + dz)) {
+            t.set(i, j, k, paint(m, x, y, z, dx ? 0 : dy ? 1 : 2));
+            break;
+          }
+        }
+      }
+}
+
+/** Atrium bearings, collars, girders and corner posts get riveted iron and moulded brass skins, in the
+ * empty cells of `t` (which spans x 89.6..102.6, z 81.6..94.6, y 5.2..13.0). */
+function bellAtriumSkins(b: CityBuilder, t: Template) {
+  const member = (x: number, z: number) => (x >= 89.6 && x < 102.6 && z >= 81.6 && z < 94.6 && !(x > 92 && x < 100 && z > 84 && z < 92));
+  skinMembers(
+    b,
+    t,
+    (m, x, y, z) => (m === iron || m === brass) && member(x, z) && y > 5.2,
+    (m, x, y, z, normal) => {
+      if (m === brass) return Math.floor(y * CELLS) % 6 === 0 ? gilt : brass;
+      // Iron plate with a brass rivet every 40 cm in both directions across the face.
+      const [a, c] = normal === 0 ? [y, z] : normal === 1 ? [x, z] : [x, y];
+      const rivet = Math.floor(a * CELLS + 1e-6) % 6 === 3 && Math.floor(c * CELLS + 1e-6) % 6 === 3;
+      return rivet ? brass : iron;
+    }
+  );
+}
+
+/** Gallery balustrade around the atrium void (x 89..103, z 81..95) at y 9.2: a stone plinth, iron
+ * balusters every third cell and a brass rail at 1 m, with a dentil fascia over the slab edge. One
+ * template per side, drawn in world metres, the corners owned by the west and east sides. */
+function galleryBalustrade(side: 'north' | 'south' | 'west' | 'east') {
+  const alongX = side === 'north' || side === 'south';
+  const [x0, x1, z0, z1] = side === 'north' ? [88.7333, 103.2667, 80.7333, 81.0667] : side === 'south' ? [88.7333, 103.2667, 94.9333, 95.2667] : side === 'west' ? [88.7333, 89.0667, 80.7333, 95.2667] : [102.9333, 103.2667, 80.7333, 95.2667];
+  const [ax0, ax1] = alongX ? [89.0667, 102.9333] : [80.7333, 95.2667];
+  const t = Template.span(x0, x1, 8.6, 10.2, z0, z1);
+  for (let k = 0; k < t.sz; k++)
+    for (let i = 0; i < t.sx; i++) {
+      const along = alongX ? t.u(i) : t.d(k);
+      if (along < ax0 || along >= ax1) continue;
+      const across = alongX ? t.d(k) : t.u(i);
+      // Offset into the slab from the void edge: < 0 hangs over the void.
+      const into = side === 'north' ? 81 - across : side === 'south' ? across - 95 : side === 'west' ? 89 - across : across - 103;
+      for (let j = 0; j < t.sy; j++) {
+        const y = t.y(j);
+        let m = 0;
+        if (into < 0) {
+          if (y >= 8.6 && y < 9.2) m = y < 8.6667 || Math.floor(along * CELLS) % 3 === 0 ? stone : concrete;
+          if (y >= 9.2 && y < 9.3333) m = stone;
+        } else if (y >= 9.2 && y < 9.3333) m = stone;
+        else if (y >= 10.0667 && y < 10.2) m = into > 0.2 ? 0 : brass;
+        else if (y >= 9.3333 && y < 10.0667 && into > 0.0667 && into < 0.2) m = Math.floor(along * CELLS + 1e-6) % 3 === 0 ? iron : 0;
+        if (y >= 9.2 && y < 9.3333 && into > 0.2) m = 0;
+        if (m) t.set(i, j, k, m);
+      }
+    }
+  return t;
+}
+
+/** The clock movement on the clock-room floor: a cast-iron frame with brass wheels, the leading-off
+ * rod to a bevel box at dial height and the two rods that drive the north and south dials. */
+function clockMovement() {
+  const t = Template.span(94.6, 97.4, 13.2, 20.6, 82.6, 93.4);
+  const c = 85.0;
+  // Frame: two cast side plates on a stone plinth, joined by pillars.
+  t.box(95.0, 13.2, c - 0.8, 97.0, 13.3333, c + 0.8, iron);
+  for (const z of [c - 0.8, c + 0.6667])
+    t.box(95.0, 13.3333, z, 97.0, 14.6, z + 0.1333, (i, j) => {
+      const x = t.u(i),
+        y = t.y(j);
+      const window = z < c && Math.abs(x - 96) < 0.7 && y > 13.6 && y < 14.3;
+      return window ? 0 : (j + i) % 11 === 0 ? brass : iron;
+    });
+  for (const x of [95.0, 96.8667]) for (const z of [c - 0.6667, c + 0.5333]) t.box(x, 13.3333, z, x + 0.1333, 14.6, z + 0.1333, black);
+  t.box(95.0, 14.6, c - 0.8, 97.0, 14.6667, c + 0.8, iron);
+  // Brass wheels between the plates and an arbor through each.
+  const wheel = (cx: number, cy: number, r: number) => {
+    for (let k = t.k(c - 0.6); k < t.k(c + 0.6667); k++)
+      for (let j = t.j(cy - r); j < t.j(cy + r); j++)
+        for (let i = t.i(cx - r); i < t.i(cx + r); i++) {
+          const dx = t.u(i) - cx,
+            dy = t.y(j) - cy;
+          const rho = Math.hypot(dx, dy);
+          const z = t.d(k);
+          const plane = Math.abs(z - (c - 0.1)) < 0.034 || Math.abs(z - (c + 0.2333)) < 0.034;
+          const angle = Math.atan2(dy, dx) + Math.PI;
+          if (rho < 0.07) t.set(i, j, k, steel);
+          else if (plane && rho < r) {
+            const rim = rho > r - 0.0934;
+            const tooth = rim ? Math.floor(angle * r * 30) % 2 === 0 || rho < r - 0.034 : Math.floor(angle * 3) % 2 === 0 || rho < 0.14;
+            if (tooth) t.set(i, j, k, brass);
+          }
+        }
+  };
+  wheel(95.7, 14.0, 0.5);
+  wheel(96.45, 13.85, 0.32);
+  wheel(96.4, 14.3, 0.22);
+  // Leading-off rod to the bevel box, then the north and south dial rods.
+  t.box(95.9333, 14.6667, c - 0.0667, 96.0667, 20.2, c + 0.0667, steel);
+  t.box(95.8, 20.1333, c - 0.2, 96.2, 20.5333, c + 0.2, (i, j) => (j % 2 ? brass : iron));
+  t.box(95.9333, 20.2667, 82.6, 96.0667, 20.4, c - 0.2, steel);
+  t.box(95.9333, 20.2667, c + 0.2, 96.0667, 20.4, 93.4, steel);
+  for (const z of [89.2, 91.6]) t.box(95.8667, 20.2, z, 96.1333, 20.4667, z + 0.1333, brass);
+  return t;
+}
+
+/** A bronze bell hung in an iron yoke on a two-step stone plinth, replacing the 20 cm centrepiece. */
+function bellMonument() {
+  const t = Template.span(94.2, 97.8, 5.2, 8.8, 86.2, 89.8);
+  const [cx, cz] = [96, 88];
+  t.box(94.4, 5.2, 86.4, 97.6, 5.4, 89.6, (i, j, k) => (Math.min(t.u(i) - 94.4, 97.6 - t.u(i), t.d(k) - 86.4, 89.6 - t.d(k)) < 0.0667 ? concrete : stone));
+  t.box(94.8, 5.4, 86.8, 97.2, 5.6, 89.2, stone);
+  t.box(94.9333, 5.6, 86.9333, 97.0667, 5.6667, 89.0667, gilt);
+  // Yoke: two splayed iron legs, a crossbeam and brass bearing caps.
+  for (const side of [-1, 1]) {
+    for (let j = t.j(5.4); j < t.j(8.4); j++) {
+      const y = t.y(j);
+      const x = cx + side * (1.15 - (y - 5.6667) * 0.06);
+      t.box(x - 0.1, y - 0.034, cz - 0.2667, x + 0.1, y + 0.034, cz + 0.2667, iron);
+    }
+    t.box(cx + side * 1.0 - 0.1333, 8.2667, cz - 0.1333, cx + side * 1.0 + 0.1333, 8.4667, cz + 0.1333, brass);
+  }
+  t.box(cx - 1.1333, 8.4, cz - 0.1333, cx + 1.1333, 8.6, cz + 0.1333, iron);
+  // The bell: a hollow bronze shell, waist to lip, with gilt bands and a clapper.
+  const radius = (h: number) => (h < 0.08 ? 0.82 - (0.08 - h) * 0.5 : h < 0.3 ? 0.82 - (h - 0.08) * 0.9 : h < 0.85 ? 0.62 - (h - 0.3) * 0.25 : 0.48 - (h - 0.85) * 1.6);
+  const mouth = 6.25,
+    crown = 7.85;
+  for (let j = t.j(mouth); j < t.j(crown); j++) {
+    const y = t.y(j),
+      h = (y - mouth) / (crown - mouth);
+    const r = radius(h);
+    for (let k = t.k(cz - 0.9); k < t.k(cz + 0.9); k++)
+      for (let i = t.i(cx - 0.9); i < t.i(cx + 0.9); i++) {
+        const rho = Math.hypot(t.u(i) - cx, t.d(k) - cz);
+        if (rho >= r || (rho < r - 0.14 && h < 0.94)) continue;
+        const band = Math.abs(h - 0.12) < 0.03 || Math.abs(h - 0.7) < 0.025;
+        t.set(i, j, k, band ? gilt : brass);
+      }
+  }
+  t.box(cx - 0.1333, crown, cz - 0.1333, cx + 0.1333, 8.4, cz + 0.1333, iron);
+  t.box(cx - 0.0667, 6.4, cz - 0.0667, cx + 0.0667, crown, cz + 0.0667, iron);
+  t.box(cx - 0.1333, 6.4, cz - 0.1333, cx + 0.1333, 6.6, cz + 0.1333, black);
+  return t;
+}
+
+/** Clock-room floor, atrium balustrade, bearing skins, the bell monument, four fine stairs and the two
+ * roof stair houses. Runs after the coarse hall: it clears the 20 cm stairs and centrepiece it replaces. */
+function bellHallInterior(b: CityBuilder) {
+  // Clock room: a stone slab under the walls and the door, a fine parquet in its top 20 cm layer.
+  fillAir(b, 90, 12.8, 82, 102, 13.0, 94, stone);
+  // The movement stands on a stone plinth let into the parquet.
+  fillAir(b, 95, 13.0, 84.2, 97, 13.2, 85.8, stone);
+  for (const [x, z, east, south] of [
+    [90, 82, 102, 82.6],
+    [90, 93.4, 102, 94],
+    [90, 82.6, 90.6, 93.4],
+    [101.4, 82.6, 102, 93.4],
+  ])
+    fillAir(b, x, 13.0, z, east, 13.2, south, stone);
+  const parquet = Template.span(90.6, 101.4, 13.0, 13.2, 82.6, 93.4);
+  parquet.box(90.6, 13.0, 82.6, 101.4, 13.2, 93.4, (i, j, k) => {
+    if (coarseAt(b, parquet.u(i), parquet.y(j), parquet.d(k))) return 0;
+    if (j < 2) return walnut;
+    const border = Math.min(i, k, parquet.sx - 1 - i, parquet.sz - 1 - k) < 3;
+    if (border) return brass;
+    const block = (Math.floor(i / 6) + Math.floor(k / 6)) & 1;
+    return block ? ((k % 6 === 5) ? walnut : oak) : ((i % 6 === 5) ? walnut : oak);
+  });
+  // Parquet and movement share one volume, and so one renderer row; the parquet wins shared cells.
+  const clockRoom = Template.span(90.6, 101.4, 13.0, 20.6, 82.6, 93.4);
+  copyInto(clockRoom, parquet);
+  copyInto(clockRoom, clockMovement());
+  placeOwn(b, clockRoom, 'interior', [0, 0], { cullDistanceM: BELL_INTERIOR_CULL_M });
+  // The coarse centrepiece and the 20 cm stairs give way to fine work.
+  b.box(93.6, 5.2, 85.8, 98.4, 9.2, 90.2, air);
+  for (const x of [84, 104]) {
+    b.box(x, 5.2, 79, x + 3.4, 10.6, 84.8, air);
+    b.box(x, 9.2, 92, x + 3.4, 14.6, 97.8, air);
+    fineStairs(b, x, 5.2, 79, 'hall', false, STAIR_GUARD.west | STAIR_GUARD.east | STAIR_GUARD.start | STAIR_GUARD.far);
+    fineStairs(b, x, 9.2, 92, 'hall', true, 0);
+    fineStairHouse(b, x, 13.2, 92, stone, true);
+  }
+  // Monument, bearing skins and the four balustrade sides share one atrium volume: one renderer row.
+  // Earlier work wins shared cells: the monument, then the skins, then the balustrade.
+  const atrium = Template.span(88.7333, 103.2667, 5.2, 13.0, 80.7333, 95.2667);
+  copyInto(atrium, bellMonument());
+  bellAtriumSkins(b, atrium);
+  for (const side of ['north', 'south', 'west', 'east'] as const) copyInto(atrium, galleryBalustrade(side));
+  placeOwn(b, atrium, 'interior', [0, 0], { cullDistanceM: BELL_INTERIOR_CULL_M });
 }
 
 // ------------------------------------------------------------------------------------ cannery
@@ -1075,6 +1458,7 @@ export function canneryDetail(b: CityBuilder) {
     crateStacks(walk, x);
     for (const z of GALLERY_COLUMNS) columnCells(walk, x === 125 ? 126.7 : 143.3, z);
     place(b, walk, 'interior', [0, 0], { cullDistanceM: INTERIOR_CULL_M });
+    place(b, cached('cannery-flight', canneryFlight), 'interior', [x, 0], { shared: true, cullDistanceM: CANNERY_FLIGHT_CULL_M });
   }
   place(b, gallery(127, 143, 99, 101, [[127, 143]], [], [], true), 'interior', [0, 0], { cullDistanceM: INTERIOR_CULL_M });
   place(b, packingStation(), 'prop', [0, 0], { cullDistanceM: PROP_CULL_M });
@@ -1112,9 +1496,63 @@ function packingStation() {
   return t;
 }
 
+/** Survey z of the crate stacks under each gallery; the stairwell foot and the respawn pad stay clear. */
+export const CANNERY_CRATES = [92, 96, 100];
+
+/**
+ * Steep riveted steel stair from the cannery floor (4.8) to a gallery (8.8), climbing south along the
+ * gallery line in twenty 0.2 m risers on 0.2667 m chequer-plate treads: channel stringers on base
+ * plates, closed risers, a post-and-rail guard on both sides and a guard across the stairwell at the
+ * gallery's north stub. Drawn with u across the gallery from its west edge and survey z.
+ */
+function canneryFlight() {
+  const t = Template.span(0.0667, 1.9333, 4.8, 9.8667, 74.8667, 80.8667);
+  const foot = 75.4667,
+    run = 0.2667;
+  const treadOf = (z: number) => Math.floor((z - foot) / run);
+  for (let k = 0; k < t.sz; k++) {
+    const z = t.d(k);
+    for (let i = 0; i < t.sx; i++) {
+      const u = t.u(i);
+      for (let j = 0; j < t.sy; j++) {
+        const y = t.y(j);
+        let m = 0;
+        if (z < 75) {
+          // Guard across the stairwell on the north stub, standing on the gallery deck.
+          if (u > 0.0667 && u < 1.9333 && y >= 8.8667 && y < 9.8667) {
+            const post = Math.abs(u - 0.1) < 0.034 || Math.abs(u - 1.9) < 0.034 || Math.abs(u - 1.0) < 0.034;
+            m = post || y >= 9.7333 ? iron : Math.abs(y - 9.3) < 0.034 ? steel : y < 8.9333 ? iron : 0;
+          }
+        } else if (z >= foot && z < 80.8) {
+          const n = treadOf(z);
+          const top = 4.8 + 0.2 * (n + 1);
+          const line = 4.8 + 0.75 * (z - foot);
+          const lane = u > 0.3333 && u < 1.6667;
+          const stringer = (u > 0.2 && u < 0.3333) || (u > 1.6667 && u < 1.8);
+          const front = (z - foot) % run < CELL;
+          if (lane && y < top && y >= top - 0.1333) m = front ? iron : (i + k) % 3 === 0 ? iron : steel;
+          else if (lane && front && y < top && y >= top - 0.2667) m = iron;
+          else if (stringer && y >= Math.max(4.8, line - 0.2667) && y < line + 0.3333) {
+            const rivet = Math.abs(y - line) < 0.034 && k % 4 === 0;
+            m = rivet ? brass : iron;
+          } else if (stringer && z < foot + 0.2667 && y < 4.8667) m = black;
+          else if (stringer && y >= line + 0.3333) {
+            // Guard: posts every 0.8 m, a knee rail and a handrail parallel to the pitch.
+            const rail = line + 1.2;
+            const post = (z - foot) % 0.8 < 2 * CELL && y < rail;
+            if (Math.abs(y - rail) < 0.0667 || Math.abs(y - (line + 0.75)) < 0.0667 || post) m = y > rail - 0.0667 ? steel : iron;
+          }
+        }
+        if (m) t.set(i, j, k, m);
+      }
+    }
+  }
+  return t;
+}
+
 /** Crates under one gallery: pairs stacked over their 20 cm cores and single crates, with barrels. */
 function crateStacks(t: Template, x: number) {
-  for (const z of [82, 92, 96, 100]) {
+  for (const z of CANNERY_CRATES) {
     crateCells(t, x - 0.0667, 4.8, z - 0.0667, 1.7333, 1.5333, Math.round(z + x));
     if (z !== 92) crateCells(t, x - 0.0667, 6.3333, z - 0.0667, 1.7333, 1.5333, Math.round(z + x) + 1);
   }
@@ -1238,7 +1676,7 @@ function pierStructure(b: CityBuilder, [x0, z0, x1, z1]: [number, number, number
       const piece = Math.floor((z - z0 + offset) / run);
       const butt = (z - z0 + offset) % run < CELL;
       const tone = hash3(column, piece, seed, 3);
-      const plank = tone < 0.5 ? walnut : tone < 0.72 ? oak : tone < 0.9 ? slate : trim;
+      const plank = tone < 0.62 ? walnut : tone < 0.86 ? concrete : tile;
       const edgeWater = outside || rim < 0.2 ? exposed(x, z) : false;
       const guard = !outside && rim < 0.2 && edgeWater;
       const bent = bents.find((a) => Math.abs(x - a) < 0.7333);
@@ -1252,7 +1690,7 @@ function pierStructure(b: CityBuilder, [x0, z0, x1, z1]: [number, number, number
         if (outside) {
           if (y >= 1.9333 && y < 2.8667 && edgeWater) m = Math.floor((x + z) * CELLS) % 9 === 0 || y < 2.0 ? black : walnut;
         } else if (y >= 2.6 && y < 2.7333) m = y < 2.6667 ? walnut : plank;
-        else if (y >= 2.7333 && y < 2.8) m = lane === 2 || butt ? 0 : plank;
+        else if (y >= 2.7333 && y < 2.8) m = lane === 2 || butt ? (plank === walnut ? tile : walnut) : plank;
         else if (guard && y >= 2.8 && y < 3.0) m = rim < 0.1334 ? (y >= 2.9333 ? oak : walnut) : 0;
         if (y >= 2.8)
           for (const [bx, bz] of bollards) {
@@ -1392,6 +1830,119 @@ export function pierDetail(b: CityBuilder) {
   place(b, cached('crane-frame-cab', () => craneFrame(true)), 'district', [176, 118], { cullDistanceM: CRANE_CULL_M });
   place(b, craneGirder(), 'district', [176, 0], { cullDistanceM: CRANE_CULL_M });
   place(b, craneHook(), 'prop', [176, 104.6], { cullDistanceM: CRANE_CULL_M });
+  placeOwn(b, craneStairTower(), 'district', [0, 0], { cullDistanceM: CRANE_ACCESS_CULL_M });
+  placeOwn(b, craneLadder(), 'district', [0, 0], { cullDistanceM: CRANE_ACCESS_CULL_M });
+}
+
+/** Footings of the crane stair tower: one 20 cm steel pad under each column, laid on the pier deck. */
+export const CRANE_STAIR_FOOTINGS: [number, number][] = [175.0, 178.6].flatMap((x) => [86.4, 87.8, 91.8, 92.8].map((z) => [x, z] as [number, number]));
+
+/**
+ * Access stair to the crane walkway on pier 0, inside the gantry's north bay: four steel flights of ten
+ * 0.2 m risers round a braced tower of eight columns, two lanes (west climbing south, east climbing
+ * north) joined by landings at 4.8 and 8.8 (north) and 6.8 (south). The last flight lands on the
+ * girder deck stub at 10.8. Chequer-plate treads, channel stringers, rails on every open side.
+ */
+function craneStairTower() {
+  const t = Template.span(175.0, 178.8, 2.8, 11.8667, 86.4, 93.0667);
+  type Flight = { x0: number; x1: number; y0: number; north: boolean };
+  const flights: Flight[] = [
+    { x0: 177.0, x1: 178.6, y0: 2.8, north: true },
+    { x0: 175.2, x1: 176.8, y0: 4.8, north: false },
+    { x0: 177.0, x1: 178.6, y0: 6.8, north: true },
+    { x0: 175.2, x1: 176.8, y0: 8.8, north: false },
+  ];
+  const landings: [number, number, number][] = [
+    [86.6, 88.0, 4.8],
+    [86.6, 88.0, 8.8],
+    [92.0, 93.0667, 6.8],
+  ];
+  const columns = CRANE_STAIR_FOOTINGS.map(([x, z]) => [x, z + (z === 92.8 ? 0.0667 : 0)]);
+  for (let k = 0; k < t.sz; k++) {
+    const z = t.d(k);
+    for (let i = 0; i < t.sx; i++) {
+      const x = t.u(i);
+      const column = columns.some(([cx, cz]) => x >= cx && x < cx + 0.2 && z >= cz && z < cz + 0.2);
+      for (let j = 0; j < t.sy; j++) {
+        const y = t.y(j);
+        let m = 0;
+        if (column && y < 11.6) m = y < 2.8667 ? black : Math.floor(y * CELLS) % 9 === 0 ? brass : iron;
+        for (const f of flights) {
+          if (m || x < f.x0 || x >= f.x1 || z < 88 || z >= 92) continue;
+          const s = f.north ? 92 - z : z - 88;
+          const top = f.y0 + 0.2 * (Math.floor(s / 0.4) + 1);
+          const line = f.y0 + 0.5 * s;
+          const front = s % 0.4 < CELL;
+          const lane = x > f.x0 + 0.1333 && x < f.x1 - 0.1333;
+          if (lane && y < top && y >= top - 0.1333) m = front ? black : (i + k) % 3 === 0 ? iron : steel;
+          else if (lane && front && y < top && y >= top - 0.2667) m = iron;
+          else if (!lane && y >= Math.max(2.8, line - 0.2) && y < line + 0.2667) m = Math.abs(y - line) < 0.034 && k % 4 === 0 ? brass : iron;
+          else if (!lane && y >= line + 0.2667) {
+            const rail = line + 1.1;
+            const post = s % 0.8 < 2 * CELL && y < rail;
+            if (Math.abs(y - rail) < 0.0667 || Math.abs(y - (line + 0.7)) < 0.0667 || post) m = y > rail - 0.0667 ? steel : iron;
+          }
+        }
+        for (const [z0, z1, top] of landings) {
+          if (m || z < z0 || z >= z1 || x < 175.2 || x >= 178.6) continue;
+          if (y < top && y >= top - 0.1333) m = (i + k) % 3 === 0 ? iron : steel;
+          else if (y < top - 0.1333 && y >= top - 0.3333 && (x < 175.3333 || x > 178.4667 || z < z0 + 0.1333 || z > z1 - 0.1333)) m = iron;
+          else if (y >= top && y < top + 1.1667) {
+            const outer = z0 < 90 ? z < z0 + 0.1333 : z > z1 - 0.1333;
+            const side = x < 175.3333 || x > 178.4667;
+            if (outer || side) {
+              const along = outer ? x : z;
+              const post = (along * CELLS) % 12 < 2;
+              if (y >= top + 1.0333 || Math.abs(y - (top + 0.6)) < 0.034 || post || y < top + 0.0667) m = y >= top + 1.0333 ? steel : iron;
+            }
+          }
+        }
+        // The last tread meets the girder stub; a plate closes the joint.
+        if (!m && x > 175.3333 && x < 176.6667 && z >= 91.8 && z < 92 && y >= 10.6667 && y < 10.8) m = steel;
+        // Cross bracing on the east face and below the first landing on the north face.
+        if (!m && x >= 178.6667 && x < 178.8) {
+          for (const [ya, yb] of [[2.8, 6.8], [6.8, 10.8]] as [number, number][]) {
+            if (y < ya || y >= yb || z < 88.2 || z >= 91.8) continue;
+            const a = (z - 88.2) / 3.6;
+            if (Math.abs(y - (ya + a * (yb - ya))) < 0.1 || Math.abs(y - (yb - a * (yb - ya))) < 0.1) m = iron;
+          }
+        }
+        if (!m && z >= 86.4 && z < 86.5333 && y >= 3.0 && y < 4.5333 && x >= 175.2 && x < 178.6) {
+          const a = (x - 175.2) / 3.4;
+          if (Math.abs(y - (3.0 + a * 1.5333)) < 0.1 || Math.abs(y - (4.5333 - a * 1.5333)) < 0.1) m = iron;
+        }
+        if (m) t.set(i, j, k, m);
+      }
+    }
+  }
+  return t;
+}
+
+/** A caged service ladder up the east leg of the pier-2 gantry frame. */
+function craneLadder() {
+  const t = Template.span(178.8, 179.8, 2.8, 10.6667, 117.4, 118.6);
+  for (let k = 0; k < t.sz; k++) {
+    const z = t.d(k);
+    for (let i = 0; i < t.sx; i++) {
+      const x = t.u(i);
+      for (let j = 0; j < t.sy; j++) {
+        const y = t.y(j);
+        let m = 0;
+        const rail = x >= 179.2 && x < 179.3333 && (Math.abs(z - 117.6333) < 0.067 || Math.abs(z - 118.3667) < 0.067);
+        if (rail) m = y < 2.8667 ? black : steel;
+        if (x >= 179.2 && x < 179.3333 && z > 117.7 && z < 118.3 && Math.floor((y - 2.8) * CELLS) % 4 === 3) m = iron;
+        if (x < 179.2 && (Math.abs(z - 117.6333) < 0.067 || Math.abs(z - 118.3667) < 0.067) && Math.floor((y - 2.8) * CELLS) % 18 === 9) m = iron;
+        if (y > 5.0) {
+          const rho = Math.hypot(x - 179.2667, z - 118);
+          const hoop = Math.floor((y - 5) * CELLS) % 12 < 2 && rho > 0.37 && rho < 0.5 && x > 179.2;
+          const strap = rho > 0.37 && rho < 0.5 && x > 179.2667 && (Math.abs(z - 118) < 0.034 || Math.abs(Math.abs(z - 118) - 0.3) < 0.034);
+          if (hoop || strap) m = iron;
+        }
+        if (m) t.set(i, j, k, m);
+      }
+    }
+  }
+  return t;
 }
 
 // ------------------------------------------------------------------------ freight buildings
@@ -1561,4 +2112,322 @@ export function serviceBridge(b: CityBuilder, x: number, z: number, length: numb
     }
   }
   place(b, t, 'district', [x, z], { turn: horizontal ? 0 : 3 });
+}
+
+// ------------------------------------------------------------------------ SoMa and waterfront lots
+
+/**
+ * Stone treads, cheek and rail of an entry flight that runs along a facade: a landing in front of the
+ * door at the floor, then `steps - 1` steps of 0.2 m down to the street, 1.2 m out from the wall. The
+ * 20 cm core under it stops 20 cm short of each tread top; three fine rows make the top, so the derived
+ * occupancy is the same staircase. Drawn with u along the wall in the direction of descent (or against
+ * it when mirrored), d out from the wall face and y from the floor.
+ */
+function entryFlightTemplate(steps: number, mirror: boolean) {
+  const end = 1.2 + 0.4 * (steps - 1);
+  const t = mirror ? Template.span(-end - 0.0667, 1.2667, -0.2 * steps - 0.4, 1.1333, 0, 1.2667) : Template.span(-1.2667, end + 0.0667, -0.2 * steps - 0.4, 1.1333, 0, 1.2667);
+  const topAt = (u: number) => (u < 1.2 ? 0 : -0.2 * Math.min(steps - 1, Math.floor((u - 1.2) / 0.4) + 1));
+  const railed = steps > 2;
+  for (let i = 0; i < t.sx; i++) {
+    const u = mirror ? -t.u(i) : t.u(i);
+    if (u > end + 0.0667) continue;
+    const top = topAt(Math.max(-1.2, Math.min(u, end - 0.01)));
+    const front = u >= 1.2 && (u - 1.2) % 0.4 > 0.4 - CELL - 1e-6;
+    const landingEdge = u < 1.2 && u > 1.1333;
+    const railY = u < 1.2 ? 0.9667 : 0.9667 - 0.5 * (u - 1.2);
+    for (let k = 0; k < t.sz; k++) {
+      const d = t.d(k);
+      for (let j = 0; j < t.sy; j++) {
+        const y = t.y(j);
+        let m = 0;
+        const cheek = d > 1.2 || u < -1.2;
+        if (!cheek && u < end && y < top && y >= top - 0.2) m = front || landingEdge || d > 1.1333 ? concrete : stone;
+        else if (cheek && y < top) m = Math.floor((y + 4) * CELLS) % 6 === 0 ? concrete : stone;
+        else if (cheek && railed && y >= top && y < railY + 0.0667) {
+          const along = d > 1.2 ? u : d;
+          const post = Math.floor((along + 2) * CELLS + 1e-6) % 9 < 2;
+          if (y >= railY - 0.0667 || post || y < top + 0.0667) m = y >= railY - 0.0667 ? walnut : iron;
+        }
+        if (m) t.set(i, j, k, m);
+      }
+    }
+  }
+  return t;
+}
+
+/** Fine dressing of an entry flight built by `masonry` along an east or west face. */
+export function entryFlight(b: CityBuilder, edge: number, centre: number, base: number, steps: number, side: 1 | -1, dir: 1 | -1) {
+  const mirror = side === 1 ? dir === 1 : dir === -1;
+  const t = cached(`entry-flight-${steps}-${mirror ? 1 : 0}`, () => entryFlightTemplate(steps, mirror));
+  place(b, t, 'facade', [edge, centre], { turn: side === 1 ? 1 : 3, elevation: base, shared: true, cullDistanceM: 45 });
+}
+
+/** A loft work corner: a walnut desk on steel trestles with a brass lamp and papers, two chairs, and a
+ * steel-framed shelving divider of books. Drawn from the lot's north-east inner corner (x west, z south). */
+function loftWorkCorner() {
+  const t = Template.span(-5.4, -0.6, 0, 2.2667, 1.6, 6.4);
+  const bindings = [red, mint, slate, cream, walnut, terracotta, iron, trim];
+  // Desk.
+  t.box(-3.4, 0.7333, 2.4, -0.8, 0.8, 3.4, (i) => (i % 5 === 0 ? oak : walnut));
+  for (const x of [-3.2667, -1.0667]) {
+    t.box(x, 0, 2.5333, x + 0.1333, 0.7333, 2.6667, steel);
+    t.box(x, 0, 3.1333, x + 0.1333, 0.7333, 3.2667, steel);
+    t.box(x, 0.3333, 2.6667, x + 0.1333, 0.4, 3.1333, steel);
+  }
+  t.box(-3.2, 0.8, 2.6, -2.6, 0.8667, 3.0, trim);
+  t.box(-1.4, 0.8, 2.6, -1.3333, 1.3333, 2.6667, brass);
+  t.box(-1.4, 1.2667, 2.6667, -1.3333, 1.3333, 2.9333, brass);
+  t.box(-1.4667, 1.1333, 2.8667, -1.2667, 1.2667, 3.0667, brass);
+  // Chairs on the south side of the desk.
+  for (const x of [-2.8, -1.6]) {
+    t.box(x, 0.4, 3.6667, x + 0.5333, 0.4667, 4.2, oak);
+    for (const dx of [0, 0.4667]) for (const dz of [3.6667, 4.1333]) t.box(x + dx, 0, dz, x + dx + 0.0667, 0.4, dz + 0.0667, iron);
+    t.box(x, 0.4667, 4.1333, x + 0.5333, 0.9333, 4.2, oak);
+  }
+  // Shelving divider: four steel uprights, five shelves, books.
+  for (const x of [-5.4, -3.8, -2.2, -0.7333]) t.box(x, 0, 6.0, x + 0.1333, 2.2, 6.4, iron);
+  for (let n = 0; n < 5; n++) {
+    const y = 0.1333 + n * 0.5;
+    t.box(-5.4, y, 6.0, -0.6, y + 0.0667, 6.4, walnut);
+    if (n === 4) continue;
+    for (let i = t.i(-5.2667); i < t.i(-0.7333); i++) {
+      const seed = hash3(i, n, 7, 9);
+      if (seed < 0.18) continue;
+      const height = 0.2667 + Math.floor(seed * 3) * 0.0667;
+      for (let j = t.j(y + 0.0667); j < t.j(y + 0.0667 + height); j++) for (let k = t.k(6.0667); k < t.k(6.3333); k++) t.set(i, j, k, bindings[Math.floor(seed * 97) % bindings.length]);
+    }
+  }
+  return t;
+}
+
+/** A loft sitting corner: a rug, a three-seat sofa, a low walnut table and a standard lamp. Drawn from
+ * the lot's south-west inner corner (x east, z north). */
+function loftSittingCorner(cloth: number) {
+  const t = Template.span(0.8, 4.6667, 0, 1.6, -4.4, -0.8);
+  t.box(0.8, 0, -4.4, 4.4, 0.0667, -1.0, (i, j, k) => {
+    const x = t.u(i),
+      z = t.d(k);
+    const edge = Math.min(x - 0.8, 4.4 - x, z + 4.4, -1.0 - z);
+    return edge < 0.1334 ? red : edge < 0.2667 ? ochre : (i + k) % 6 === 0 ? cream : terracotta;
+  });
+  // Sofa against the south: base, back, arms, cushions.
+  t.box(1.0, 0.0667, -2.0, 3.8, 0.2667, -1.1333, walnut);
+  t.box(1.0, 0.2667, -1.3333, 3.8, 0.8667, -1.1333, cloth);
+  for (const x of [1.0, 3.6]) t.box(x, 0.2667, -2.0, x + 0.2, 0.6667, -1.1333, cloth);
+  for (let n = 0; n < 3; n++) t.box(1.2 + n * 0.8 + 0.0334, 0.2667, -2.0, 1.2 + (n + 1) * 0.8 - 0.0334, 0.4667, -1.3333, cloth);
+  t.box(1.3333, 0.4667, -1.4667, 1.8, 0.8, -1.3333, ochre);
+  t.box(3.0, 0.4667, -1.4667, 3.4667, 0.8, -1.3333, cream);
+  // Low table and lamp.
+  t.box(1.6, 0.3333, -3.4, 3.2, 0.4, -2.6, walnut);
+  for (const x of [1.6667, 3.0667]) for (const z of [-3.3333, -2.7333]) t.box(x, 0.0667, z, x + 0.0667, 0.3333, z + 0.0667, walnut);
+  t.box(4.2, 0.0667, -1.6, 4.4667, 0.1333, -1.3333, iron);
+  t.box(4.3, 0.1333, -1.5, 4.3667, 1.3333, -1.4333, iron);
+  t.box(4.1333, 1.3333, -1.6667, 4.5333, 1.6, -1.2667, (i, j) => (j % 2 ? trim : cream));
+  return t;
+}
+
+/** Fish market counters along the south wall: steel counters with ice beds and the catch, a scale,
+ * and stacked fish crates between them. Drawn from the lot's south-west inner corner. */
+function fishCounters(length: number) {
+  const t = Template.span(4.8, length - 0.8, 0, 1.4, -2.8, -0.6);
+  for (let x = 5.0; x + 2.6 <= length - 1.0; x += 4.4) {
+    t.box(x, 0, -2.6, x + 2.6, 0.8, -1.6, (i, j, k) => (j === 0 || i % 13 === 0 ? iron : steel));
+    t.box(x + 0.0667, 0.8, -2.5333, x + 2.5333, 0.9333, -1.6667, enamel);
+    for (let n = 0; n < 7; n++) {
+      const fx = x + 0.2 + n * 0.32,
+        fz = -2.3333 + (n % 2) * 0.2667;
+      t.box(fx, 0.9333, fz, fx + 0.2667, 1.0, fz + 0.1333, n % 3 === 0 ? terracotta : n % 3 === 1 ? concrete : slate);
+      t.box(fx + 0.2667, 0.9333, fz + 0.0334, fx + 0.3333, 1.0, fz + 0.1, black);
+    }
+    t.box(x + 2.0, 0.9333, -1.8667, x + 2.4, 1.0667, -1.6667, brass);
+    t.box(x + 2.1333, 1.0667, -1.8667, x + 2.2667, 1.3333, -1.8, brass);
+    if (x + 4.4 + 2.6 <= length - 1.0) {
+      for (const y0 of [0, 0.6]) {
+        crateCells(t, x + 2.9333, y0, -2.4667, 0.8667, 0.6, Math.round(x + y0 * 5), 0.8667);
+        t.box(x + 3.0, y0 + 0.0667, -2.4, x + 3.7333, y0 + 0.5333, -1.6667, walnut);
+      }
+    }
+  }
+  return t;
+}
+
+/** Sail loft: a long cutting table with a canvas bolt unrolled on it, rope coils and a bolt rack.
+ * Drawn from the lot's south-west inner corner. */
+function sailLoft(length: number) {
+  const t = Template.span(5.0, length - 0.8, 0, 1.8, -4.2, -0.6);
+  const x1 = Math.min(length - 1.4, 14);
+  t.box(5.4, 0.8, -3.4, x1, 0.8667, -2.0, (i) => (i % 9 === 0 ? walnut : oak));
+  for (let x = 5.5333; x < x1 - 0.1; x += 2.2) for (const z of [-3.3333, -2.1333]) t.box(x, 0, z, x + 0.1333, 0.8, z + 0.1333, walnut);
+  t.box(5.6, 0.8667, -3.2667, x1 - 0.4, 0.9333, -2.1333, cream);
+  t.box(5.6, 0.9333, -3.3333, 5.8667, 1.2, -2.0667, enamel);
+  for (let x = 6.4; x < x1 - 0.5; x += 1.6) t.box(x, 0.8667, -3.2667, x + 0.0667, 0.9333, -2.1333, red);
+  // Rope coils on the floor.
+  for (const [cx, cz] of [[6.2, -1.2], [7.4, -1.1]] as [number, number][])
+    for (let j = 0; j < 3; j++)
+      for (let k = t.k(cz - 0.4); k < t.k(cz + 0.4); k++)
+        for (let i = t.i(cx - 0.4); i < t.i(cx + 0.4); i++) {
+          const rho = Math.hypot(t.u(i) - cx, t.d(k) - cz);
+          if (rho < 0.38 && rho > 0.12 && Math.floor(rho * CELLS + j) % 2 === 0) t.set(i, j, k, oak);
+          else if (rho < 0.38 && rho > 0.12 && j === 0) t.set(i, j, k, walnut);
+        }
+  // Bolt rack on the wall side: a steel frame holding canvas rolls.
+  const rx = Math.min(length - 3.0, 16);
+  for (const x of [rx, rx + 1.8]) t.box(x, 0, -1.0, x + 0.1333, 1.8, -0.7333, iron);
+  for (let n = 0; n < 3; n++) {
+    const y = 0.3 + n * 0.5;
+    t.box(rx, y, -1.0, rx + 1.9333, y + 0.0667, -0.7333, iron);
+    t.box(rx + 0.1333, y + 0.0667, -0.9333, rx + 1.8, y + 0.3333, -0.8, n === 1 ? red : enamel);
+  }
+  return t;
+}
+
+/** Loft, fish and sail dressing for one storey of a 20 cm lot. */
+export function industrialInterior(b: CityBuilder, lot: Parcel, level: number) {
+  const { x, z, east, south, purpose, id } = lot;
+  const y = lot.base + 4 * level;
+  const options = { elevation: y, shared: true, cullDistanceM: 30 };
+  if (purpose === 'loft') {
+    if (east - x > 10) place(b, cached('loft-work', loftWorkCorner), 'interior', [east, z], options);
+    if (south - z > 10) {
+      const cloth = [mint, slate, terracotta][id % 3];
+      place(b, cached(`loft-sitting-${cloth}`, () => loftSittingCorner(cloth)), 'interior', [x, south], options);
+    }
+  } else if (purpose === 'fish') {
+    place(b, cached(`fish-counters-${east - x}`, () => fishCounters(east - x)), 'interior', [x, south], options);
+  } else if (purpose === 'sail') {
+    place(b, cached(`sail-loft-${east - x}`, () => sailLoft(east - x)), 'interior', [x, south], options);
+  }
+}
+
+/** Interior stair of a 20 cm lot, the roof flight arriving in a stair house. */
+export function industrialStair(b: CityBuilder, lot: Parcel, level: number) {
+  const { x, z, roof, floors, purpose } = lot;
+  const y = lot.base + 4 * level;
+  const top = level === floors - 1;
+  fineStairs(b, x + 0.8, y, z + 1.8, 'timber', false, top ? 0 : STAIR_GUARD.west | STAIR_GUARD.east | STAIR_GUARD.start | STAIR_GUARD.far);
+  if (top) fineStairHouse(b, x + 0.8, roof, z + 1.8, purpose === 'loft' ? brick : concrete);
+}
+
+/**
+ * A lacquered lattice over each 2F window of the Lantern Gate halls, on the faces the halls and the
+ * street see: a red frame, a lattice of bars on a four-cell grid with the warm panel showing between.
+ * `windows` are [u0, u1] spans along the wall; the wall plane is at `plane` with the faces at plane
+ * and plane + 0.4 (x walls run along z, end walls along x).
+ */
+/** Draw one lattice row (a hall side or end wall) into the shared gate lattice template, world coordinates. */
+function drawGateLattice(t: Template, alongX: boolean, plane: number, from: number, to: number, windows: [number, number][]) {
+  for (let k = 0; k < t.sz; k++)
+    for (let i = 0; i < t.sx; i++) {
+      const along = alongX ? t.u(i) : t.d(k);
+      const across = alongX ? t.d(k) : t.u(i);
+      if (along < from || along >= to || across < plane - 0.0667 || across >= plane + 0.4667) continue;
+      if (across > plane && across < plane + 0.4) continue;
+      const w = windows.find(([a, c]) => along > a - 0.0667 && along < c + 0.0667);
+      if (!w) continue;
+      for (let j = 0; j < t.sy; j++) {
+        const y = t.y(j);
+        const frame = along < w[0] + 0.0667 || along > w[1] - 0.0667 || y < 10.0667 || y > 11.9333;
+        const cell = Math.floor((along - w[0]) * CELLS + 1e-6),
+          row = Math.floor((y - 10) * CELLS + 1e-6);
+        const lattice = cell % 4 === 0 || row % 4 === 0 || (cell + row) % 8 === 2;
+        if (frame || lattice) t.set(i, j, k, frame && (y < 9.9334 || y > 12.0666) ? walnut : red);
+      }
+    }
+}
+
+/** Red lattices in the upper hall windows: both sides and both ends in one volume, so one renderer row. */
+export function gateWindowLattices(b: CityBuilder) {
+  const t = Template.span(79.9333, 112.0667, 9.8667, 12.1333, 23.9333, 46.0667);
+  const sideWindows: [number, number][] = [30, 32, 34, 36, 38].map((z) => [z, z + 1.4]);
+  for (const side of [80, 111.6]) drawGateLattice(t, false, side, 29.8, 39.6, sideWindows);
+  const endWindows: [number, number][] = [81, 85, 89, 93, 97, 101, 105, 109].map((x) => [x, x + 2]);
+  for (const end of [24, 45.6]) drawGateLattice(t, true, end, 80.8, 111.2, endWindows);
+  placeOwn(b, t, 'interior', [0, 0], { cullDistanceM: 36 });
+}
+
+/** The court's tea bar with stools and four tea tables with stools, at 1/15 m, in one volume. */
+export function gateCourtFurniture(b: CityBuilder) {
+  const t = Template.span(87.2, 105.4, 5.2, 6.6, 24.8, 45.2);
+  t.box(100.0, 5.2, 40.0, 105.0, 6.2, 41.2, (i, j, k) => {
+    const x = t.u(i),
+      y = t.y(j),
+      z = t.d(k);
+    if (y < 5.3333) return black;
+    const panel = (x - 100) % 1.0 < 0.0667 || y > 6.0667 || y < 5.4;
+    return panel ? red : Math.abs(z - 40.0) < 0.07 && (x * CELLS) % 6 < 1 ? brass : walnut;
+  });
+  t.box(99.8, 6.2, 39.8, 105.2, 6.3333, 41.4, (i, j, k) => (Math.min(t.u(i) - 99.8, 105.2 - t.u(i), t.d(k) - 39.8, 41.4 - t.d(k)) < 0.0667 ? walnut : stone));
+  for (let n = 0; n < 4; n++) {
+    const x = 100.6 + n * 1.1;
+    t.box(x, 6.3333, 40.6, x + 0.1333, 6.4667, 40.8667, (i, j) => (j % 2 ? brass : enamel));
+  }
+  // Stools in front of the bar (north side).
+  for (let n = 0; n < 4; n++) {
+    const x = 100.8 + n * 1.1;
+    t.box(x - 0.1667, 5.8, 39.6, x + 0.2, 5.8667, 39.9333, red);
+    t.box(x - 0.0334, 5.2, 39.7333, x + 0.0667, 5.8, 39.8, iron);
+  }
+  // Tea tables, each with six round stools, about plan centres on the court floor (y 5.2).
+  for (const cz of [26, 44])
+    for (const cx of [89, 102]) {
+      const y = 5.2;
+      t.box(cx - 1.6, y + 0.6667, cz - 0.5333, cx + 1.6, y + 0.7333, cz + 0.5333, (i) => ((i - t.i(cx - 1.6)) % 8 === 0 ? red : walnut));
+      for (const x of [-1.4667, 1.3333]) for (const z of [-0.4, 0.2667]) t.box(cx + x, y, cz + z, cx + x + 0.1333, y + 0.6667, cz + z + 0.1333, red);
+      for (const x of [-1.0, 0.0, 1.0])
+        for (const z of [-0.9, 0.9]) {
+          for (let k = t.k(cz + z - 0.2); k < t.k(cz + z + 0.2); k++)
+            for (let i = t.i(cx + x - 0.2); i < t.i(cx + x + 0.2); i++)
+              if (Math.hypot(t.u(i) - cx - x, t.d(k) - cz - z) < 0.2) for (let j = t.j(y + 0.3333); j < t.j(y + 0.4); j++) t.set(i, j, k, walnut);
+          t.box(cx + x - 0.0667, y, cz + z - 0.0667, cx + x + 0.0667, y + 0.3333, cz + z + 0.0667, red);
+        }
+      for (const x of [-0.8, 0.6]) t.box(cx + x, y + 0.7333, cz - 0.1, cx + x + 0.2, y + 0.8667, cz + 0.1, enamel);
+    }
+  placeOwn(b, t, 'interior', [0, 0], { cullDistanceM: 40 });
+}
+
+/**
+ * South-east seawall: along the diagonal shore (x + z = 316, z 156..168) and the straight quay at x 148
+ * (z 168..179.2), a granite face from the water to the paving that hides the 20 cm stepping, a coping
+ * that overhangs the water by a cell, and an iron rail with brass caps set back on the coping.
+ */
+function seawallTemplate(b: CityBuilder, x0: number, x1: number, z0: number, z1: number) {
+  const t = Template.span(x0, x1, -1.2, 5.0, z0, z1);
+  // Signed distance inland from the analytic shoreline, metres.
+  const inland = (x: number, z: number) => (z < 168 ? (316 - x - z) / Math.SQRT2 : 148 - x);
+  const along = (x: number, z: number) => (z < 168 ? (z - x) / Math.SQRT2 : z);
+  for (let k = 0; k < t.sz; k++) {
+    const z = t.d(k);
+    if (z < 156 || z >= 179.2) continue;
+    for (let i = 0; i < t.sx; i++) {
+      const x = t.u(i);
+      const s = inland(x, z);
+      if (s < -0.1667 || s >= 0.4) continue;
+      const a = along(x, z);
+      // Paving height at the quay, sampled a little inland.
+      const top = Math.round(surfaceElevation(x + (z < 168 ? -0.3 : -0.3), z + (z < 168 ? -0.3 : 0)) * 5) / 5;
+      for (let j = 0; j < t.sy; j++) {
+        const y = t.y(j);
+        let m = 0;
+        if (y < top) {
+          // Face: only where the 20 cm quay leaves water or air in front of the smooth line.
+          if (s < 0.0667 && !solidAt(b, x, y, z)) {
+            const course = Math.floor((y + 1.2) * CELLS / 4);
+            m = y < -1.0 ? algae : (Math.floor(a * CELLS / 9) + course) % 2 === 0 && Math.floor((y + 1.2) * CELLS) % 4 === 0 ? concrete : course % 5 === 0 ? tile : stone;
+          }
+        } else if (y < top + 0.1333) m = s < -0.1 ? concrete : stone;
+        else if (s > 0.0667 && s < 0.2 && y < top + 1.1333) {
+          const post = Math.floor(a * CELLS + 1e-6) % 18 < 2;
+          const rail = y >= top + 1.0 || Math.abs(y - (top + 0.6)) < 0.0667;
+          if (post || rail) m = post && y >= top + 1.0667 ? brass : iron;
+        }
+        if (m) t.set(i, j, k, m);
+      }
+    }
+  }
+  return t;
+}
+
+export function southEastSeawall(b: CityBuilder) {
+  placeOwn(b, seawallTemplate(b, 147.4, 160.6, 155.8, 168.2), 'district', [0, 0], { cullDistanceM: 60 });
+  placeOwn(b, seawallTemplate(b, 147.4, 148.6, 168.2, 179.2), 'district', [0, 0], { cullDistanceM: 60 });
 }

@@ -1797,9 +1797,10 @@ function drawCommercialFace(c: FineCarver, d: FaceDesign, offset: number): void 
 
 /** The fire escape on the east face of a Chinatown shop, as its own shared volume beside the shallow alley face. */
 function fireEscape(b: CityBuilder, lot: CommercialLot): void {
-  // Cells: x 0 .. 2 are the wall layer and x 3 .. 27 the decks; z runs south from the first edging cell.
+  // Cells: x 0 .. 2 are the wall layer and x 3 .. 25 the decks, ladder included; z runs south from the
+  // first edging cell; y from 2.4 m under the lowest deck.
   const first = 3;
-  const dims: [number, number, number] = [PER_VOXEL + 25, 60 * (lot.floors - 1) + 17, 147 - first];
+  const dims: [number, number, number] = [PER_VOXEL + 23, 60 * (lot.floors - 1) + 17, 106 - first];
   const placement: FinePlacement = { origin: [lot.east - 0.2, lot.base, lot.z + 0.2 + first * FINE_CELL_M], turns: 0 };
   const volume = fineTemplate(b, `fire-escape:${lot.floors}`, dims, placement, (c) =>
     drawFireEscape((x, y, z, m) => c.set(x + PER_VOXEL, y, z - first, m), lot.floors),
@@ -1808,9 +1809,12 @@ function fireEscape(b: CityBuilder, lot: CommercialLot): void {
 }
 
 /**
- * Galvanized railings, stringers, handrails and wall brackets round the 20 cm fire-escape decks and
- * flights on the east face of a Chinatown shop, which stay coarse for footing. `put` takes cells east
- * of the lot line (x), up from the lot base (y) and south of the lot's north line plus 20 cm (z).
+ * Galvanized railings, stringers, handrails and wall brackets round the 20 cm fire-escape decks on the
+ * east face of a Chinatown shop. Each deck is 1.4 m deep (z + 0.4 .. z + 7.2) and stays coarse for
+ * footing; an upper deck reaches the one below by a 45 degree flight in its outer strip, and the lowest
+ * deck carries a raised drop ladder at its north end, so nothing comes down to the alley or crosses the
+ * storefront. `put` takes cells east of the lot line (x), up from the lot base (y) and south of the
+ * lot's north line plus 20 cm (z).
  */
 function drawFireEscape(put: (x: number, y: number, z: number, m: number) => void, floors: number): void {
   const box = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, m: number) => {
@@ -1818,28 +1822,42 @@ function drawFireEscape(put: (x: number, y: number, z: number, m: number) => voi
   };
   for (let level = 1; level < floors; level++) {
     const deck = 60 * level;
-    // Edging on the deck's outer face, a three-rail balustrade round its open sides.
-    box(24, deck - 3, 3, 25, deck, 96, steel);
-    for (let z = 3; z < 96; z++)
+    const flight = level > 1;
+    // Edging over the deck's outer face, a three-rail balustrade along it and across both ends.
+    box(21, deck - 3, 3, 22, deck, 105, steel);
+    box(0, deck - 3, 105, 22, deck, 106, steel);
+    for (let z = 3; z < 105; z++)
       for (let h = deck; h < deck + 16; h++) {
         const rail = h === deck || h === deck + 8 || h === deck + 15;
-        if (rail || (z - 3) % 4 === 0 || z === 95) put(23, h, z, steel);
+        if (rail || (z - 3) % 4 === 0 || z === 104) put(20, h, z, steel);
       }
-    for (const z of [3, 95])
-      for (let x = 0; x < 24; x++) for (let h = deck; h < deck + 16; h++) if (h === deck + 8 || h === deck + 15 || x % 4 === 0) put(x, h, z, steel);
+    for (const z of [3, 104])
+      for (let x = 0; x < 20; x++) for (let h = deck; h < deck + 16; h++) if (h === deck + 8 || h === deck + 15 || x % 4 === 0) put(x, h, z, steel);
     // Raking wall brackets under the deck.
-    for (const z of [9, 90])
-      for (let x = 0; x < 23; x++) {
-        const h = deck - 18 + Math.round((x * 15) / 22);
+    for (const z of [9, 98])
+      for (let x = 0; x < 21; x++) {
+        const h = deck - 18 + Math.round((x * 15) / 21);
         box(x, h, z, x + 1, h + 2, z + 1, iron);
       }
-    // The flight below the deck: an outer stringer, a stepped handrail and a baluster per tread.
-    for (let z = 97; z < 147; z++) {
-      const tread = deck - 3 * Math.floor((z - 27) / 6);
-      box(21, tread - 6, z, 22, tread, z + 1, steel);
-      const rail = deck + 13 - Math.floor((z - 27) / 2);
-      box(21, rail, z, 22, rail + 2, z + 1, steel);
-      if ((z - 27) % 6 === 3) box(21, tread, z, 22, rail, z + 1, steel);
+    if (flight) {
+      // A guard along the inner edge of the opening, open at its north end where the flight starts.
+      for (let z = 45; z < 105; z++)
+        for (let h = deck; h < deck + 16; h++) if (h === deck + 8 || h === deck + 15 || (z - 45) % 4 === 0) put(8, h, z, steel);
+      // Stringers and handrails both sides of the flight.
+      for (let z = 45; z < 105; z++) {
+        const tread = deck - 3 * (Math.floor((z - 45) / 3) + 1);
+        for (const x of [8, 21]) box(x, tread - 5, z, x + 1, tread + 1, z + 1, steel);
+        const rail = deck + 11 - (z - 45);
+        for (const x of [8, 21]) {
+          if (rail < deck) box(x, rail, z, x + 1, rail + 2, z + 1, steel);
+          if ((z - 45) % 6 === 1 && rail < deck) box(x, tread + 1, z, x + 1, rail, z + 1, steel);
+        }
+      }
+    } else {
+      // Drop ladder at the north end, raised 1.6 m above the shopfront.
+      for (const z of [5, 14]) box(22, deck - 36, z, 23, deck + 16, z + 1, steel);
+      for (let h = deck - 34; h < deck + 14; h += 4) box(22, h, 6, 23, h + 1, 14, iron);
+      box(21, deck + 14, 5, 22, deck + 16, 15, steel);
     }
   }
 }

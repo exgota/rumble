@@ -1,7 +1,7 @@
-import { CityBuilder, air, brass, brick, glass, iron, mint, oak, red, slate, smoked, steel, terracotta, trim, walnut } from './city_construction';
+import { CityBuilder, air, brass, brick, glass, iron, mint, oak, red, slate, smoked, steel, terracotta, tile, trim, walnut } from './city_construction';
 import { masonry } from './city_blocks';
 import { links, parcels, snap, type Parcel } from './city_survey';
-import { GALLERY_COLUMNS, PIER_CRATES, PIER_DECKS, bridgeBearings, canneryDetail, industrialFacade, onHingedLeaf, pierDetail, serviceBridge } from './fine_bell_waterfront';
+import { CANNERY_CRATES, CRANE_STAIR_FOOTINGS, GALLERY_COLUMNS, PIER_CRATES, PIER_DECKS, bridgeBearings, canneryDetail, industrialFacade, onHingedLeaf, pierDetail, serviceBridge } from './fine_bell_waterfront';
 
 export function cannery(b: CityBuilder, lot: Parcel) {
   masonry(b, lot, brick, iron);
@@ -23,16 +23,19 @@ export function cannery(b: CityBuilder, lot: Parcel) {
     b.box(end - 0.2, 12.8, 72, end, 14.4, 104, smoked);
     b.box(end - 0.4, 14.2, 72, end, 14.4, 104, steel);
   }
-  // Catwalks, stairs and crate cores. Trusses, railings, hangers and the crates' faces are fine detail.
+  // Catwalks and crate cores. Stairs, trusses, railings, hangers and the crates' faces are fine detail.
   for (const x of [125, 143]) {
     b.box(x, 8.4, 73, x + 2, 8.8, 103, iron);
-    b.stairs(x === 125 ? 125 : 142, 4.8, 75, steel);
+    // The north stub is let into the end wall.
+    b.box(x, 8.4, 72.4, x + 2, 8.8, 73, iron);
+    // The stairwell: a fine steel flight climbs along the gallery line through this opening.
+    b.box(x, 8.4, 75, x + 2, 8.8, 80.8, air);
     // Past the stairwell the gallery stands on two columns.
     for (const z of GALLERY_COLUMNS) b.post(x === 125 ? 126.7 : 143.3, 4.8, z, 8.4, 0.2, iron);
   }
   b.box(125, 8.4, 99, 145, 8.8, 101, iron);
   for (const x of [125, 143])
-    for (const z of [82, 92, 96, 100]) b.box(x, 4.8, z, x + 1.6, z === 92 ? 6.2 : 7.8, z + 1.6, oak);
+    for (const z of CANNERY_CRATES) b.box(x, 4.8, z, x + 1.6, z === 92 ? 6.2 : 7.8, z + 1.6, oak);
   canneryDetail(b);
 }
 
@@ -46,10 +49,10 @@ export function piers(b: CityBuilder) {
         b.box(a, 2.4, z, a + 0.2, 2.8, south, iron);
         continue;
       }
-      // Staggered 2.4 m boards in the fine deck's tones: mostly walnut, some oak, a few weathered grey.
+      // Staggered 2.4 m boards in weathered tones: walnut with a few darkened boards.
       for (let c = z - (column % 4) * 0.6; c < south - 0.01; c += 2.4) {
         const tone = (column * 7 + Math.round(c * 5) * 3) % 11;
-        b.box(a, 2.4, Math.max(z, c), a + 0.2, 2.8, Math.min(south, c + 2.4), tone < 6 ? walnut : tone < 9 ? oak : slate);
+        b.box(a, 2.4, Math.max(z, c), a + 0.2, 2.8, Math.min(south, c + 2.4), tone < 9 ? walnut : tile);
       }
     }
     for (const side of [z, south - 0.4]) b.box(x, 2, side, east, 2.4, side + 0.4, walnut);
@@ -68,12 +71,8 @@ export function piers(b: CityBuilder) {
       b.box(173, 10, z - 0.4, 179, 10.8, z + 0.4, terracotta);
       b.box(174.8, 10.4, z - 2, 177.2, 10.8, z + 2, iron);
     }
-  for (const z of [89, 118]) {
-    b.box(173.2, 2.8, z, 178.8, 3.2, z + 4, iron);
-    for (let i = 0; i < 2; i++) b.stairs(174.2, 2.8 + i * 4, z - 1, steel);
-    // A stair post carries the upper flight from the landing.
-    b.post(177.5, 3.2, z + 0.1, 10, 0.2, iron);
-  }
+  // The fine stair tower to the crane walkway stands on these pads; pier 2 has a caged ladder.
+  for (const [x, z] of CRANE_STAIR_FOOTINGS) b.box(x, 2.8, z, x + 0.2, 3.0, z + 0.2, iron);
   b.box(174.4, 12, 103, 177.6, 12.6, 106, terracotta);
   b.post(176, 6.4, 104.6, 12.4, 0.2, iron);
   b.post(176, 6.2, 104.6, 6.6, 0.8, brass);

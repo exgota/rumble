@@ -1,4 +1,4 @@
-import { detailBounds, placedCell, yieldFilledCells, type QuarterTurns } from './architectural_detail';
+import { detailBounds, placedCell, yieldFilledCells, type ArchitecturalDetail, type QuarterTurns } from './architectural_detail';
 import {
   type CityBuilder,
   brass,
@@ -83,7 +83,43 @@ function assemble(builder: CityBuilder, first: number) {
  */
 function yieldToDistricts(builder: CityBuilder, first: number) {
   const details = builder.world.architecturalDetails;
-  if (details.length === first + 1) yieldFilledCells(details[first], details.slice(0, first));
+  if (details.length !== first + 1) return;
+  if (yieldFilledCells(details[first], details.slice(0, first))) dropUnsupported(builder, details[first]);
+}
+
+/** Clear the pieces of an assembled (unturned) installation that a yield left without 20 cm support. */
+function dropUnsupported(builder: CityBuilder, detail: ArchitecturalDetail) {
+  const { volume, origin } = detail;
+  const { sx, sy, sz, data } = volume;
+  const size = volume.voxelSizeM;
+  const voxel = (x: number, y: number, z: number) => [Math.floor((origin[0] + (x + 0.5) * size + 96) * 5), Math.floor((origin[1] + (y + 0.5) * size) * 5) + 20, Math.floor((origin[2] + (z + 0.5) * size + 105.6) * 5) + 32];
+  const anchored = (x: number, y: number, z: number) => {
+    const [i, j, k] = voxel(x, y, z);
+    const w = builder.world;
+    return !!(w.get(i, j, k) || w.get(i, j - 1, k) || w.get(i, j + 1, k) || w.get(i - 1, j, k) || w.get(i + 1, j, k) || w.get(i, j, k - 1) || w.get(i, j, k + 1));
+  };
+  const seen = new Uint8Array(data.length);
+  for (let start = 0; start < data.length; start++) {
+    if (!data[start] || seen[start]) continue;
+    const piece = [start];
+    seen[start] = 1;
+    let supported = false;
+    for (let n = 0; n < piece.length; n++) {
+      const index = piece[n];
+      const x = index % sx, y = Math.floor(index / sx) % sy, z = Math.floor(index / (sx * sy));
+      if (!supported && anchored(x, y, z)) supported = true;
+      for (const [dx, dy, dz] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) {
+        const X = x + dx, Y = y + dy, Z = z + dz;
+        if (X < 0 || Y < 0 || Z < 0 || X >= sx || Y >= sy || Z >= sz) continue;
+        const next = X + sx * (Y + sy * Z);
+        if (data[next] && !seen[next]) {
+          seen[next] = 1;
+          piece.push(next);
+        }
+      }
+    }
+    if (!supported) for (const index of piece) data[index] = 0;
+  }
 }
 
 // Five-row enamel lettering, read from the street.
@@ -256,7 +292,7 @@ export function buildCohesiveOpeningCover(builder: CityBuilder) {
     // screens, fine_bell_waterfront.ts canneryDetail). Their main cores and inner flanks stay bare here.
     const inside = name === 'south' || name === 'east';
     // Main installations stay until their 20 cm cores are too far away to read across a street.
-    const reach = 110;
+    const reach = 100;
     function wrap(along: number, across: number, length: number, breadth: number, height: number, bays: Bay[]) {
       const first = builder.world.architecturalDetails.length;
       const centreX = x + (horizontal ? along : across),
@@ -337,6 +373,8 @@ function streetFurniture() {
     brush.box(0, 0, 1, 6, 7, 7, iron).box(2, 7, 3, 4, 63, 5, iron);
     brush.box(1, 53, 3, 39, 55, 5, iron);
     enamel(brush, 'BELL', 13, 55, 4, pine);
+    // An opaque back plate, so the board reads blank from behind.
+    brush.box(4, 55, 3, 23, 62, 4, iron);
     brush.box(32, 39, 2, 39, 54, 6, iron);
     for (const y of [40, 45, 50]) {
       brush.box(34, y, 6, 37, y + 3, 7, y === 45 ? warm : glass);
@@ -513,7 +551,8 @@ export function dressUrbanCohesion(builder: CityBuilder, seed: number) {
   ] as const)
     place(bistro, x, z, turn, 45);
 
-  const awnings = [terracotta, pine, brick, cream].map((color) => template(45, 13, 23, (brush) => canvas(brush, 45, 12, color)));
+  // 2.6 m shades fit between the fish hall's pilasters, above the window lintels and under the belt.
+  const awnings = [terracotta, pine, brick, cream].map((color) => template(39, 13, 23, (brush) => canvas(brush, 39, 12, color)));
   for (const row of [8, 28, 80]) {
     const first = builder.world.architecturalDetails.length;
     for (const lot of parcels) {
@@ -533,11 +572,14 @@ export function dressUrbanCohesion(builder: CityBuilder, seed: number) {
     const count = Math.floor((lot.east - lot.x) / 3);
     const first = builder.world.architecturalDetails.length;
     for (let index = 0; index < count; index++) {
+      // The doorway bay keeps its own surround; no shade or arm crosses it.
+      if (index === Math.floor(count / 2)) continue;
       const x = snap(lot.x + ((index + 0.5) * (lot.east - lot.x)) / count);
       if (street(x) > lot.base + 0.4) continue;
-      mount(builder, awnings[(lot.id + seed) & 3], x, lot.base + 2.4, lot.south, 0, 75);
+      mount(builder, awnings[(lot.id + seed) & 3], x, lot.base + 3.1333, lot.south, 0, 75);
     }
     assemble(builder, first);
+    yieldToDistricts(builder, first);
   }
 }
 

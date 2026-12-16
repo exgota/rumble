@@ -21,7 +21,8 @@ import {
   walnut,
   warm,
 } from './city_construction';
-import { crate, lounge, rug, table } from './city_furniture';
+import { lounge, rug, table } from './city_furniture';
+import { entryFlight, fineStairs, gateCourtFurniture, gateWindowLattices, industrialInterior, industrialStair } from './fine_bell_waterfront';
 import { snap, street, type Parcel } from './city_survey';
 import {
   COMMERCIAL_BULKHEAD,
@@ -72,9 +73,23 @@ export function masonry(b: CityBuilder, lot: Parcel, wall: number, finish: numbe
           if (entry) {
             face(center - 1.2, y, -0.6, center + 1.2, y + 2.8, 0.2, air);
             const outer = parallel ? edge : center;
-            for (let step = 0; step < Math.round(5 * (base - street(outer))); step++) {
-              face(center - 1.2, y - 0.4 - step * 0.2, step * 0.4, center + 1.2, y - 0.2 * step, step * 0.4 + 0.4, stone);
-            }
+            const steps = Math.round(5 * (base - street(outer)));
+            if (parallel && steps > 0) {
+              // On the east and west faces the street is level along the wall: a landing at the door
+              // and a flight along the facade, 1.2 m deep, so no stair reaches across an alley. The
+              // fine treads are the top 20 cm of each step (`entryFlight`).
+              const ground = snap(Math.min(street(edge), street(edge + side * 1.4))) - 0.2;
+              const dir = center - 1.2 - 0.4 * (steps - 1) >= start + 0.4 ? -1 : 1;
+              face(center - 1.2, ground, 0, center + 1.2, y - 0.2, 1.2, stone);
+              for (let k = 1; k < steps; k++) {
+                const a = dir < 0 ? center - 1.2 - 0.4 * k : center + 1.2 + 0.4 * (k - 1);
+                face(a, ground, 0, a + 0.4, y - 0.2 * k - 0.2, 1.2, stone);
+              }
+              entryFlight(b, edge, center, y, steps, side as 1 | -1, dir);
+            } else
+              for (let step = 0; step < steps; step++) {
+                face(center - 1.2, y - 0.4 - step * 0.2, step * 0.4, center + 1.2, y - 0.2 * step, step * 0.4 + 0.4, stone);
+              }
           } else {
             const sill = y + 1;
             face(center - half, sill, -0.4, center + half, y + 3, 0, air);
@@ -190,7 +205,8 @@ export function block(b: CityBuilder, lot: Parcel) {
   const columns: Array<[number, number]> = [];
   for (let level = 0; level < floors; level++) {
     const y = base + level * 4;
-    if (deep) {
+    if (deep && !fine) industrialStair(b, lot, level);
+    else if (deep) {
       b.stairs(x + 0.8, y, z + 1.8, market ? steel : oak);
       // In the fine lots the balusters, rails and handrails are fine (`commercialInterior` places
       // the stair template); the treads, landing and newels stay for footing.
@@ -204,13 +220,17 @@ export function block(b: CityBuilder, lot: Parcel) {
       if (fine) b.box(x + 0.8, y, z + 7.2, x + 1.2, y + 1.6, z + 7.6, air);
     }
     if (market && level > 0) {
-      const end = east + 0.8;
-      // Deck, door and flight stay coarse for footing; railings and brackets are fine (`drawFireEscape`).
-      b.box(east, y - 0.2, z + 0.4, end + 0.8, y, z + 6.6, iron);
+      // A 1.4 m deck at each upper storey; an upper deck reaches the one below by a 45 degree flight
+      // in its outer strip. Decks and treads stay coarse for footing; railings, stringers, brackets
+      // and the lowest deck's drop ladder are fine (`drawFireEscape`).
+      b.box(east, y - 0.2, z + 0.4, east + 1.4, y, z + 7.2, iron);
       b.box(east - 0.6, y, z + 1, east + 0.2, y + 2.6, z + 2.8, air);
-      for (let step = 0; step < 20; step++) {
-        const top = y - step * 0.2;
-        b.box(east, top - 0.4, z + 2 + step * 0.4, east + 1.4, top, z + 2.4 + step * 0.4, steel);
+      if (level > 1) {
+        b.box(east + 0.6, y - 0.2, z + 3, east + 1.4, y, z + 7, air);
+        for (let step = 0; step < 20; step++) {
+          const top = y - 0.2 * (step + 1);
+          b.box(east + 0.6, top - 0.4, z + 3 + 0.2 * step, east + 1.4, top, z + 3.2 + 0.2 * step, steel);
+        }
       }
     }
     if (fine) {
@@ -230,17 +250,9 @@ export function block(b: CityBuilder, lot: Parcel) {
       rug(b, east - 5, y, south - 5, 4, 3, red);
       lounge(b, east - 4.6, y, south - 4, slate);
       if (wide) table(b, east - 3, y, z + 3);
-    } else if (purpose === 'loft') {
-      if (wide) {
-        table(b, east - 3, y, z + 3.2, 3, true, true);
-        b.box(east - 5.4, y, z + 6, east - 0.4, y + 3.6, z + 6.2, cream);
-        b.box(east - 4.8, y + 1.2, z + 5.8, east - 1, y + 2.8, z + 6, stone);
-      }
-      if (south - z > 10) lounge(b, x + 1, y, south - 4, [mint, slate, terracotta][id % 3]);
-      if (east - x >= 10 && south - z >= 14) table(b, east - 3, y, south - 5, 3);
     } else {
-      for (let i = x + 1; i < east - 2; i += 4) crate(b, i, y, south - 3);
-      if (wide) table(b, east - 3.6, y, z + 2.8, 3.2, false);
+      // Loft, fish and sail storeys are dressed at 1/15 m.
+      industrialInterior(b, lot, level);
     }
     for (let i = x + 5.6; i < east - 2; i += 5.6) {
       b.box(i, y + 3.4, z, i + 0.4, y + 3.8, south, walnut);
@@ -254,6 +266,8 @@ export function block(b: CityBuilder, lot: Parcel) {
   }
   if (purpose === 'fish' || purpose === 'sail') {
     for (let line = x; line < east; line += 1.6) b.box(line, roof, z, line + 1.4, roof + 0.2, south, mint);
+    // The seams stop around the roof stair house.
+    if (deep) b.box(x + 0.4, roof, z + 0.4, x + 4.6, roof + 0.2, z + 8, air);
   }
   if (fine) {
     // The flight from the top storey arrives in an enclosed bulkhead with a door onto the roof,
@@ -268,13 +282,14 @@ export function block(b: CityBuilder, lot: Parcel) {
     const [c0, c1, d0, d1] = COMMERCIAL_CHIMNEY_CORE;
     b.box(east + c0, roof, z + d0, east + c1, roof + VICTORIAN_CHIMNEY_CORE_TOP_M, z + d1, brick);
   } else {
-    b.box(east - 3, roof, z + 1, east - 1, roof + 1, z + 2.6, slate);
-    for (let i = 0; i < 4; i++) b.box(east - 2.8 + i * 0.4, roof + 1, z + 1.2, east - 2.6 + i * 0.4, roof + 1.2, z + 2.4, iron);
+    // A roof vent at the south end, clear of the stair house.
+    b.box(east - 3, roof, south - 2.6, east - 1, roof + 1, south - 1, slate);
+    for (let i = 0; i < 4; i++) b.box(east - 2.8 + i * 0.4, roof + 1, south - 2.4, east - 2.6 + i * 0.4, roof + 1.2, south - 1.2, iron);
   }
   if (fine) {
     clearFacadeLayer(b, lot);
     // Each fire-escape deck bears on an iron ledger let into the cleared layer, back to the inner wall.
-    if (market) for (let level = 1; level < floors; level++) b.box(east - 0.2, base + level * 4 - 0.2, z + 0.4, east, base + level * 4, z + 6.6, iron);
+    if (market) for (let level = 1; level < floors; level++) b.box(east - 0.2, base + level * 4 - 0.2, z + 0.4, east, base + level * 4, z + 7.2, iron);
     commercialFacades(b, lot, wall);
     commercialInterior(b, lot, { columns, doors, deep });
     commercialRoof(b, lot, deep);
@@ -295,6 +310,8 @@ export function tank(b: CityBuilder) {
     }
   waterTank(b);
 }
+
+const STAIR_GUARD_ALL = 15;
 
 export function gate(b: CityBuilder, lot: Parcel) {
   b.floor(lot, 0, stone);
@@ -338,8 +355,9 @@ export function gate(b: CityBuilder, lot: Parcel) {
     // The portal under the arcade; its lintel, brackets and name board are fine (`gateArcade`).
     b.box(93, 5.2, end - 0.4, 99, 8.6, end + 0.8, air);
   }
-  b.stairs(80.6, 5.2, 24.8, oak);
-  b.stairs(108, 5.2, 39.4, oak, true);
+  // The hall stairs are enclosed; a short cull keeps the court poses inside the renderer row budget.
+  fineStairs(b, 80.8, 5.2, 24.8, 'lacquer', false, STAIR_GUARD_ALL, 22);
+  fineStairs(b, 107.8, 5.2, 39.4, 'lacquer', true, STAIR_GUARD_ALL, 22);
   // Arcades along both ends: 20 cm column cores and pent-roof cores under fine columns, tiles,
   // dougong, lanterns and the portal (`gateArcade`), the south drawn and the north turned to it.
   for (const edge of [23.6, 46.4]) {
@@ -350,15 +368,12 @@ export function gate(b: CityBuilder, lot: Parcel) {
   }
   for (const side of ['south', 'north'] as const) gateColonnade(b, side);
   for (const rect of GATE_ROOFS) gateRoof(b, rect);
-  for (const z of [28, 42]) {
-    b.railing(86, z, 106, z, 9.2, red);
-    for (const x of [89, 102]) table(b, x, 5.2, z === 28 ? 26 : 44, 3.2, false);
-  }
+  for (const z of [28, 42]) b.railing(86, z, 106, z, 9.2, red);
   for (const x of [86, 106]) b.railing(x, 28, x, 42, 9.2, red);
   for (const x of [100, 106]) for (const z of [38, 42]) b.post(x, 5.2, z, 9.2, 0.6, red);
-  b.box(100, 5.2, 40, 105, 6.2, 41.2, walnut);
-  b.box(99.8, 6.2, 39.8, 105.2, 6.4, 41.4, stone);
-  for (const x of [101, 102, 103, 104]) b.post(x, 6.4, 40.4, 6.8, 0.6, oak);
+  // The tea bar, its stools and the court tea tables are fine; so are the 2F window lattices.
+  gateCourtFurniture(b);
+  gateWindowLattices(b);
   // Lantern strings over the lantern alley and across the street between the shop rows, wall to wall
   // below the lower roof of each pair. The other alleys carry wall lanterns on their facades.
   lanternStrings(b, [[161.8, 36.1, 166.2, 36.1, 9.2], [161.8, 39.1, 166.2, 39.1, 10.2], [161.8, 42.1, 166.2, 42.1, 9.2]]);

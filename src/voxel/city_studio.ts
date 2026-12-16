@@ -1,7 +1,7 @@
 import { yieldFilledCells, type ArchitecturalDetail, type ArchitecturalKind, type QuarterTurns } from './architectural_detail';
 import { CityBuilder, air, black, brick, cream, glass, iron, oak, slate, smoked, steel, stone, tile, walnut } from './city_construction';
 import { masonry } from './city_blocks';
-import { planter, table } from './city_furniture';
+import { table } from './city_furniture';
 import { point, snap, type Parcel } from './city_survey';
 import {
   CONFERENCE_POD,
@@ -39,6 +39,8 @@ import {
   skybridgeCoarseTop,
   skybridgeExtent,
   studioLoungeTemplate,
+  studioTerracePlantingTemplate,
+  studioRooflightTemplate,
   switchbackStairTemplate,
   type SwitchbackStairStyle,
   type BookcaseWall,
@@ -353,24 +355,16 @@ export function studio(b: CityBuilder, lot: Parcel) {
   sightlineScreens(b);
   // Switchback stairs between every floor up to the roof, along the east side of the court.
   switchbackStairs(b, 109.6, lot.base, 136, { finish: 'timber', reverse: false, storeys: STUDIO_STOREYS, upperGuards: true }, INTERIOR_CULL_M);
-  // Ridge rooflight with inset vents, an open middle and a planted terrace.
-  for (const edge of [87.8, 103.8]) b.box(edge, 17, 131, edge + 0.4, 18.2, 147, smoked);
-  for (const edge of [131, 146.8]) b.box(88, 17.2, edge, 104, 18.2, edge + 0.2, smoked);
-  for (let i = 0; i < 10; i++)
-    for (let j = 0; j < 10; j++) {
-      const a = 88 + i * 1.6,
-        c = 131 + j * 1.6;
-      if (i >= 2 && i < 8 && j >= 2 && j < 8) continue;
-      const top = i === 0 || i === 9 || j === 0 || j === 9 ? 18.4 : 18.6;
-      b.box(a, top - 0.2, c, a + 1.6, top, c + 1.6, smoked);
-      b.box(a, top - 0.4, c, a + 0.2, top, c + 1.6, steel);
-      b.box(a, top - 0.4, c, a + 1.6, top, c + 0.2, steel);
-    }
-  for (const edge of [124, 153]) for (const a of [80, 91, 102]) planter(b, a, 17.2, edge, 9, 1.4);
-  for (const side of [80, 110]) for (const c of [127, 138]) planter(b, side, 17.2, c, 1.6, 8);
+  // Glazed ridge rooflight round the open middle of the light court, and a planted terrace (fine).
+  place(b, 'interior', 87.8, 17.2, 130.8, studioRooflightTemplate(), { cullDistanceM: 44 });
+  // Terrace planters: stone boxes in 20 cm voxels, every planted bed in one fine volume.
+  const beds: [number, number, number, number][] = [];
+  for (const edge of [124, 153]) for (const a of [80, 91, 102]) beds.push([a, edge, 9, 1.4]);
+  for (const side of [80, 110]) for (const c of [127, 138]) beds.push([side, c, 1.6, 8]);
+  for (const [a, c, width, depth] of beds) b.box(a, 17.2, c, a + width, 17.8, c + depth, stone);
+  const relative = beds.map(([a, c, width, depth]) => [a - 80, c - 124, width, depth] as const);
+  place(b, 'interior', 80, 17.8, 124, studioTerracePlantingTemplate(31.6, 30.4, relative, 7), { cullDistanceM: 34 });
   for (const a of [83, 88, 98, 104]) table(b, a, 17.2, 128, 2);
-  for (const a of [86, 93, 100]) b.box(a, 17.2, 150, a + 4, 18.2, 152, slate);
-  for (let j = 0; j < 7; j++) b.box(86, 17 + j * 0.2, 150 + j * 0.2, 90, 17.4 + j * 0.2, 150.2 + j * 0.2, iron);
 }
 
 // ------------------------------------------------------------------------------------- research library
