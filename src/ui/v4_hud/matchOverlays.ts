@@ -4,6 +4,7 @@ import { weapon, WEAPONS, type WeaponId, type WeaponPair } from './weaponCatalog
 
 export interface DeathReport {
   cause: KnockoutCause;
+  rival?: boolean;
   speed?: number;
   weapon?: WeaponId;
   picks: WeaponPair;
@@ -76,7 +77,7 @@ export function deathCam(host: HTMLElement, events: { onSwap: (picks: WeaponPair
       swap.hidden = true;
       root.hidden = false;
       write(find('.cause b'), knockoutLabel(report.cause, report.speed));
-      find('.cause span').innerHTML = `KNOCKED OUT BY RIVAL ${report.weapon ? weapon(report.weapon).glyph : ''}`;
+      find('.cause span').innerHTML = report.rival ? `KNOCKED OUT BY RIVAL ${report.weapon ? weapon(report.weapon).glyph : ''}` : '';
       drain.style.width = '100%';
       render();
     },

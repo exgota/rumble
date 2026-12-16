@@ -675,10 +675,12 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
       // The death camera carries its own cause and picks; the combat HUD would sit under them.
       hud.show(false);
       const ko = state.koEvent;
+      const rival = !!ko && simulation!.mode !== 'solo' && ko.killerIndex >= 0 && simulation!.isEnemy(self(), ko.killerIndex);
       deathScreen.open({
+        rival,
         cause: ko ? KNOCKOUT_CAUSES[ko.cause] : 'damage',
         speed: ko?.impactSpeedMps || undefined,
-        weapon: ko ? (lastWeapon.get(ko.killerIndex) as PvpWeaponId | undefined) : undefined,
+        weapon: rival ? (lastWeapon.get(ko.killerIndex) as PvpWeaponId | undefined) : undefined,
         picks: [state.loadout.primary as PvpWeaponId, state.loadout.secondary as PvpWeaponId],
         seconds: state.phaseTimeLeftSec,
       });

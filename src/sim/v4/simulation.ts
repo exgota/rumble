@@ -1160,7 +1160,8 @@ export class V4Simulation implements CombatHost, MatchHost {
         this.physicsKo(player, 'BAY_DUNK');
         continue;
       }
-      if (feet[1] < SF_WORLD_BOUNDS.minY || Math.abs(feet[0]) > SF_WORLD_BOUNDS.maxX + 4 || feet[2] < SF_WORLD_BOUNDS.minZ - 4 || feet[2] > SF_WORLD_BOUNDS.maxZ + 4) this.physicsKo(player, 'BAY_DUNK');
+      if (feet[1] < SF_WORLD_BOUNDS.minY || Math.abs(feet[0]) > SF_WORLD_BOUNDS.maxX + 4 || feet[2] < SF_WORLD_BOUNDS.minZ - 4 || feet[2] > SF_WORLD_BOUNDS.maxZ + 4)
+        this.physicsKo(player, isBayWater(feet[0], feet[2]) ? 'BAY_DUNK' : 'ELIMINATION');
     }
     if (this.contacts.size > 64) for (const [key, contact] of this.contacts) if (this.tick - contact.tick > ticksFor(KO_RULES.crushRepeatSec)) this.contacts.delete(key);
   }
