@@ -1836,7 +1836,10 @@ export class RumbleV4Renderer {
     for (let i = 0; i < count; i++) {
       const d = this.debris[i];
       const o = i * DEBRIS_FLOATS;
-      D[o] = d.p[0]; D[o + 1] = d.p[1]; D[o + 2] = d.p[2]; D[o + 3] = d.size * puffScale(d);
+      // Only transient debris instances use this buffer. Structural islands stay opaque.
+      const distance = Math.hypot(d.p[0] - this.camPos[0], d.p[1] - this.camPos[1], d.p[2] - this.camPos[2]);
+      const lensScale = smoothStep(0.45, 1.8, distance);
+      D[o] = d.p[0]; D[o + 1] = d.p[1]; D[o + 2] = d.p[2]; D[o + 3] = d.size * puffScale(d) * lensScale;
       D[o + 4] = d.q[0]; D[o + 5] = d.q[1]; D[o + 6] = d.q[2]; D[o + 7] = d.q[3];
       d.detailThreshold ??= (d.life * 13.7) % 1;
       D[o + 8] = d.mat; D[o + 9] = d.detailThreshold;

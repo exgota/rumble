@@ -993,7 +993,7 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
     if (!simulation) return;
     frameMs += (Math.max(1, elapsed) - frameMs) * 0.05;
     // Age last frame's effects before this tick can spawn a new flash at t = 0.
-    renderer.update(seconds);
+    renderer.update(Math.max(0, elapsed / 1000));
     meshes.begin();
     draw(seconds);
     meshes.commit();

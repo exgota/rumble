@@ -1517,6 +1517,7 @@ vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
     if (e < blastCount && b.w == 0.0) {
       vec4 pulse = frame.blasts[e * 3 + 2];
       vec3 origin = ro - a.xyz;
+      float nearGain = smoothstep(3.5, 8.0, length(origin));
       float closest = -dot(origin, rd);
       vec3 nearPoint = origin + clamp(closest, 0.0, maxT) * rd;
       float distanceSquared = dot(nearPoint, nearPoint);
@@ -1524,7 +1525,7 @@ vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
       if (distanceSquared > reach * reach) { continue; }
       if (pulse.x > 0.0) {
         float falloff = max(0.0, 1.0 - distanceSquared / (0.36 * a.w * a.w));
-        acc += vec3(1.0, 0.98, 0.95) * (60.0 * pulse.x * falloff);
+        acc += vec3(1.0, 0.98, 0.95) * (60.0 * nearGain * nearGain * pulse.x * falloff);
       }
       if (pulse.z > 0.0 && pulse.y > 0.0) {
         vec3 contour = nearPoint;
@@ -1536,7 +1537,7 @@ vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
           vec3 tint = vec3(0.9, 0.96, 1.0);
           if ((uint(frame.blastInfo.y) & (1u << uint(e))) != 0u) { tint = vec3(0.48, 0.76, 1.0); }
           if ((uint(frame.blastInfo.z) & (1u << uint(e))) != 0u) { tint = vec3(1.0, 0.2, 0.12); }
-          acc += tint * (8.0 * pulse.z * exp(-separation * separation));
+          acc += tint * (8.0 * nearGain * pulse.z * exp(-separation * separation));
         }
       }
       float seconds = b.x * 0.3;
@@ -1562,7 +1563,7 @@ vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
         float energy = fuel + 0.43 * noise.g + 0.24 * (1.0 - length(local.xy));
         float band = 0.42 + 0.25 * step(0.32, energy) + 0.33 * step(0.49, energy);
         vec3 emission = blackbody(max(1450.0, pulse.w * band)) * (2.0 + 6.0 * band);
-        float opacity = burn * smoothstep(0.0, 0.045, fuel);
+        float opacity = nearGain * burn * smoothstep(0.0, 0.045, fuel);
         acc += trans * opacity * emission;
         trans *= 1.0 - opacity;
         break;

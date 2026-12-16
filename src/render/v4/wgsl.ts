@@ -2114,6 +2114,7 @@ fn explosions(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, jitter: f32) -> vec4<f32>
     if (b.w == 0.0 && b.z >= 0.0) {
       let pulse = frame.blasts[e * 3 + 2];
       let origin = ro - a.xyz;
+      let nearGain = smoothstep(3.5, 8.0, length(origin));
       let closest = -dot(origin, rd);
       let nearPoint = origin + clamp(closest, 0.0, maxT) * rd;
       let distanceSquared = dot(nearPoint, nearPoint);
@@ -2121,7 +2122,7 @@ fn explosions(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, jitter: f32) -> vec4<f32>
       if (distanceSquared > reach * reach) { continue; }
       if (pulse.x > 0.0) {
         let falloff = max(0.0, 1.0 - distanceSquared / (0.36 * a.w * a.w));
-        acc += vec3<f32>(1.0, 0.98, 0.95) * (60.0 * pulse.x * falloff);
+        acc += vec3<f32>(1.0, 0.98, 0.95) * (60.0 * nearGain * nearGain * pulse.x * falloff);
       }
       if (pulse.z > 0.0 && pulse.y > 0.0) {
         var contour = nearPoint;
@@ -2133,7 +2134,7 @@ fn explosions(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, jitter: f32) -> vec4<f32>
           var tint = vec3<f32>(0.9, 0.96, 1.0);
           if ((u32(frame.blastInfo.y) & (1u << u32(e))) != 0u) { tint = vec3<f32>(0.48, 0.76, 1.0); }
           if ((u32(frame.blastInfo.z) & (1u << u32(e))) != 0u) { tint = vec3<f32>(1.0, 0.2, 0.12); }
-          acc += tint * (8.0 * pulse.z * exp(-separation * separation));
+          acc += tint * (8.0 * nearGain * pulse.z * exp(-separation * separation));
         }
       }
       let seconds = b.x * 0.3;
@@ -2159,7 +2160,7 @@ fn explosions(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, jitter: f32) -> vec4<f32>
         let energy = fuel + 0.43 * noise.g + 0.24 * (1.0 - length(local.xy));
         let band = 0.42 + 0.25 * step(0.32, energy) + 0.33 * step(0.49, energy);
         let emission = blackbody(max(1450.0, pulse.w * band)) * (2.0 + 6.0 * band);
-        let opacity = burn * smoothstep(0.0, 0.045, fuel);
+        let opacity = nearGain * burn * smoothstep(0.0, 0.045, fuel);
         acc += trans * opacity * emission;
         trans *= 1.0 - opacity;
         break;
