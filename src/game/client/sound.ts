@@ -51,7 +51,6 @@ export class GameSound {
   private mixer?: Mixer;
   private volume = 0.8;
   private position: Vec3 = [0, 0, 0];
-  private right: Vec3 = [1, 0, 0];
   private previous = initialState();
   private readonly loops = new Map<string, Voice>();
   private readonly requested = new Set<string>();
@@ -73,14 +72,9 @@ export class GameSound {
       if (this.mixer) return;
       const mixer = this.mixer = new Mixer(context);
       mixer.setVolume(this.volume);
-      // A cache miss can still play immediately. Spread prewarming over idle frames.
-      const queue = Object.keys(registry) as Cue[];
-      const prepare = () => {
-        mixer.prepare(queue.shift()!);
-        if (queue.length) schedule();
-      };
-      const schedule = () => typeof requestIdleCallback === 'function' ? requestIdleCallback(prepare) : setTimeout(prepare, 32);
-      schedule();
+      void mixer.loadRecordings().then(missing => {
+        if (missing.length) console.warn('Using fallback audio for', missing);
+      });
     } catch (error) {
       console.warn('Audio is unavailable', error);
     }
@@ -91,17 +85,15 @@ export class GameSound {
     this.mixer?.setVolume(volume);
   }
 
-  listen(position: Vec3, right: Vec3) {
+  listen(position: Vec3, forward: Vec3, up: Vec3) {
     this.position = position;
-    this.right = right;
+    this.mixer?.listen(position, forward, up);
   }
 
   private placement(at?: Vec3, gain = 1, rate = 1) {
-    if (!at) return { distance: 0, pan: 0, gain, rate };
-    const x = at[0] - this.position[0], y = at[1] - this.position[1], z = at[2] - this.position[2];
-    const distance = Math.hypot(x, y, z);
-    const pan = (x * this.right[0] + y * this.right[1] + z * this.right[2]) / Math.max(1, distance);
-    return { distance, pan, gain, rate };
+    const [x, y, z] = this.position;
+    const distance = at ? Math.hypot(at[0] - x, at[1] - y, at[2] - z) : 0;
+    return { position: at, distance, gain, rate };
   }
 
   play(cue: Cue, at?: Vec3, gain = 1, rate = 1) {
