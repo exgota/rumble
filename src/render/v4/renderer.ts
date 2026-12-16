@@ -1537,6 +1537,8 @@ export class RumbleV4Renderer {
 
   // ---------------------------------------------------------------- render
 
+  stableProjection = false;
+
   private buildFrame(width: number, height: number): { viewProj: Mat4 } {
     const F = this.frame;
     const aspect = this.outputWidth / this.outputHeight;
@@ -1544,7 +1546,7 @@ export class RumbleV4Renderer {
     const view = lookAt(this.camPos, this.camTarget, this.camUp);
     const proj = perspectiveReversedInfinite(fovY, aspect, 0.05);
     if (this.resetHistoryNext) this.sampleIndex = 0;
-    const [dx, dy] = JITTER[this.sampleIndex++ % JITTER.length];
+    const [dx, dy] = this.stableProjection ? [0, 0] : JITTER[this.sampleIndex++ % JITTER.length];
     const jitterX = dx / width, jitterY = dy / height;
     F.set([jitterX, jitterY, F[FRAME.jitter], F[FRAME.jitter + 1]], FRAME.jitter);
     F.set([this.outputWidth, this.outputHeight, 1 / this.outputWidth, 1 / this.outputHeight], FRAME.outputSize);

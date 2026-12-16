@@ -150,6 +150,7 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
 
   let stage: Stage = 'menu';
   let settings = startingSettings;
+  let pausedImage = false;
   let renderScale = 1;
   let gameFieldOfView = 68;
   let horn: ReturnType<GameSound['play']>;
@@ -547,6 +548,7 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
 
   // ---------------------------------------------------------------- settings and size
   function resize() {
+    pausedImage = false;
     renderer.resize(innerWidth * renderScale, innerHeight * renderScale);
     camera.aspect = lobbyCamera.aspect = innerWidth / innerHeight;
     lobby.lobbyFieldOfView = menuFieldOfView(camera.aspect);
@@ -991,6 +993,11 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
     const seconds = Math.max(0, Math.min(0.1, elapsed / 1000));
     last = now;
     if (!simulation) return;
+    // The Solo drawer is a DOM layer. Hold the last submitted image, including camera effects.
+    const paused = stage === 'play' && simulation.mode === 'solo' && drawer.isOpen;
+    if (paused && pausedImage) return;
+    pausedImage = paused;
+    renderer.stableProjection = stage === 'menu' || paused;
     frameMs += (Math.max(1, elapsed) - frameMs) * 0.05;
     // Age last frame's effects before this tick can spawn a new flash at t = 0.
     renderer.update(Math.max(0, elapsed / 1000));
