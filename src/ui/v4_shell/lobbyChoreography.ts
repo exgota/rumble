@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { ActiveRagdoll } from '../../character/v4/activeRagdoll';
+import { ActiveRagdoll, dropDuration, dropTimeline } from '../../character/v4/activeRagdoll';
 import { setDummyOpacity, type DummyStyle } from '../../character/v4/hybridIII';
 import { buildWeaponViewmodelAsset } from '../../voxel/assets';
 import { CALIFORNIA } from '../../voxel/city_layout';
@@ -18,8 +18,10 @@ const landed = new THREE.Vector3(-1.63, 0.19, 1.16);
 const turnShift = 1.34;
 const walkDistance = 1.87;
 
-export const MATCH_CUT_SECONDS = 0.4;
-export const OCCLUSION_SECONDS = 0.16;
+// The actor holds the turn while the uninterrupted camera crosses the city.
+const travelStart = dropTimeline.walk[0];
+const travelSeconds = 2;
+export const MATCH_CUT_SECONDS = dropDuration + travelSeconds;
 
 export interface LobbyEvents {
   onGhostPass?: () => void;
@@ -56,12 +58,20 @@ export class LobbyChoreography {
   private anchor = new THREE.Vector3();
   private look = new THREE.Vector3();
   private elapsed = 0;
+  private destination?: THREE.Vector3;
+  private destinationYaw = 0;
+  private readonly flight = new THREE.Vector3();
+  private readonly orientation = new THREE.Quaternion();
+  private readonly heading = new THREE.Vector3();
 
   get transitionSeconds() {
     return this.elapsed;
   }
+  get overSpawn() {
+    return this.elapsed >= travelStart + travelSeconds / 2;
+  }
   get atDestination() {
-    return this.elapsed >= OCCLUSION_SECONDS;
+    return this.elapsed >= MATCH_CUT_SECONDS;
   }
   private sole = new THREE.Vector3();
 
@@ -131,13 +141,16 @@ export class LobbyChoreography {
     if (!this.spawned && this.actor.motion !== 'lobby_drop_in') this.actor.setMotion(active ? 'lobby_queue_shudder' : 'lobby_limp');
   }
 
-  matchFound() {
+  matchFound(eye?: THREE.Vector3, yaw = 0) {
+    this.destination = eye?.clone();
+    this.destinationYaw = yaw;
     if (!this.spawned && this.actor.motion !== 'lobby_drop_in') this.actor.setMotion('lobby_drop_in');
   }
 
   reset() {
     this.spawned = false;
     this.elapsed = 0;
+    this.destination = undefined;
     this.actor.body.root.visible = true;
     setDummyOpacity(this.actor.body.root, 1);
     this.actor.setMotion('lobby_limp', true);
@@ -181,21 +194,35 @@ export class LobbyChoreography {
     this.updateTraffic(seconds);
     if (this.spawned) return;
     const { camera, actor } = this;
-    actor.update(seconds);
+    const motionTime = (elapsed: number) => elapsed - Math.min(travelSeconds, Math.max(0, elapsed - travelStart));
+    const previous = motionTime(this.elapsed);
     const root = actor.body.root;
     if (actor.motion === 'lobby_drop_in') this.elapsed = Math.min(MATCH_CUT_SECONDS, this.elapsed + seconds);
-    const time = this.elapsed;
-    const slide = this.reducedMotion ? 0 : smoothstep(time, 0, 0.12);
+    const time = motionTime(this.elapsed);
+    actor.update(actor.motion === 'lobby_drop_in' ? time - previous : seconds);
+    const slide = smoothstep(time, ...dropTimeline.slide);
+    const turn = smoothstep(time, ...dropTimeline.turn);
+    const walk = smoothstep(time, ...dropTimeline.walk);
+    const travel = smoothstep(this.elapsed, travelStart, travelStart + travelSeconds);
+    const eye = this.destination ?? this.spawnEye();
+    const heading = this.heading.set(-Math.sin(this.destinationYaw), 0, -Math.cos(this.destinationYaw));
     root.position.lerpVectors(seated, landed, slide);
     // Slide across the fender before falling, so the far boot clears the shoulder.
     root.position.y = lerp(seated.y, landed.y, slide ** 3.1) + 0.112 * Math.sin(slide * Math.PI);
     root.position.x -= 0.42 * Math.sin(slide * Math.PI);
     root.position.applyAxisAngle(THREE.Object3D.DEFAULT_UP, this.cab.rotation.y).add(this.cab.position);
-    root.rotation.y = this.cab.rotation.y + 0.095;
+    root.position.x -= turnShift * turn;
+    root.rotation.y = lerp(this.cab.rotation.y + 0.095, Math.PI, turn);
+    if (travel >= 0.5) {
+      root.position.copy(eye).addScaledVector(heading, -walkDistance * (1 - walk));
+      root.position.y -= eyeHeight;
+      root.rotation.y += this.destinationYaw;
+    }
     // The loose get-up can swing a boot low, and the road always wins.
-    root.position.y += this.bootPenetrationDepth();
+    const floor = travel >= 0.5 ? eye.y - eyeHeight : 0;
+    root.position.y += Math.max(0, floor + this.bootPenetrationDepth());
     // In the menu the real grip follows the loose palm. The prop tips away as the body slips.
-    const slip = smoothstep(time, 0.015, 0.12);
+    const slip = smoothstep(time, ...dropTimeline.slide);
     const palm = actor.body.limbs[0].wrist;
     this.prop.position.set(0, -0.098, 0.023);
     this.scene.worldToLocal(palm.localToWorld(this.prop.position));
@@ -215,13 +242,30 @@ export class LobbyChoreography {
     if (!this.reducedMotion) {
       camera.position.x += Math.sin(this.time * 0.35) * 0.024;
       camera.position.y += Math.sin(this.time * 0.61) * 0.009;
-      const approach = smoothstep(time, 0.06, OCCLUSION_SECONDS);
-      camera.position.lerp(this.anchor.set(1.95, 0.76, 1.43), approach);
-      this.look.lerp(this.anchor.set(2.8, 0.74, 1.14), approach);
     }
+    // Pull clear of the hood, rise above the roofs and descend behind the local seat.
+    const follow = smoothstep(time, 0.25, travelStart);
+    camera.position.lerp(this.anchor.set(-0.9, 1.9, 3.6), follow);
+    this.look.lerp(this.anchor.set(0, 1.1, 0.6), follow);
     camera.lookAt(this.look);
-    root.visible = !this.atDestination;
-    if (time >= MATCH_CUT_SECONDS - 1e-9) {
+    const join = smoothstep(time, 2.15, dropDuration);
+    const target = this.flight.copy(eye).addScaledVector(heading, -(1 - join) * (1.5 + walkDistance * (1 - walk)));
+    target.y += (1 - join) * 0.65;
+    const span = target.distanceTo(camera.position);
+    const lift = Math.min(48, span * 0.5 + 8) * Math.sin(Math.PI * travel);
+    camera.position.lerp(target, smoothstep(travel, 0.16, 0.84));
+    camera.position.y += lift;
+    const arrival = this.orientation.setFromEuler(new THREE.Euler(-0.42 * (1 - join), this.destinationYaw, 0, 'YXZ'));
+    camera.quaternion.slerp(arrival, smoothstep(travel, 0.45, 0.96));
+    const tilt = Math.sin(Math.PI * travel);
+    camera.rotateX(-tilt * 1.04);
+    camera.fov = lerp(this.lobbyFieldOfView, this.gameplayFieldOfView, join);
+    camera.updateProjectionMatrix();
+    const opacity = (1 - smoothstep(time, 2.78, 2.97)) *
+      (1 - smoothstep(travel, 0.08, 0.22) + smoothstep(travel, 0.74, 0.9));
+    root.visible = opacity > 0;
+    if (actor.motion === 'lobby_drop_in') setDummyOpacity(root, opacity);
+    if (this.elapsed >= MATCH_CUT_SECONDS - 1e-9) {
       this.elapsed = MATCH_CUT_SECONDS;
       this.spawned = true;
       this.events.onFirstPerson?.();

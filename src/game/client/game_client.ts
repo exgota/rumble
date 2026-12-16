@@ -344,7 +344,8 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
     cutCompleted = cutSwitched = 0;
     controls.look(simulation!.players[self()].mover.yaw, 0);
     firstPerson.equip(simulation!.players[self()].loadout.primary, true);
-    lobby.matchFound();
+    const eye = new THREE.Vector3(...simulation!.snapshot().players[self()].eye);
+    lobby.matchFound(eye.applyMatrix4(lobbyFrame.clone().invert()), controls.yaw - LOBBY_YAW);
     horn = undefined;
   }
 
@@ -836,8 +837,6 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
     } else {
       const eye = simulation!.snapshot().players[self()].eye;
       camera.position.set(...eye);
-      if (stage === 'drop' && !settings.reducedMotion)
-        camera.position.y -= 0.18 * (1 - THREE.MathUtils.smoothstep(lobby.transitionSeconds, 0.16, MATCH_CUT_SECONDS));
       camera.rotation.set(controls.pitch, controls.yaw, 0, 'YXZ');
       camera.fov = gameFieldOfView + (settings.reducedMotion ? 0 : (state?.visor.fovBoostDeg ?? 0));
     }
@@ -856,7 +855,7 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
       if (stage === 'drop' && !horn && sound.play('matchFound')) horn = sound.play('foghorn', undefined, 0.85);
       const elapsed = (performance.now() - cutStarted) / 1000;
       lobby.update(stage === 'drop' ? Math.max(0, Math.min(MATCH_CUT_SECONDS, elapsed) - lobby.transitionSeconds) : seconds);
-      if (lobby.atDestination && !cutSwitched) {
+      if (lobby.arrived && !cutSwitched) {
         cutSwitched = performance.now() - cutStarted;
         renderer.resetTemporal();
       }
@@ -876,7 +875,8 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
     const inMenu = stage === 'menu' || (stage === 'drop' && !lobby.atDestination);
     const highResolution = settings.graphics === 'high' || settings.graphics === 'ultra';
     renderer.setResolutionFloor(highResolution ? (stage === 'menu' && renderer.backendKind === 'webgpu' ? 1 : 0.75) : 0);
-    if (inMenu) {
+    const staging = inMenu && !lobby.overSpawn;
+    if (staging) {
       snapshot.dummies = [];
       const clear = (vehicle: { position: Vec3 }) =>
         Math.hypot(vehicle.position[0] - LOBBY_ANCHOR[0], vehicle.position[2] - LOBBY_ANCHOR[2]) > LOBBY_CLEARING_M;
@@ -898,9 +898,9 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
     // Lobby set pieces live in the road frame.
     const transform = lobbyFrame;
     if (inMenu) meshes.add(lobby.actor.body.root, { transform });
-    lobby.cab.visible = lobby.prop.visible = inMenu;
-    lobby.cableCar.visible = inMenu;
-    if (!inMenu) lobby.ghost.visible = false;
+    lobby.cab.visible = lobby.prop.visible = staging;
+    lobby.cableCar.visible = staging;
+    if (!staging) lobby.ghost.visible = false;
     for (const [object, entity] of lobbyVolumes) {
       renderer.setEntityVisible(entity, object.visible);
       if (object.visible) {

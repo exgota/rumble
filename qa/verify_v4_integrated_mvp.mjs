@@ -99,12 +99,12 @@ async function play(page, mode) {
 // ------------------------------------------------------------------ Solo Sandbox
 function checkCut(result, label) {
   check(
-    label + ' match cut completes at 400 ms plus at most two frames',
-    result.cutSeconds === 0.4 &&
-      result.cutCompleted >= 399 &&
-      result.cutCompleted <= 400 + Math.max(50, 2 * result.frameMs) &&
-      result.cutSwitched >= 159 &&
-      result.cutSwitched < result.cutCompleted &&
+    label + ' continuous take arrives at the assigned eye after the actor finishes walking',
+    result.cutSeconds === 5.25 &&
+      result.cutCompleted >= 5249 &&
+      result.cutCompleted <= 5250 + Math.max(50, 2 * result.frameMs) &&
+      result.cutSwitched >= 5249 &&
+      result.cutSwitched <= result.cutCompleted &&
       result.sounds.matchFound > 0 &&
       result.sounds.foghorn > 0,
     JSON.stringify({ switchMs: result.cutSwitched, controlMs: result.cutCompleted, frameMs: result.frameMs, sounds: result.sounds })
@@ -127,7 +127,7 @@ async function verifySolo(page) {
 
   await play(page, 'SOLO');
   check('PLAY on SOLO starts the match cut', await reached(page, () => window.rumble.state().stage === 'drop', 1000));
-  await capture(page, '03_drop_in', 'Match found • shudder and fender cut');
+  await capture(page, '03_drop_in', 'Match found • shudder and drop');
   check('drop-in lands in first person', await reached(page, () => window.rumble.state().stage === 'play', 10000));
   await page.waitForTimeout(900);
   await capture(page, '04_solo_spawn', 'Solo Sandbox: 6 weapons, unlimited C4');
