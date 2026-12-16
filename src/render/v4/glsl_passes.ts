@@ -283,6 +283,8 @@ void main() {
   if ((material >= 14u && material <= 16u) || material == ${PLANE_BARK_MATERIAL}u) shape = vec3(0.52, 1.6 + 1.50 * aInfo.y, 0.34);
   if (material == 17u || material == 18u) shape = vec3(0.68, 1.24, 0.08);
   if (material == 33u) shape = vec3(0.78, max(1.0, aInfo.w), 0.78);
+  if (material == 42u || aInfo.w < 0.0) shape = vec3(1.0);
+  if (aInfo.z < 0.0) shape = vec3(0.78, max(1.0, aInfo.w), 0.78);
   vec3 local = (c - 0.5) * aPosSize.w * shape;
   vec3 wp = aPosSize.xyz + quatRotate(aRot, local);
   gl_Position = frame.viewProj * vec4(wp, 1.0);
@@ -290,9 +292,9 @@ void main() {
   vVoxelPos = c;
   vNormalId = face;
   vMat = uint(aInfo.x);
-  vAo = material == 33u ? aInfo.z : 1.0;
+  vAo = material == 33u || material == 42u || aInfo.z < 0.0 ? aInfo.z : 1.0;
   vWorldNormal = quatRotate(aRot, n);
-  vPreviousClip = frame.prevViewProj * vec4(aPreviousPosSize.xyz + quatRotate(aPreviousRot, local), 1.0);
+  vPreviousClip = frame.prevViewProj * vec4(aPreviousPosSize.xyz + quatRotate(aPreviousRot, (c - 0.5) * aPreviousPosSize.w * shape), 1.0);
   vKind = 3u;
 }
 `;
@@ -833,6 +835,14 @@ ${STREET.cabCrossings.map(([z, half]) => `        zebra = max(zebra, streetBand(
   else rough = mix(rough, metal > 0.5 ? 0.16 : 0.08, wet * wet);
   float emisOut = cinder ? 1.6 : emissive * (vKind == 2u ? 0.28 : 1.0);
   if (vKind == 3u && m == 33u) emisOut = 0.2 + 8.0 * vAo;
+  if (vKind == 3u && m == 42u) {
+    albedo = mix(p0.rgb, vec3(0.90, 0.22, 0.08), vAo);
+    occlusion = 1.0;
+  }
+  if (vKind == 3u && vAo < 0.0) {
+    emisOut = -vAo / (m == 26u ? 1.87 : 3.3);
+    occlusion = 1.0;
+  }
   if (anchored && m == 26u) emisOut *= 0.38;
   float kindFlag = architectural ? ${f(ARCHITECTURAL_ALPHA)} : (vKind != 0u ? 16.0 : 0.0) + (vKind == 2u ? 32.0 : 0.0);
   oAlbedo = vec4(sqrt(clamp(albedo, vec3(0.0), vec3(1.0))), occlusion);
@@ -1447,7 +1457,7 @@ vec4 portalView(vec3 ro, vec3 rd, PortalCrossing entry) {
   return vec4(color, travelled);
 }
 
-// Blackbody (Planck locus approximation, warm range only: 900-3200 K) -> linear RGB.
+// Blackbody (Planck locus approximation, 900-6500 K) -> linear RGB.
 vec3 blackbody(float tempK) {
   float t = clamp(tempK, 900.0, 3200.0) / 100.0;
   float r = 1.0;
@@ -1455,7 +1465,7 @@ vec3 blackbody(float tempK) {
   float b = clamp(0.543 * log(max(t - 10.0, 0.001)) - 1.196, 0.0, 1.0) * 0.6;
   vec3 c = srgbToLinear(vec3(r, g, min(b, g * 0.8)));
   float lum = pow(t / 32.0, 4.0);
-  return c * lum;
+  return mix(c * lum, vec3(1.0, 0.98, 0.95), clamp((tempK - 3200.0) / 3300.0, 0.0, 1.0));
 }
 
 float smokeCarve(vec3 p) {
@@ -1491,15 +1501,74 @@ const float NEAR_SMOKE_FLOOR = 0.32;
 vec4 explosions(vec3 ro, vec3 rd, float maxT, float jitter) {
   vec3 acc = vec3(0.0);
   float trans = 1.0;
-  int count = int(frame.frameInfo.z);
+  int blastCount = int(frame.frameInfo.w);
+  int count = blastCount + int(frame.frameInfo.z);
   vec3 sunE = frame.sunColor.rgb * frame.sunDir.w;
   float cosSun = dot(rd, frame.sunDir.xyz);
   // A camera inside a blast keeps a readable view: soot thins within a few
   // metres of the lens and total opacity never closes past the floor.
   bool inside = false;
   for (int e = 0; e < count; e++) {
-    vec4 a = frame.explosions[e * 2];
-    vec4 b = frame.explosions[e * 2 + 1];
+    int dustIndex = e - blastCount;
+    vec4 a = e < blastCount ? frame.blasts[e * 3] : frame.explosions[dustIndex * 2];
+    vec4 b = e < blastCount ? frame.blasts[e * 3 + 1] : frame.explosions[dustIndex * 2 + 1];
+    // Weapon flash and the grazing contour of the upper shock shell. Clamp the ray to
+    // visible depth and the launch plane so the same shell draws its footprint on the street.
+    if (e < blastCount && b.w == 0.0) {
+      vec4 pulse = frame.blasts[e * 3 + 2];
+      vec3 origin = ro - a.xyz;
+      float closest = -dot(origin, rd);
+      vec3 nearPoint = origin + clamp(closest, 0.0, maxT) * rd;
+      float distanceSquared = dot(nearPoint, nearPoint);
+      float reach = max(a.w * 1.35, pulse.y + 0.32);
+      if (distanceSquared > reach * reach) { continue; }
+      if (pulse.x > 0.0) {
+        float falloff = max(0.0, 1.0 - distanceSquared / (0.36 * a.w * a.w));
+        acc += vec3(1.0, 0.98, 0.95) * (60.0 * pulse.x * falloff);
+      }
+      if (pulse.z > 0.0 && pulse.y > 0.0) {
+        vec3 contour = nearPoint;
+        if (contour.y < 0.0 && abs(rd.y) > 0.0001) {
+          contour = origin + rd * clamp(-origin.y / rd.y, 0.0, maxT);
+        }
+        if (contour.y >= -0.001) {
+          float separation = (length(contour) - pulse.y) / 0.12;
+          vec3 tint = vec3(0.9, 0.96, 1.0);
+          if ((uint(frame.blastInfo.y) & (1u << uint(e))) != 0u) { tint = vec3(0.48, 0.76, 1.0); }
+          if ((uint(frame.blastInfo.z) & (1u << uint(e))) != 0u) { tint = vec3(1.0, 0.2, 0.12); }
+          acc += tint * (8.0 * pulse.z * exp(-separation * separation));
+        }
+      }
+      float seconds = b.x * 0.3;
+      if (seconds >= 0.25 || b.z <= 0.0) { continue; }
+      float burn = 1.0 - smoothstep(0.12, 0.25, seconds);
+      float growth = seconds < 0.1 ? 1.0 - 0.6 * exp(-seconds / 0.03) : 1.0 - 0.4 * smoothstep(0.1, 0.25, seconds);
+      float radius = a.w * growth;
+      vec3 offset = origin - vec3(0.0, 1.2 * a.w * seconds, 0.0);
+      float midpoint = -dot(offset, rd);
+      float chord = midpoint * midpoint + radius * radius - dot(offset, offset);
+      if (chord <= 0.0) { continue; }
+      float enter = max(0.0, midpoint - sqrt(chord));
+      float leave = min(maxT, midpoint + sqrt(chord));
+      if (leave <= enter) { continue; }
+      // March the front of the billows. Only an occupied sample pays for the heat bands.
+      vec3 phase = fract(vec3(0.121, 0.547, 0.337) * b.y) - vec3(0.0, seconds, 0.0);
+      float stride = (leave - enter) / 8.0;
+      for (int stepIndex = 0; stepIndex < 8; stepIndex++) {
+        vec3 local = (offset + rd * (enter + (float(stepIndex) + 0.5) * stride)) / radius;
+        vec4 noise = textureLod(uTurbulence, local * 0.34 + phase, 0.0);
+        float fuel = 0.86 - length(local) + (0.45 - noise.b) * 0.64 + (noise.r - 0.5) * 0.36 - (1.0 - burn) * 0.54;
+        if (fuel <= 0.0) { continue; }
+        float energy = fuel + 0.43 * noise.g + 0.24 * (1.0 - length(local.xy));
+        float band = 0.42 + 0.25 * step(0.32, energy) + 0.33 * step(0.49, energy);
+        vec3 emission = blackbody(max(1450.0, pulse.w * band)) * (2.0 + 6.0 * band);
+        float opacity = burn * smoothstep(0.0, 0.045, fuel);
+        acc += trans * opacity * emission;
+        trans *= 1.0 - opacity;
+        break;
+      }
+      continue;
+    }
     vec3 center = a.xyz;
     float R = a.w;
     float age = b.x;
@@ -1676,19 +1745,20 @@ void main() {
     c += pe * emisScale * 2.2;
     // Fireball light on surfaces: active fireballs act as unshadowed blackbody point lights with a
     // soft wrap, so facades, debris and the street pick up the warm blast glow.
-    int exCount = int(frame.frameInfo.z);
+    int exCount = int(frame.blastInfo.w);
     for (int e = 0; e < exCount; e++) {
-      vec4 ea = frame.explosions[e * 2];
-      vec4 eb = frame.explosions[e * 2 + 1];
+      vec4 ea = frame.blasts[e * 3];
+      vec4 eb = frame.blasts[e * 3 + 1];
       if (eb.z <= 0.0) continue;
-      float heat = pow(max(1.0 - eb.x, 0.0), 1.6) * eb.z;
-      if (heat < 0.02) continue;
+      float heat = eb.w > 0.0 ? pow(max(1.0 - eb.x, 0.0), 1.6) * eb.z : eb.z;
+      if (heat < 0.001) continue;
       vec3 toL = ea.xyz - wp;
       float d2 = dot(toL, toL);
+      if (d2 > ea.w * ea.w * (6.25 / 0.3025)) { continue; }
       vec3 Ld = toL * inversesqrt(max(d2, 1e-4));
       float R = ea.w;
       float wrap = max(dot(n, Ld) * 0.8 + 0.2, 0.0);
-      vec3 fireCol = blackbody(950.0 + 1880.0 * min(heat, 1.0));
+      vec3 fireCol = blackbody(max(frame.blasts[e * 3 + 2].w, 950.0 + 1880.0 * min(heat, 1.0)));
       float angle = R * R / (d2 + R * R);
       vec3 source = fireCol * heat * angle;
       c += albedo * kd * source * wrap * 5.0;
@@ -1752,7 +1822,10 @@ void main() {
   vec4 ex = explosions(cam, rd, sky ? 4000.0 : dist, ign);
   color = color * ex.a + ex.rgb;
   // The view through a portal moves unlike the wall behind it, so it barely keeps history.
-  float reactive = mix(smoothstep(1.7, 6.0, dot(color, vec3(0.2126, 0.7152, 0.0722))) * 0.75, 0.15, 1.0 - ex.a);
+  vec3 weights = vec3(0.2126, 0.7152, 0.0722);
+  float brightness = dot(color, weights);
+  float emissiveShare = clamp(dot(ex.rgb, weights) / max(0.001, brightness), 0.0, 1.0);
+  float reactive = max(smoothstep(1.7, 6.0, brightness) * 0.75, 0.6 * (1.0 - ex.a) * emissiveShare);
   oColor = vec4(color, throughPortal ? 0.85 : reactive);
 }
 `;
@@ -1826,7 +1899,7 @@ void main() {
   vec3 c = texelFetch(uSource, p, 0).rgb * frame.sunColor.w;
   vec3 bloom = textureLod(uBloom, uv, 0.0).rgb;
   float vd = length((uv - 0.5) * vec2(res.x / res.y, 1.0));
-  c = displayMap((c + bloom * 0.045) * (1.0 - frame.grade.w * smoothstep(0.45, 1.25, vd)));
+  c = displayMap((c + bloom * (0.045 + 0.10 * frame.blastInfo.x)) * (1.0 - frame.grade.w * smoothstep(0.45, 1.25, vd)));
   float dither = (fract(52.9829189 * fract(dot(fc, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
   oColor = vec4(c + dither, 1.0);
 }

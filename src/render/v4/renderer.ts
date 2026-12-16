@@ -8,7 +8,8 @@
  * blackbody explosion volumes, overhead wires and the seamless weather cycle.
  */
 import { VoxelMat, VOXEL_SIZE_M, type DynamicVoxelIslandDesc, type Quat, type Vec3, type VoxelCarveBeamOp, type VoxelCarveSphereOp } from '../../shared/v4_protocol';
-import { VOXEL_MATERIAL_MASK, assertWarmEmissivePalette, buildGpuPalette, materialSpec } from '../../voxel/materials';
+import { buildRenderPalette } from './palette';
+import { VOXEL_MATERIAL_MASK, assertWarmEmissivePalette, materialSpec } from '../../voxel/materials';
 import {
   carveArchitecturalDetails,
   detailBounds,
@@ -41,6 +42,7 @@ import {
   MAX_DEBRIS,
   MAX_ENTITIES,
   MAX_EXPLOSIONS,
+  MAX_DUST,
   MAX_PORTALS,
   MAX_SMOKE_CARVES,
   PORTAL_VECTORS,
@@ -203,6 +205,11 @@ interface DebrisParticle {
   ember?: number;
   /** Share of gravity cancelled by hot rising air. */
   lift?: number;
+  drag?: number;
+  sparkLife?: number;
+  hero?: boolean;
+  hotShell?: boolean;
+  shrink?: { delay: number; grow: number; hold: number; duration: number };
 }
 
 interface ExplosionInstance {
@@ -215,8 +222,41 @@ interface ExplosionInstance {
   smoke: number;
   /** Fixed age override (for stills). */
   frozenAge01?: number;
-  /** Cold plaster/dust haze: no emission, no blast growth, density scale in `intensity`. */
-  dust?: boolean;
+  ringTint?: 'ally' | 'enemy';
+}
+
+export interface BlastProfile {
+  puffs: readonly [number, number, number];
+  sparks: number;
+  chunks: number;
+  intensity: number;
+  trauma: number;
+  chargeSparks?: number;
+  shards?: number;
+}
+
+const standardBlast: BlastProfile = { puffs: [12, 10, 6], sparks: 60, chunks: 6, intensity: 1, trauma: 0.55 };
+export const blastProfiles: Record<string, BlastProfile> = {
+  rocket_launcher: standardBlast,
+  frag_mortar: { puffs: [14, 11, 7], sparks: 80, chunks: 8, intensity: 1.2, trauma: 0.65 },
+  c4: { puffs: [10, 8, 5], sparks: 50, chargeSparks: 20, chunks: 10, intensity: 1.3, trauma: 0.7 },
+  canister: { puffs: [14, 11, 7], sparks: 90, chunks: 4, shards: 6, intensity: 1.4, trauma: 0.7 },
+  cybercab: { puffs: [16, 12, 8], sparks: 120, chunks: 12, intensity: 1.6, trauma: 0.8 },
+  crane: { puffs: [10, 10, 10], sparks: 0, chunks: 0, intensity: 0, trauma: 0.45 },
+};
+
+function smoothStep(start: number, end: number, value: number): number {
+  const x = Math.min(1, Math.max(0, (value - start) / (end - start)));
+  return x * x * (3 - 2 * x);
+}
+
+function puffScale(particle: DebrisParticle): number {
+  if (!particle.shrink) return 1;
+  const { grow, hold, duration } = particle.shrink;
+  const age = hold + duration - particle.life;
+  if (age <= 0) return 0;
+  if (age < grow) return 1 - (1 - age / grow) ** 3;
+  return 1 - (Math.max(0, age - hold) / duration) ** 3;
 }
 
 export interface RendererStats {
@@ -317,6 +357,8 @@ export class RumbleV4Renderer {
   private readonly architecture = new Map<ArchitecturalDetail, number>();
   private readonly debris: DebrisParticle[] = [];
   private readonly explosions: ExplosionInstance[] = [];
+  private readonly afterglows: ExplosionInstance[] = [];
+  private readonly dust: ExplosionInstance[] = [];
   private readonly smokeCarves: Array<{ a: Vec3; b: Vec3; radius: number; strength: number }> = [];
   private readonly frame = new Float32Array(FRAME_FLOATS);
   private portals: PortalView[] = [];
@@ -325,6 +367,7 @@ export class RumbleV4Renderer {
   private readonly debrisData = new Float32Array(MAX_DEBRIS * DEBRIS_FLOATS);
   private weather: WeatherState = weatherAt(0.85);
   private camPos: Vec3 = [0, 20, 70];
+  private camUp: Vec3 = [0, 1, 0];
   private camTarget: Vec3 = [0, 10, 0];
   private fovDeg = 64;
   private prevViewProj: Mat4 | null = null;
@@ -387,7 +430,7 @@ export class RumbleV4Renderer {
     };
     this.historyCap = options.historyCap ?? 48;
     assertWarmEmissivePalette(VFX_GLOW_COLORS as Array<{ name: string; rgb: [number, number, number] }>);
-    backend.uploadPalette(buildGpuPalette());
+    backend.uploadPalette(buildRenderPalette());
     this.regionBounds = new Float32Array(REGION_COUNT * 6);
     for (let r = 0; r < REGION_COUNT; r++) {
       const b = WorldMeshCache.regionBoundsVoxels(r);
@@ -1109,55 +1152,115 @@ export class RumbleV4Renderer {
 
   // ---------------------------------------------------------------- effects
 
-  spawnExplosion(center: Vec3, radiusM: number, options: { seed?: number; lifetime?: number; intensity?: number; smoke?: number; frozenAge01?: number } = {}): void {
-    if (this.explosions.length >= MAX_EXPLOSIONS) this.explosions.shift();
-    this.explosions.push({
-      center,
-      radiusM,
-      age: 0,
-      lifetime: options.lifetime ?? 4.5,
-      seed: options.seed ?? this.explosions.length * 131 + 7,
-      intensity: options.intensity ?? 1,
-      smoke: options.smoke ?? 1,
-      frozenAge01: options.frozenAge01,
-    });
-    const intensity = options.intensity ?? 1;
-    const age = options.frozenAge01 ?? 0;
-    if (intensity <= 0.12 || age > 0.55) return;
-    const random = mulberry32(Math.imul(options.seed ?? this.explosions.length, 16567));
-    const capacity = this.settings.debris - this.debris.length;
-    const count = Math.min(capacity, Math.floor(Math.min(145, 13 * radiusM * radiusM)));
-    for (let i = 0; i < count; i++) {
-      const azimuth = random() * 2 * Math.PI;
-      const vertical = random() * 1.5 - 0.52;
-      const radial = Math.sqrt(Math.max(0, 1 - vertical * vertical));
-      const axis: Vec3 = [radial * Math.cos(azimuth), vertical, radial * Math.sin(azimuth)];
-      // Sparks leave radially, then the hot column carries them upward.
-      const velocity = add(scale(axis, (1.4 + random() * 3.2) * radiusM), [0, random() * random() * 3.6 * radiusM, 0]);
-      const direction = normalize(velocity);
+  private get effectTier() {
+    return this.quality === 'desktop-ultra' ? 0 : this.quality === 'laptop-high' ? 1 : 2;
+  }
+
+  /** Discard the oldest cosmetic particles first. Fresh chunks survive even a full rubble batch. */
+  private reserveDebris(requested: number, capacity: number = this.settings.debris): number {
+    let needed = requested + this.debris.length - capacity;
+    if (needed > 0) {
+      for (const category of ['puff', 'spark', 'rubble']) {
+        for (let i = 0; i < this.debris.length && needed > 0; i++) {
+          const particle = this.debris[i];
+          if (particle.hero && particle.life > 4.4) continue;
+          if (category === 'puff' && !particle.shrink) continue;
+          if (category === 'spark' && !particle.sparkLife) continue;
+          this.debris.splice(i--, 1);
+          needed--;
+        }
+      }
+    }
+    return Math.max(0, Math.min(requested, capacity - this.debris.length));
+  }
+
+  private spawnPuffs(center: Vec3, radius: number, count: number, random: () => number, back?: Vec3, hotShell = false) {
+    const limit = [96, 64, 32][this.effectTier];
+    let excess = count - limit;
+    for (const particle of this.debris) if (particle.shrink) excess++;
+    for (let i = 0; excess > 0 && i < this.debris.length; i++) {
+      if (this.debris[i].shrink) {
+        this.debris.splice(i--, 1);
+        excess--;
+      }
+    }
+    const accepted = this.reserveDebris(count);
+    for (let i = 0; i < accepted; i++) {
+      const angle = 2 * Math.PI * (i + random()) / count;
+      const axis = normalize([Math.cos(angle), random() * 1.25 - 0.18, Math.sin(angle)]);
+      const direction = back ? normalize(add(back, scale(axis, 0.65))) : axis;
+      const spin = normalize([random() - 0.5, random() - 0.5, random() - 0.5]);
+      const shrink = back
+        ? { delay: 0, grow: 0.04, hold: 0.08, duration: 0.14 + random() * 0.13 }
+        : { delay: 0.08, grow: 0.32, hold: 0.52, duration: 0.8 };
       this.debris.push({
-        p: add(center, scale(axis, radiusM * (0.12 + random() * 0.72))),
-        v: velocity, w: [0, 0, 0], q: normalizeQuat([direction[2], 0, -direction[0], 1 + direction[1]]),
-        size: 0.022 + random() ** 2 * 0.058, mat: VoxelMat.EmberAmber, ember: 0.03 + random() ** 3 * 0.24,
-        life: 0.7 + random() * 1.2, resting: false, detailThreshold: 0, lift: 0.72,
+        p: add(center, scale(direction, radius * (0.72 + random() * 0.25))),
+        v: add(scale(direction, back ? 0.5 + random() : 3 + 4 * random()), [0, back ? 0.65 : 1 + 1.5 * random(), 0]),
+        q: quatFromAxisAngle(spin, random() * Math.PI), w: scale(spin, random() * 0.6),
+        size: back ? 0.06 + random() * 0.09 : 0.35 + random() * 0.75, mat: VoxelMat.SmokePuff,
+        life: shrink.delay + shrink.hold + shrink.duration, shrink, hotShell, lift: 1, drag: 2, resting: false,
       });
     }
+  }
+
+  spawnImpactPuffs(center: Vec3, back: Vec3, seed: number) {
+    const random = mulberry32(seed);
+    this.spawnPuffs(center, 0.08, random() < 0.5 ? 2 : 3, random, normalize(back));
+  }
+
+  spawnExplosion(center: Vec3, radiusM: number, options: {
+    seed?: number; lifetime?: number; intensity?: number; smoke?: number; frozenAge01?: number;
+    profile?: BlastProfile; material?: number; ringTint?: 'ally' | 'enemy';
+  } = {}): void {
+    if (radiusM <= 0) return;
+    const profile = options.profile ?? standardBlast;
+    const seed = options.seed ?? this.explosions.length * 131 + 7;
+    const smoke = options.smoke ?? 0;
+    const intensity = options.intensity ?? profile.intensity;
+    if (this.explosions.length >= MAX_EXPLOSIONS) this.explosions.shift();
+    this.explosions.push({
+      center, radiusM, age: 0, lifetime: smoke ? options.lifetime ?? 4.5 : 0.3,
+      seed, intensity, smoke, frozenAge01: options.frozenAge01, ringTint: options.ringTint,
+    });
+    if (smoke || options.frozenAge01 !== undefined) return;
+    const random = mulberry32(Math.imul(seed, 16567));
+    const chunks = this.reserveDebris(profile.chunks + (profile.shards ?? 0));
+    const sparks = this.reserveDebris(chunks + profile.sparks + (profile.chargeSparks ?? 0)) - chunks;
+    for (let i = 0; i < chunks + sparks; i++) {
+      const hero = i < chunks;
+      const azimuth = random() * 2 * Math.PI;
+      const vertical = hero ? 0.24 + random() * 0.72 : random() * 1.5 - 0.52;
+      const radial = Math.sqrt(1 - vertical * vertical);
+      const axis: Vec3 = [radial * Math.cos(azimuth), vertical, radial * Math.sin(azimuth)];
+      const p = add(center, scale(axis, radiusM * (0.12 + random() * 0.32)));
+      if (hero) {
+        const spin = normalize([random() - 0.5, random() - 0.5, random() - 0.5]);
+        this.debris.push({
+          p, v: scale(axis, 6 + 8 * random()), w: scale(spin, 4 + 6 * random()), q: quatFromAxisAngle(spin, azimuth),
+          size: 0.25 + 0.15 * random(), mat: i >= profile.chunks ? VoxelMat.CableCarVermilion : options.material ?? VoxelMat.Sidewalk,
+          life: 5, hero: true, resting: false,
+        });
+      } else {
+        const life = 0.25 + random() * 0.35;
+        this.debris.push({
+          p, v: scale(axis, 12 + random() * 16), w: [0, 0, 0], q: normalizeQuat([axis[2], 0, -axis[0], 1 + axis[1]]),
+          size: 0.022 + random() ** 2 * 0.056, mat: i - chunks >= profile.sparks ? VoxelMat.CybercabLightbarWarm : VoxelMat.EmberAmber,
+          life, sparkLife: life, ember: 6, drag: 1.5, lift: 0, resting: false, detailThreshold: 0,
+        });
+      }
+    }
+    this.spawnPuffs(center, radiusM, profile.puffs[this.effectTier], random, undefined, !!profile.shards);
   }
 
   /**
    * Posed chips, boards and embers: set dressing with explicit placement, outside any simulation
    * claim. Resting pieces stay where placed; the others continue under the cosmetic ballistic step.
-   * They take priority over older chips within the particle budget, which are thinned evenly, and
+   * They replace older cosmetic particles within the particle budget and
    * leave `reserve` slots free. Returns the number accepted.
    */
   spawnFragments(fragments: readonly FragmentPose[], reserve = 0): number {
     const capacity = Math.max(0, this.settings.debris - reserve);
-    const accepted = Math.min(capacity, fragments.length);
-    const keep = capacity - accepted;
-    if (this.debris.length > keep) {
-      const older = this.debris.splice(0);
-      for (let i = 0; i < keep; i++) this.debris.push(older[Math.floor((i * older.length) / keep)]);
-    }
+    const accepted = this.reserveDebris(Math.min(capacity, fragments.length), capacity);
     const added: DebrisParticle[] = [];
     for (let i = 0; i < accepted; i++) {
       // An even stride keeps every part of the arrangement when the budget is small.
@@ -1170,7 +1273,7 @@ export class RumbleV4Renderer {
         ember: f.ember, lift: f.ember ? 0.72 : 0,
       });
     }
-    this.debris.unshift(...added);
+    this.debris.push(...added);
     return accepted;
   }
 
@@ -1179,22 +1282,23 @@ export class RumbleV4Renderer {
    * sunbeams through blast holes read as volumetric shafts. Packed as a negative intensity.
    */
   spawnDust(center: Vec3, radiusM: number, options: { seed?: number; density?: number; lifetime?: number; frozen?: boolean } = {}): void {
-    if (this.explosions.length >= MAX_EXPLOSIONS) this.explosions.shift();
-    this.explosions.push({
+    if (this.dust.length >= MAX_DUST) this.dust.shift();
+    this.dust.push({
       center,
       radiusM,
       age: 0,
       lifetime: options.lifetime ?? 12,
-      seed: options.seed ?? this.explosions.length * 17 + 3,
+      seed: options.seed ?? this.dust.length * 17 + 3,
       intensity: options.density ?? 0.12,
       smoke: 0,
-      frozenAge01: options.frozen === false ? undefined : 0.5,
-      dust: true,
+      frozenAge01: options.frozen === true ? 0.5 : undefined,
     });
   }
 
   clearExplosions(): void {
     this.explosions.length = 0;
+    this.dust.length = 0;
+    this.afterglows.length = 0;
   }
 
   /** Carvable smoke hook: a projectile / beam capsule that tunnels through fireball and dust volumes. */
@@ -1269,7 +1373,8 @@ export class RumbleV4Renderer {
 
   // ---------------------------------------------------------------- camera / weather
 
-  setCamera(position: Vec3, target: Vec3, fovDeg = this.fovDeg): void {
+  setCamera(position: Vec3, target: Vec3, fovDeg = this.fovDeg, up: Vec3 = [0, 1, 0]): void {
+    this.camUp = up;
     this.camPos = position;
     this.camTarget = target;
     this.fovDeg = fovDeg;
@@ -1293,10 +1398,19 @@ export class RumbleV4Renderer {
   update(dtSec: number): void {
     const dt = Math.min(dtSec, 1 / 20);
     this.timeSec += dt;
-    for (const e of this.explosions) e.age += dt;
-    for (let i = this.explosions.length - 1; i >= 0; i--) {
-      const e = this.explosions[i];
-      if (e.frozenAge01 === undefined && e.age > e.lifetime) this.explosions.splice(i, 1);
+    for (const volumes of [this.afterglows, this.explosions, this.dust]) {
+      for (let i = volumes.length - 1; i >= 0; i--) {
+        const volume = volumes[i];
+        if (volume.frozenAge01 !== undefined) continue;
+        volume.age += dtSec;
+        if (volume.age + 1e-8 < volume.lifetime) continue;
+        volumes.splice(i, 1);
+        if (volumes === this.explosions && !volume.smoke && volume.age < 0.6) {
+          if (this.afterglows.length >= MAX_EXPLOSIONS) this.afterglows.shift();
+          volume.lifetime = 0.6;
+          this.afterglows.push(volume);
+        }
+      }
     }
     for (const e of this.entities.values()) {
       if (!e.ballistic) continue;
@@ -1319,22 +1433,24 @@ export class RumbleV4Renderer {
     }
     for (let i = this.debris.length - 1; i >= 0; i--) {
       const d = this.debris[i];
-      d.life -= dt;
-      if (d.life <= 0) {
+      d.life -= dtSec;
+      if (d.life <= 1e-8) {
         this.debris.splice(i, 1);
         continue;
       }
       if (d.resting) continue;
-      d.v[1] += GRAVITY * (1 - (d.lift ?? 0)) * dt;
-      d.v = scale(d.v, 1 - 0.35 * dt);
+      const elapsed = d.shrink ? Math.min(dtSec, d.shrink.hold + d.shrink.duration - d.life) : dt;
+      if (elapsed <= 0) continue;
+      d.v[1] += GRAVITY * (1 - (d.lift ?? 0)) * elapsed;
+      d.v = scale(d.v, d.drag ? Math.exp(-d.drag * elapsed) : 1 - 0.35 * elapsed);
       if (d.ember) {
         const direction = normalize(d.v);
         d.q = direction[1] < -0.99999 ? [1, 0, 0, 0] : normalizeQuat([direction[2], 0, -direction[0], 1 + direction[1]]);
       }
       const previous = d.p;
-      d.p = add(d.p, scale(d.v, dt));
+      d.p = add(d.p, scale(d.v, elapsed));
       const wl = Math.hypot(d.w[0], d.w[1], d.w[2]);
-      if (wl > 1e-4) d.q = normalizeQuat(quatMultiply(quatFromAxisAngle(d.w, wl * dt), d.q));
+      if (wl > 1e-4) d.q = normalizeQuat(quatMultiply(quatFromAxisAngle(d.w, wl * elapsed), d.q));
       if (this.world) {
         const [i0, j0, k0] = [
           Math.floor((d.p[0] - WORLD_ORIGIN[0]) / VOXEL_SIZE_M),
@@ -1370,7 +1486,7 @@ export class RumbleV4Renderer {
     const F = this.frame;
     const aspect = this.outputWidth / this.outputHeight;
     const fovY = (this.fovDeg * Math.PI) / 180;
-    const view = lookAt(this.camPos, this.camTarget);
+    const view = lookAt(this.camPos, this.camTarget, this.camUp);
     const proj = perspectiveReversedInfinite(fovY, aspect, 0.05);
     if (this.resetHistoryNext) this.sampleIndex = 0;
     const [dx, dy] = JITTER[this.sampleIndex++ % JITTER.length];
@@ -1413,7 +1529,7 @@ export class RumbleV4Renderer {
     F.set([...w.skyHorizon, w.sunGlow], FRAME.skyHorizon);
     F.set([...w.fogColor, w.fogDensity], FRAME.fogColor);
     F.set(w.scattering, FRAME.scattering);
-    const tier = this.quality === 'desktop-ultra' ? 0 : this.quality === 'laptop-high' ? 1 : 2;
+    const tier = this.effectTier;
     F.set([tier, this.settings.contactRays, this.settings.volumeSteps, this.resolution.scale], FRAME.quality);
     F.set([w.fogHeightFalloff, w.shaftStrength, w.giStrength, w.reflectionStrength], FRAME.fogParams);
     F.set([width, height, 1 / width, 1 / height], FRAME.resolution);
@@ -1421,25 +1537,42 @@ export class RumbleV4Renderer {
     const cap = this.resetHistoryNext ? 1 : this.historyCap;
     F.set([...w.ambientGround, cap], FRAME.ambient);
     F.set([...fwd, Math.tan(fovY / 2)], FRAME.camBasis);
-    let n = 0;
-    F.fill(0, FRAME.explosions, FRAME.explosions + MAX_EXPLOSIONS * 8);
-    for (const e of this.explosions) {
-      const age01 = e.frozenAge01 ?? Math.min(1, e.age / e.lifetime);
-      const o = FRAME.explosions + n * 8;
-      if (e.dust) {
-        const fade = Math.min(1, Math.max(0, (1 - age01) * 2));
-        const density = e.intensity * fade * fade * (3 - 2 * fade);
-        F.set([e.center[0], e.center[1], e.center[2], e.radiusM, age01, e.seed, -Math.max(density, 1e-6), 0], o);
-        n++;
-        continue;
+    F.fill(0, FRAME.dust, FRAME.entityMin);
+    this.dust.forEach((e, index) => {
+      const age = e.frozenAge01 ?? e.age / e.lifetime;
+      const density = e.intensity * (1 - smoothStep(0.5, 1, age));
+      F.set([...e.center, e.radiusM, age, e.seed, -density, 0], FRAME.dust + index * 8);
+    });
+    let lightCount = 0, bloom = 0, allies = 0, enemies = 0;
+    // Short light tails use only vacant records. Never displace an active fireball.
+    for (const volumes of [this.explosions, this.afterglows]) {
+      for (const e of volumes) {
+        if (lightCount >= MAX_EXPLOSIONS) break;
+        const index = lightCount++;
+        const offset = FRAME.explosions + index * 12;
+        const t = e.frozenAge01 === undefined ? e.age : e.frozenAge01 * e.lifetime;
+        if (e.smoke) {
+          const age = t / e.lifetime;
+          const radius = e.radiusM * (0.45 + 0.75 * (1 - (1 - Math.min(1, age * 2.2)) ** 3) + age * 0.5);
+          F.set([e.center[0], e.center[1] + age * e.radiusM * 1.1, e.center[2], radius, age, e.seed, e.intensity, e.smoke], offset);
+          continue;
+        }
+        const flash = e.intensity === 0 ? 0 : t < 1 / 60 ? 1 : t < 2 / 60 ? 0.35 : 0;
+        const progress = 1 - (1 - Math.min(1, t / 0.15)) ** 2;
+        const ringRadius = e.radiusM / 0.55 * progress;
+        const alpha = (1 - smoothStep(0.1, 0.15, t)) * (1 - 0.5 * progress);
+        const light = e.intensity * (Math.exp(-t / 0.07) + 0.05 * Math.exp(-t / 0.35));
+        const temperature = 6500 - 5300 * smoothStep(0, 0.25, t) ** 0.7;
+        F.set([...e.center, e.radiusM, t / 0.3, e.seed, light, 0, flash, ringRadius, alpha, temperature], offset);
+        if (e.ringTint === 'ally') allies |= 1 << index;
+        if (e.ringTint === 'enemy') enemies |= 1 << index;
+        if (flash > bloom) {
+          const extent: Vec3 = [e.radiusM, e.radiusM, e.radiusM];
+          if (this.inView(viewProj, sub(e.center, extent), add(e.center, extent))) bloom = flash;
+        }
       }
-      // Fireball expands fast then slows (blast-wave-like), plume keeps rising.
-      const growth = 1 - Math.pow(1 - Math.min(1, age01 * 2.2), 3);
-      const r = e.radiusM * (0.45 + 0.75 * growth + age01 * 0.5);
-      const rise = age01 * e.radiusM * 1.1;
-      F.set([e.center[0], e.center[1] + rise, e.center[2], r, age01, e.seed, Math.max(e.intensity, 0), e.smoke], o);
-      n++;
     }
+    F.set([bloom, allies, enemies, lightCount], FRAME.blastInfo);
     const slots = this.world?.road?.slots;
     F[FRAME.tracks] = slots?.length ? WORLD_ORIGIN[0] + (slots[0] + 0.5) * VOXEL_SIZE_M : -1000;
     F[FRAME.tracks + 1] = slots && slots.length > 1 ? WORLD_ORIGIN[0] + (slots[1] + 0.5) * VOXEL_SIZE_M : 1000;
@@ -1451,7 +1584,7 @@ export class RumbleV4Renderer {
     this.portals.forEach((p, i) =>
       F.set([...p.center, p.halfWidth, ...p.normal, p.halfHeight, ...p.right, 0, ...p.up, 0, p.end, p.open, p.partner, 1], FRAME.portals + i * PORTAL_VECTORS * 4)
     );
-    F.set([this.frameIndex, 0, n, 0], FRAME.frameInfo);
+    F.set([this.frameIndex, 0, this.dust.length, this.explosions.length], FRAME.frameInfo);
     return { viewProj };
   }
 
@@ -1510,7 +1643,7 @@ export class RumbleV4Renderer {
     const draws: FrameSubmission['entityDraws'] = [];
     let row = 0, casters = 0;
     let castersChanged = this.sunInvalid;
-    const camView = lookAt(this.camPos, this.camTarget);
+    const camView = lookAt(this.camPos, this.camTarget, this.camUp);
     const camWorld = invert(new Float32Array(16), camView);
     // Table rows are a fixed budget: the viewmodel first, then the nearest entities. Anything past
     // MAX_ENTITIES is reported in stats().entitiesOverBudget rather than dropped silently.
@@ -1647,12 +1780,15 @@ export class RumbleV4Renderer {
     for (let i = 0; i < count; i++) {
       const d = this.debris[i];
       const o = i * DEBRIS_FLOATS;
-      D[o] = d.p[0]; D[o + 1] = d.p[1]; D[o + 2] = d.p[2]; D[o + 3] = d.size;
+      D[o] = d.p[0]; D[o + 1] = d.p[1]; D[o + 2] = d.p[2]; D[o + 3] = d.size * puffScale(d);
       D[o + 4] = d.q[0]; D[o + 5] = d.q[1]; D[o + 6] = d.q[2]; D[o + 7] = d.q[3];
       d.detailThreshold ??= (d.life * 13.7) % 1;
       D[o + 8] = d.mat; D[o + 9] = d.detailThreshold;
+      // Negative values distinguish linear HDR spark brightness from ordinary cinders.
       D[o + 10] = d.ember ? d.ember * Math.min(1, d.life * 2.5) : 0;
-      D[o + 11] = d.ember ? Math.min(5, Math.max(1, Math.hypot(...d.v) * 0.2)) : 0;
+      if (d.sparkLife) D[o + 10] = -6 * d.life / d.sparkLife;
+      if (d.hotShell) D[o + 10] = smoothStep(1.2, 1.32, d.life);
+      D[o + 11] = d.ember ? Math.min(5, Math.max(1, Math.hypot(...d.v) * 0.2)) : d.hero ? -1 : 0;
       if (d.previousPose) D.set(d.previousPose, o + 12);
       else { D.copyWithin(o + 12, o, o + 8); d.previousPose = new Float32Array(8); }
       d.previousPose.set(D.subarray(o, o + 8));
@@ -1791,7 +1927,7 @@ export class RumbleV4Renderer {
 
   /** Material lookup passthrough for tools. */
   static materialName(mat: number): string {
-    return materialSpec(mat).name;
+    return mat === VoxelMat.SmokePuff ? 'Smoke Puff' : materialSpec(mat).name;
   }
 }
 

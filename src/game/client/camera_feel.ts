@@ -8,8 +8,54 @@ const kicks: Record<V4WeaponId, [number, number]> = {
   deep_bore: [1.53, 3], faultline: [1.61, 3.6], winch: [0.48, 1], vortex_core: [0.82, 2], airstrike: [0.3, 0.6],
 };
 
+/** One-dimensional gradient noise with quintic interpolation and independent axis seeds. */
+function perlin(seed: number, time: number): number {
+  const gradient = (index: number) => {
+    let hash = Math.imul(index ^ seed, 0x45d9f3b);
+    hash = Math.imul(hash ^ (hash >>> 16), 0x45d9f3b);
+    return (hash ^ (hash >>> 16)) / 0x80000000;
+  };
+  const cell = Math.floor(time);
+  const x = time - cell;
+  const blend = x ** 3 * (x * (6 * x - 15) + 10);
+  return 2 * ((1 - blend) * x * gradient(cell) + blend * (x - 1) * gradient(cell + 1));
+}
+
+export class CameraTrauma {
+  private trauma = 0;
+  private time = 0;
+  private punch = 0;
+
+  add(distance: number, radius: number, strength: number) {
+    if (radius <= 0) return;
+    const proximity = Math.max(0, 1 - distance / (2.2 * radius)) ** 2;
+    this.trauma = Math.min(1, this.trauma + strength * proximity);
+    this.punch = Math.max(this.punch, 2 * proximity);
+  }
+
+  apply(camera: PerspectiveCamera, seconds: number, reduced: boolean) {
+    if (reduced) return this.reset();
+    if (this.trauma > 0) {
+      const angle = this.trauma ** 3 * Math.PI / 180;
+      camera.rotation.y += angle * 2 * perlin(17, this.time * 18 + 0.23);
+      camera.rotation.x += angle * 1.6 * perlin(71, this.time * 18 + 0.47);
+      camera.rotation.z += angle * 2.6 * perlin(137, this.time * 18 + 0.69);
+    }
+    camera.fov -= this.punch;
+    this.time += seconds;
+    this.trauma = Math.max(0, this.trauma - 1.4 * seconds);
+    this.punch = Math.max(0, this.punch - 10 * seconds);
+  }
+
+  reset() {
+    this.time = this.trauma = this.punch = 0;
+  }
+}
+
 /** Render-only impulses. Never write camera feedback to controls or the fixed-step mover. */
 export class CameraFeel {
+  readonly blast = new CameraTrauma();
+  private knockoutFrames = 0;
   private readonly streaks = document.createElement('div');
   private readonly pulse = document.createElement('div');
   private pitch = 0;
@@ -59,9 +105,12 @@ export class CameraFeel {
     if (event.kind === 'portal_traversal' && event.entity === 'player' && event.id === me) this.kick(0.42, 4.2);
     const knockout = event.kind === 'ko' && event.killer === me && event.victim !== me;
     const hit = event.kind === 'damage' && event.attacker === me && event.victim !== me;
-    if (knockout || hit) {
+    if (knockout) {
+      this.holdUntil = 0;
+      this.knockoutFrames = 2;
+    } else if (hit) {
       const now = performance.now();
-      if (knockout || now - this.lastHold > 155) {
+      if (now - this.lastHold > 155) {
         this.holdUntil = now + 25;
         this.lastHold = now;
       }
@@ -76,18 +125,22 @@ export class CameraFeel {
     if (!reduced) {
       camera.rotation.x += this.pitch * Math.PI / 180;
       camera.fov += this.punch + 1.7 * this.speed;
-    } else this.holdUntil = 0;
+    } else this.holdUntil = this.knockoutFrames = 0;
+    this.blast.apply(camera, seconds, reduced);
     this.pitch *= Math.exp(-18 * seconds);
     this.punch *= Math.exp(-12 * seconds);
   }
 
   holdFrame() {
-    if (performance.now() >= this.holdUntil) return false;
+    if (this.knockoutFrames > 0) this.knockoutFrames--;
+    else if (performance.now() >= this.holdUntil) return false;
     this.heldFrames++;
     return true;
   }
 
   reset() {
+    this.blast.reset();
+    this.knockoutFrames = 0;
     this.pitch = this.punch = this.speed = this.intensity = this.holdUntil = 0;
     this.lastCut = this.lastHold = -Infinity;
     this.streaks.style.opacity = this.pulse.style.opacity = '0';

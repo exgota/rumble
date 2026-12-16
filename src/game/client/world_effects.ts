@@ -2,7 +2,9 @@
  * Keeps the drawn city in step with what the simulation destroys: fireballs, dust, loose rubble,
  * collapsing slabs and the voxels they leave behind.
  */
-import type { RumbleV4Renderer } from '../../render/v4/renderer';
+import { blastProfiles, type RumbleV4Renderer } from '../../render/v4/renderer';
+import { WEAPON_TUNING } from '../../sim/v4/combat_weapons';
+import { VoxelMat } from '../../shared/v4_protocol';
 import type { V4SimEvent } from '../../sim/v4';
 import type { Quat, Vec3 } from '../../shared/v4_protocol';
 import type { FragmentPose } from '../../voxel/structural_damage';
@@ -15,6 +17,17 @@ const RUBBLE_PIECES_PER_FRAME = 260;
 const BLAST_MEMORY_SECONDS = 0.5;
 /** Chips this close to a bullet or cutter impact fly back out of the hole toward the shooter. */
 const IMPACT_REACH_M = 0.45;
+
+// Remote events currently carry only the crater size. Match the simulation's source tuning.
+const remoteRadii: Record<string, number> = {
+  rocket_launcher: WEAPON_TUNING.rocket.blastRadius,
+  frag_mortar: WEAPON_TUNING.mortar.blastRadius,
+  deep_bore: WEAPON_TUNING.deepBore.blastRadius,
+  faultline: WEAPON_TUNING.faultline.blastRadius,
+  airstrike: WEAPON_TUNING.airstrike.blastRadius * 1.6,
+  c4: WEAPON_TUNING.breachCharge.blastRadius,
+  canister: 5, cybercab: 6,
+};
 
 export class WorldEffects {
   private blasts: { position: Vec3; radius: number; age: number }[] = [];
@@ -30,18 +43,46 @@ export class WorldEffects {
     private readonly sound?: GameSound
   ) {}
 
-  handle(event: V4SimEvent) {
+  private craterMaterial(center: Vec3, radius: number): number {
+    const counts = new Map<number, number>();
+    let dominant: number = VoxelMat.Sidewalk, highest = 0;
+    for (const { position, material } of this.store.removedSamples) {
+      if (Math.hypot(position[0] - center[0], position[1] - center[1], position[2] - center[2]) > radius + 0.5) continue;
+      const count = (counts.get(material) ?? 0) + 1;
+      counts.set(material, count);
+      if (count > highest) {
+        highest = count;
+        dominant = material;
+      }
+    }
+    return dominant;
+  }
+
+  handle(event: V4SimEvent, allied = false) {
     switch (event.kind) {
       case 'explosion': {
+        if (!event.radius && !event.blastRadius) return; // harmless water impact
         this.explosions++;
         const seed = (event.tick * 31 + this.explosions * 7) >>> 0;
-        this.renderer.spawnExplosion(event.position, event.radius, { seed, lifetime: 4 });
-        this.renderer.spawnDust(event.position, event.radius * 1.15, { seed: seed + 1, density: 0.1, lifetime: 8, frozen: false });
+        const source: string = event.source;
+        const profile = blastProfiles[source] ?? blastProfiles.rocket_launcher;
+        const radius = event.blastRadius ?? remoteRadii[source] ?? event.radius;
+        this.renderer.spawnExplosion(event.position, radius * 0.55, {
+          seed, profile,
+          material: source === 'c4' ? VoxelMat.Sidewalk : this.craterMaterial(event.position, event.radius),
+          ringTint: source === 'c4' || source === 'canister' ? (allied ? 'ally' : 'enemy') : undefined,
+        });
+        if (source === 'cybercab') {
+          this.renderer.spawnExplosion(event.position, 1.2, { seed, lifetime: 6, intensity: 1.2, smoke: 0.8 });
+        }
         this.blasts.push({ position: event.position, radius: event.radius, age: 0 });
-        return;
+        return { position: event.position, radius, trauma: profile.trauma };
       }
       case 'island_detached':
         this.presenter.addIsland(event.island);
+        if (event.island.massKg > 2500) {
+          this.renderer.spawnDust(event.island.position, 3, { seed: event.island.islandId, density: 0.24, lifetime: 3 });
+        }
         return;
       case 'island_carved':
         this.presenter.carveIsland(event.islandId, event.voxels);

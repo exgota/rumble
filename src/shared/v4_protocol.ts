@@ -49,6 +49,7 @@ export const enum VoxelMat {
   MetalBrass = 32,
   EmberAmber = 33,
   WaterBay = 34,
+  SmokePuff = 42, // local debris only
 }
 
 export interface VoxelMaterialSpec {

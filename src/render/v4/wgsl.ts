@@ -42,7 +42,9 @@ struct Frame {
   grade: vec4<f32>,
   ambient: vec4<f32>,
   camBasis: vec4<f32>,
-  explosions: array<vec4<f32>, ${C.maxExplosions * 2}>,
+  explosions: array<vec4<f32>, ${C.maxDust * 2}>,
+  blasts: array<vec4<f32>, ${C.maxExplosions * 3}>,
+  blastInfo: vec4<f32>,
   entityMin: vec4<f32>,
   entityMax: vec4<f32>,
   jitter: vec4<f32>,
@@ -845,6 +847,8 @@ fn debrisVertex(vi: u32, inst: u32) -> VsOut {
   if ((material >= 14u && material <= 16u) || material == ${PLANE_BARK_MATERIAL}u) { shape = vec3<f32>(0.52, 1.6 + 1.50 * d.info.y, 0.34); }
   if (material == 17u || material == 18u) { shape = vec3<f32>(0.68, 1.24, 0.08); }
   if (material == 33u) { shape = vec3<f32>(0.78, max(1.0, d.info.w), 0.78); }
+  if (material == 42u || d.info.w < 0.0) { shape = vec3<f32>(1.0); }
+  if (d.info.z < 0.0) { shape = vec3<f32>(0.78, max(1.0, d.info.w), 0.78); }
   let local = (c - 0.5) * d.posSize.w * shape;
   let wp = d.posSize.xyz + quatRotate(d.rot, local);
   o.pos = frame.viewProj * vec4<f32>(wp, 1.0);
@@ -852,9 +856,9 @@ fn debrisVertex(vi: u32, inst: u32) -> VsOut {
   o.voxelPos = c;
   o.normalId = face;
   o.mat = u32(d.info.x);
-  o.ao = select(1.0, d.info.z, material == 33u);
+  o.ao = select(1.0, d.info.z, material == 33u || material == 42u || d.info.z < 0.0);
   o.worldNormal = quatRotate(d.rot, n);
-  o.previousClip = frame.prevViewProj * vec4<f32>(d.previousPosSize.xyz + quatRotate(d.previousRot, local), 1.0);
+  o.previousClip = frame.prevViewProj * vec4<f32>(d.previousPosSize.xyz + quatRotate(d.previousRot, (c - 0.5) * d.previousPosSize.w * shape), 1.0);
   o.kind = 3u;
   return o;
 }
@@ -1254,6 +1258,14 @@ ${STREET.cabCrossings.map(([z, half]) => `        zebra = max(zebra, streetBand(
   }
   var emisOut = emissive * select(1.0, 0.28, i.kind == 2u);
   if (i.kind == 3u && m == 33u) { emisOut = 0.2 + 8.0 * i.ao; }
+  if (i.kind == 3u && m == 42u) {
+    albedo = mix(p0.rgb, vec3<f32>(0.90, 0.22, 0.08), i.ao);
+    occlusion = 1.0;
+  }
+  if (i.kind == 3u && i.ao < 0.0) {
+    emisOut = -i.ao / select(3.3, 1.87, m == 26u);
+    occlusion = 1.0;
+  }
   if (anchored && m == 26u) { emisOut *= 0.38; }
   if (cinder) { emisOut = 1.6; }
   let kindFlag = select(select(0.0, 16.0, i.kind != 0u) + select(0.0, 32.0, i.kind == 2u), ${f(ARCHITECTURAL_ALPHA)}, architectural);
@@ -2044,7 +2056,7 @@ fn portalView(ro: vec3<f32>, rd: vec3<f32>, entry: PortalCrossing) -> vec4<f32> 
   return vec4<f32>(portalFilm(entry.index, entry.local), entry.t);
 }
 
-// Blackbody (Planck locus approximation, warm range only: 900-3200 K) -> linear RGB.
+// Blackbody (Planck locus approximation, 900-6500 K) -> linear RGB.
 fn blackbody(tempK: f32) -> vec3<f32> {
   let t = clamp(tempK, 900.0, 3200.0) / 100.0;
   let r = 1.0;
@@ -2052,7 +2064,7 @@ fn blackbody(tempK: f32) -> vec3<f32> {
   let b = clamp(0.543 * log(max(t - 10.0, 0.001)) - 1.196, 0.0, 1.0) * 0.6;
   let c = srgbToLinear(vec3<f32>(r, g, min(b, g * 0.8)));
   let lum = pow(t / 32.0, 4.0);
-  return c * lum;
+  return mix(c * lum, vec3<f32>(1.0, 0.98, 0.95), clamp((tempK - 3200.0) / 3300.0, 0.0, 1.0));
 }
 
 fn smokeCarve(p: vec3<f32>) -> f32 {
@@ -2088,20 +2100,76 @@ const NEAR_SMOKE_FLOOR = 0.32;
 fn explosions(ro: vec3<f32>, rd: vec3<f32>, maxT: f32, jitter: f32) -> vec4<f32> {
   var acc = vec3<f32>(0.0);
   var trans = 1.0;
-  let count = i32(frame.frameInfo.z);
+  let count = i32(frame.frameInfo.w);
   let sunE = frame.sunColor.rgb * frame.sunDir.w;
   let cosSun = dot(rd, frame.sunDir.xyz);
   // A camera inside a blast keeps a readable view: soot thins within a few
   // metres of the lens and total opacity never closes past the floor.
   var inside = false;
   for (var e = 0; e < count; e++) {
-    let a = frame.explosions[e * 2];
-    let b = frame.explosions[e * 2 + 1];
+    let a = frame.blasts[e * 3];
+    let b = frame.blasts[e * 3 + 1];
+    // Weapon flash and the grazing contour of the upper shock shell. Clamp the ray to
+    // visible depth and the launch plane so the same shell draws its footprint on the street.
+    if (b.w == 0.0 && b.z >= 0.0) {
+      let pulse = frame.blasts[e * 3 + 2];
+      let origin = ro - a.xyz;
+      let closest = -dot(origin, rd);
+      let nearPoint = origin + clamp(closest, 0.0, maxT) * rd;
+      let distanceSquared = dot(nearPoint, nearPoint);
+      let reach = max(a.w * 1.35, pulse.y + 0.32);
+      if (distanceSquared > reach * reach) { continue; }
+      if (pulse.x > 0.0) {
+        let falloff = max(0.0, 1.0 - distanceSquared / (0.36 * a.w * a.w));
+        acc += vec3<f32>(1.0, 0.98, 0.95) * (60.0 * pulse.x * falloff);
+      }
+      if (pulse.z > 0.0 && pulse.y > 0.0) {
+        var contour = nearPoint;
+        if (contour.y < 0.0 && abs(rd.y) > 0.0001) {
+          contour = origin + rd * clamp(-origin.y / rd.y, 0.0, maxT);
+        }
+        if (contour.y >= -0.001) {
+          let separation = (length(contour) - pulse.y) / 0.12;
+          var tint = vec3<f32>(0.9, 0.96, 1.0);
+          if ((u32(frame.blastInfo.y) & (1u << u32(e))) != 0u) { tint = vec3<f32>(0.48, 0.76, 1.0); }
+          if ((u32(frame.blastInfo.z) & (1u << u32(e))) != 0u) { tint = vec3<f32>(1.0, 0.2, 0.12); }
+          acc += tint * (8.0 * pulse.z * exp(-separation * separation));
+        }
+      }
+      let seconds = b.x * 0.3;
+      if (seconds >= 0.25 || b.z <= 0.0) { continue; }
+      let burn = 1.0 - smoothstep(0.12, 0.25, seconds);
+      let growth = select(1.0 - 0.4 * smoothstep(0.1, 0.25, seconds), 1.0 - 0.6 * exp(-seconds / 0.03), seconds < 0.1);
+      let radius = a.w * growth;
+      let offset = origin - vec3<f32>(0.0, 1.2 * a.w * seconds, 0.0);
+      let midpoint = -dot(offset, rd);
+      let chord = midpoint * midpoint + radius * radius - dot(offset, offset);
+      if (chord <= 0.0) { continue; }
+      let enter = max(0.0, midpoint - sqrt(chord));
+      let leave = min(maxT, midpoint + sqrt(chord));
+      if (leave <= enter) { continue; }
+      // March the front of the billows. Only an occupied sample pays for the heat bands.
+      let phase = fract(vec3<f32>(0.121, 0.547, 0.337) * b.y) - vec3<f32>(0.0, seconds, 0.0);
+      let stride = (leave - enter) / 8.0;
+      for (var stepIndex = 0; stepIndex < 8; stepIndex++) {
+        let local = (offset + rd * (enter + (f32(stepIndex) + 0.5) * stride)) / radius;
+        let noise = volumeNoise(local * 0.34 + phase);
+        let fuel = 0.86 - length(local) + (0.45 - noise.b) * 0.64 + (noise.r - 0.5) * 0.36 - (1.0 - burn) * 0.54;
+        if (fuel <= 0.0) { continue; }
+        let energy = fuel + 0.43 * noise.g + 0.24 * (1.0 - length(local.xy));
+        let band = 0.42 + 0.25 * step(0.32, energy) + 0.33 * step(0.49, energy);
+        let emission = blackbody(max(1450.0, pulse.w * band)) * (2.0 + 6.0 * band);
+        let opacity = burn * smoothstep(0.0, 0.045, fuel);
+        acc += trans * opacity * emission;
+        trans *= 1.0 - opacity;
+        break;
+      }
+      continue;
+    }
     let center = a.xyz;
     let R = a.w;
     let age = b.x;
     let seed = b.y;
-    if (b.z < 0.0) { continue; } // Cold dust is integrated once in the shaft volume.
     let heatScale = max(b.z, 0.0);
     let smoke = b.w;
     let outer = R * 1.25;
@@ -2276,19 +2344,20 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
     c += pe * emisScale * 2.2;
     // Fireball light on surfaces: active fireballs act as unshadowed blackbody point lights with a
     // soft wrap, so facades, debris and the street pick up the warm blast glow (visdev_2).
-    let exCount = i32(frame.frameInfo.z);
+    let exCount = i32(frame.blastInfo.w);
     for (var e = 0; e < exCount; e++) {
-      let ea = frame.explosions[e * 2];
-      let eb = frame.explosions[e * 2 + 1];
+      let ea = frame.blasts[e * 3];
+      let eb = frame.blasts[e * 3 + 1];
       if (eb.z <= 0.0) { continue; }
-      let heat = pow(max(1.0 - eb.x, 0.0), 1.6) * eb.z;
-      if (heat < 0.02) { continue; }
+      let heat = select(eb.z, pow(max(1.0 - eb.x, 0.0), 1.6) * eb.z, eb.w > 0.0);
+      if (heat < 0.001) { continue; }
       let toL = ea.xyz - wp;
       let d2 = dot(toL, toL);
+      if (d2 > ea.w * ea.w * (6.25 / 0.3025)) { continue; }
       let Ld = toL * inverseSqrt(max(d2, 1e-4));
       let R = ea.w;
       let wrap = max(dot(n, Ld) * 0.8 + 0.2, 0.0);
-      let fireCol = blackbody(950.0 + 1880.0 * min(heat, 1.0));
+      let fireCol = blackbody(max(frame.blasts[e * 3 + 2].w, 950.0 + 1880.0 * min(heat, 1.0)));
       let angle = R * R / (d2 + R * R);
       let source = fireCol * heat * angle;
       c += albedo * kd * source * wrap * 5.0;
@@ -2334,7 +2403,9 @@ fn fsComposite(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
   let ex = explosions(cam, rd, select(dist, 4000.0, depth <= 0.0), ign);
   color = color * ex.a + ex.rgb;
   // The view through a portal moves unlike the wall behind it, so it barely keeps history.
-  let reactive = mix(smoothstep(1.7, 6.0, luminance(color)) * 0.75, 0.15, 1.0 - ex.a);
+  let brightness = luminance(color);
+  let emissiveShare = clamp(luminance(ex.rgb) / max(0.001, brightness), 0.0, 1.0);
+  let reactive = max(smoothstep(1.7, 6.0, brightness) * 0.75, 0.6 * (1.0 - ex.a) * emissiveShare);
   return vec4<f32>(color, select(reactive, 0.85, throughPortal));
 }
 `;
@@ -2409,7 +2480,7 @@ fn fsPost(@builtin(position) fc: vec4<f32>) -> @location(0) vec4<f32> {
   let bloom = textureSampleLevel(bloomTex, linearSampler, uv, 0.0).rgb +
     textureSampleLevel(wideBloom, linearSampler, uv, 0.0).rgb;
   let vd = length((uv - 0.5) * vec2<f32>(res.x / res.y, 1.0));
-  c = displayMap((c + bloom * 0.045) * (1.0 - frame.grade.w * smoothstep(0.45, 1.25, vd)));
+  c = displayMap((c + bloom * (0.045 + 0.10 * frame.blastInfo.x)) * (1.0 - frame.grade.w * smoothstep(0.45, 1.25, vd)));
   let dither = (fract(52.9829189 * fract(dot(fc.xy, vec2<f32>(0.06711056, 0.00583715)))) - 0.5) / 255.0;
   return vec4<f32>(c + dither, 1.0);
 }

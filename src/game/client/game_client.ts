@@ -425,7 +425,11 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
   function onEvent(event: V4SimEvent) {
     const sim = simulation!;
     const me = self();
-    effects.handle(event);
+    const blast = effects.handle(event, event.kind === 'explosion' && sim.players[event.owner]?.team === sim.players[me].team);
+    if (blast && !settings.reducedMotion) {
+      const distance = camera.position.distanceTo(new THREE.Vector3(...blast.position));
+      feel.blast.add(distance, blast.radius, blast.trauma);
+    }
     sound.handle(event, me, sim);
     feel.handle(event, me);
     switch (event.kind) {
@@ -448,7 +452,7 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
           const back: Vec3 = [event.from[0] - event.to[0], event.from[1] - event.to[1], event.from[2] - event.to[2]];
           effects.impact(event.to, back);
           if (event.weapon === 'kinetic_carbine') {
-            renderer.spawnDust(event.to, 0.35, { seed: event.tick * 13 + event.player, density: 0.32, lifetime: 2.2 });
+            renderer.spawnImpactPuffs(event.to, back, event.tick * 13 + event.player);
           }
         }
         return;
@@ -899,7 +903,7 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
 
     const forward = camera.getWorldDirection(new THREE.Vector3());
     firstPerson.update(
-      seconds,
+      feel.holdFrame() ? 0 : seconds,
       {
         grappleAnchor: !inMenu && !death ? snapshot.players[self()].grappleAnchor : null,
         aimingThrow: playing() && !death && holdingCharge && state?.phase === 'live' && state.c4DetonateHoldProgress === 0,
@@ -920,7 +924,10 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
     drawStreetEvents(sim);
     effects.update(seconds);
     if (inspectionCamera) renderer.setCamera(inspectionCamera.from, inspectionCamera.to, inspectionCamera.fov);
-    else renderer.setCamera(camera.position.toArray(), camera.position.clone().add(forward).toArray(), camera.fov);
+    else {
+      const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+      renderer.setCamera(camera.position.toArray(), camera.position.clone().add(forward).toArray(), camera.fov, up.toArray());
+    }
   }
 
   /** How the local player is moving, for the weapon's bob, cant and landing thump. */
@@ -984,11 +991,12 @@ export async function startGameClient(host: HTMLElement, progress: ReturnType<ty
     last = now;
     if (!simulation) return;
     frameMs += (Math.max(1, elapsed) - frameMs) * 0.05;
+    // Age last frame's effects before this tick can spawn a new flash at t = 0.
+    renderer.update(seconds);
     meshes.begin();
     draw(seconds);
     meshes.commit();
-    renderer.update(seconds);
-    if (!feel.holdFrame()) renderer.render();
+    renderer.render();
     frames++;
   }
 

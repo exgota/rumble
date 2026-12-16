@@ -259,7 +259,7 @@ export type ProjectileKind = 'rocket' | 'mortar_shell' | 'deep_bore' | 'faultlin
 export type CombatEvent =
   | { kind: 'weapon_fired'; player: number; weapon: V4WeaponId; origin: Vec3; direction: Vec3; tick: number }
   | { kind: 'hitscan'; player: number; weapon: V4WeaponId; from: Vec3; to: Vec3; hit: 'voxel' | 'ground' | 'player' | 'body' | 'charge' | 'none'; tick: number }
-  | { kind: 'explosion'; position: Vec3; radius: number; strength: number; owner: number; source: V4WeaponId | 'c4' | 'impact'; tick: number }
+  | { kind: 'explosion'; position: Vec3; radius: number; blastRadius?: number; strength: number; owner: number; source: V4WeaponId | 'c4' | 'impact'; tick: number }
   | { kind: 'mortar_bounce'; projectileId: number; position: Vec3; tick: number }
   | { kind: 'portal_placed'; player: number; end: 0 | 1; center: Vec3; normal: Vec3; tick: number }
   /** A Portal Ring shot found no flat, solid surface for the whole opening and fizzled. */

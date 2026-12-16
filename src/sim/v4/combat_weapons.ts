@@ -998,7 +998,7 @@ export class CombatSystem {
     );
     host.markGroundDirty(carveCenter[0], carveCenter[2], spec.craterRadius * 1.2);
     this.creditDestruction(owner, result.voxelsRemoved);
-    host.emitCombat({ kind: 'explosion', position: copyVec3(origin), radius: spec.craterRadius, strength: spec.strength, owner, source: spec.source, tick: host.tick });
+    host.emitCombat({ kind: 'explosion', position: copyVec3(origin), radius: spec.craterRadius, blastRadius: spec.blastRadius, strength: spec.strength, owner, source: spec.source, tick: host.tick });
 
     // Players: damage and push fall evenly to zero at the blast radius; intact cover blocks both.
     for (const player of host.players) {

@@ -7,6 +7,7 @@ import { SLOT_ALBEDO_OFFSET, SLOT_BITS_OFFSET, SLOT_WORDS } from '../../voxel/oc
 /** Entity table rows: the viewmodel, props, debris islands and every fine volume near the view. */
 export const MAX_ENTITIES = ENTITY_MASK_WORDS * 32;
 export const MAX_EXPLOSIONS = 8;
+export const MAX_DUST = 8;
 export const MAX_DEBRIS = 6144;
 export const SHADOW_MAP_SIZE = 2048;
 export const SHADOW_MAP_HALF_EXTENT_M = 150;
@@ -40,6 +41,7 @@ export const SHADER_CONSTANTS = {
   regionCount: BIN_DIMENSIONS[0] * BIN_DIMENSIONS[1] * BIN_DIMENSIONS[2],
   regionSize: BIN_SIZE,
   maxExplosions: MAX_EXPLOSIONS,
+  maxDust: MAX_DUST,
   maxSmokeCarves: 4,
   maxPortals: 4,
   portalVectors: 5,
@@ -67,6 +69,9 @@ export const MAX_MESH_INSTANCES = 2048;
  * Frame uniform block layout (std140-compatible, 16-byte aligned vec4/mat4 only).
  * Offsets in floats.
  */
+const BLAST_OFFSET = 116 + MAX_DUST * 8;
+const BLAST_INFO = BLAST_OFFSET + MAX_EXPLOSIONS * 12;
+const EFFECT_FLOATS = MAX_DUST * 8 + MAX_EXPLOSIONS * 12 + 4;
 export const FRAME = {
   viewProj: 0,
   invViewProj: 16,
@@ -81,24 +86,26 @@ export const FRAME = {
   fogColor: 88, // rgb, density
   fogParams: 92, // height falloff, shaft strength, gi strength, reflection strength
   resolution: 96, // w, h, 1/w, 1/h
-  frameInfo: 100, // frameIndex, entityCount, explosionCount, debug mode (as floats)
+  frameInfo: 100, // frameIndex, entityCount, dustCount, fireballCount (as floats)
   grade: 104, // contrast, saturation, warmth, vignette
   ambient: 108, // rgb ground bounce colour, history cap
   camBasis: 112, // forward xyz, tan(fov/2)
-  explosions: 116, // MAX_EXPLOSIONS * 2 vec4: (center xyz, radius), (age01, seed, intensity, smoke)
-  entityMin: 116 + MAX_EXPLOSIONS * 8, // xyz in region space
-  entityMax: 120 + MAX_EXPLOSIONS * 8,
-  jitter: 124 + MAX_EXPLOSIONS * 8, // normalized current and previous raster offsets
-  outputSize: 128 + MAX_EXPLOSIONS * 8, // output width, height and reciprocals
-  scattering: 132 + MAX_EXPLOSIONS * 8,
-  quality: 136 + MAX_EXPLOSIONS * 8, // tier, GI contact budget, volume steps, resolution scale
-  sunFootprint: 140 + MAX_EXPLOSIONS * 8, // NDC rectangle invalidated by a carve
-  tracks: 144 + MAX_EXPLOSIONS * 8, // slot centres, rail terminus and the cable channel half-width
-  smokeCarves: 148 + MAX_EXPLOSIONS * 8, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
-  meshShadowViewProj: 148 + MAX_EXPLOSIONS * 8 + MAX_SMOKE_CARVES * 8,
-  meshShadowInfo: 164 + MAX_EXPLOSIONS * 8 + MAX_SMOKE_CARVES * 8, // x: a mesh casts this frame
+  dust: 116, // atmosphere.ts reads this two-vector cold volume array as frame.explosions
+  explosions: BLAST_OFFSET, // (center, R), (age01, seed, light, smoke), (flash, ringRadius, ringAlpha, kelvin)
+  blastInfo: BLAST_INFO, // visible flash, ally and enemy ring masks, surface light count
+  entityMin: 116 + EFFECT_FLOATS, // xyz in region space
+  entityMax: 120 + EFFECT_FLOATS,
+  jitter: 124 + EFFECT_FLOATS, // normalized current and previous raster offsets
+  outputSize: 128 + EFFECT_FLOATS, // output width, height and reciprocals
+  scattering: 132 + EFFECT_FLOATS,
+  quality: 136 + EFFECT_FLOATS, // tier, GI contact budget, volume steps, resolution scale
+  sunFootprint: 140 + EFFECT_FLOATS, // NDC rectangle invalidated by a carve
+  tracks: 144 + EFFECT_FLOATS, // slot centres, rail terminus and the cable channel half-width
+  smokeCarves: 148 + EFFECT_FLOATS, // MAX_SMOKE_CARVES * 2 vec4: (start xyz, radius), (end xyz, strength)
+  meshShadowViewProj: 148 + EFFECT_FLOATS + MAX_SMOKE_CARVES * 8,
+  meshShadowInfo: 164 + EFFECT_FLOATS + MAX_SMOKE_CARVES * 8, // x: a mesh casts this frame
   // MAX_PORTALS * PORTAL_VECTORS vec4: (centre xyz, half width), (normal xyz, half height), (right xyz, 0),
   // (up xyz, 0), (end, open 0..1, linked portal index or -1, 1 when present)
-  portals: 168 + MAX_EXPLOSIONS * 8 + MAX_SMOKE_CARVES * 8,
+  portals: 168 + EFFECT_FLOATS + MAX_SMOKE_CARVES * 8,
 } as const;
 export const FRAME_FLOATS = FRAME.portals + MAX_PORTALS * PORTAL_VECTORS * 4;

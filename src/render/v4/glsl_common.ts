@@ -102,7 +102,9 @@ layout(std140) uniform FrameBlock {
   vec4 grade;
   vec4 ambient;
   vec4 camBasis;
-  vec4 explosions[${C.maxExplosions * 2}];
+  vec4 explosions[${C.maxDust * 2}];
+  vec4 blasts[${C.maxExplosions * 3}];
+  vec4 blastInfo;
   vec4 entityMin;
   vec4 entityMax;
   vec4 jitter;
