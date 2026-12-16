@@ -233,3 +233,38 @@
     left: 7%;
   }
 }
+.rumble-lobby aside button:first-child {
+  width: auto;
+  padding: 0 15px;
+  display: flex;
+  gap: 9px;
+  background: var(--ink);
+  font-size: 16px;
+  letter-spacing: .025em;
+  transform: skewX(-9deg);
+  transition: transform 150ms ease-out;
+}
+.rumble-lobby aside button:first-child:active { transform: skewX(-9deg) scale(.97); }
+.rumble-lobby .private { font-size: 15cqw; }
+.rumble-lobby .match-notice {
+  position: absolute;
+  left: 50%;
+  top: 13%;
+  transform: translateX(-50%) skewX(-9deg);
+  background: var(--ink);
+  color: var(--accent);
+  white-space: nowrap;
+  font-size: clamp(14px, 1.4vw, 22px);
+  letter-spacing: .03em;
+  padding: 9px 18px;
+  animation: opponent-ready 180ms ease-out;
+}
+@keyframes opponent-ready { from { opacity: 0; } }
+@media (max-width: 670px) {
+  .rumble-lobby aside { top: auto; bottom: 39%; }
+  .rumble-lobby output { top: auto; bottom: calc(39% + 49px); }
+  .rumble-lobby aside button:first-child { font-size: 13px; padding: 0 8px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rumble-lobby aside button:first-child:active { transform: skewX(-9deg); }
+}

@@ -4,6 +4,7 @@
  */
 import * as THREE from 'three';
 import { GameSound } from './sound';
+import { dummyTextures } from '../../character/v4/hybridIIITextures';
 import { createControls } from './controls';
 import { createFirstPerson } from './first_person';
 import { CityPresenter } from './city_presenter';
@@ -11,18 +12,18 @@ import { Ordnance } from './ordnance';
 import { SceneMeshes } from './scene_meshes';
 import { WorldEffects } from './world_effects';
 import { combatHudState, KNOCKOUT_CAUSES, SANDBOX_KEYS, SANDBOX_WEAPONS } from './heads_up_state';
-import { createSanFranciscoCity, SAN_FRANCISCO_TERRAIN, openingPads } from '../city/san_francisco_city';
+import { SAN_FRANCISCO_TERRAIN, openingPads } from '../city/san_francisco_city';
 import { RumbleV4Renderer, type PortalView } from '../../render/v4/renderer';
 import type { RenderBackendKind } from '../../render/v4/backend';
 import { NEUTRAL_INPUT, V4Simulation, type V4SimEvent } from '../../sim/v4';
 import { WEAPON_RELOAD_SEC, ticksFor } from '../../sim/v4/combat_weapons';
 import type { ViewmodelMotion, ViewmodelWeaponState } from './viewmodel_animator';
 import type { PvpWeaponId, V4HudState, V4MatchMode, V4WeaponId, Vec3 } from '../../shared/v4_protocol';
-import { extendCityView, jetVolume } from '../city/exchange_scenery';
+import { jetVolume } from '../city/exchange_scenery';
 import { VoxelMat } from '../../shared/v4_protocol';
 import { point } from '../../voxel/city_survey';
-import { loadSanFranciscoCity } from '../../voxel/city_stream';
-import { bootLoader } from '../../ui/v4_shell/bootLoader';
+import { installCity, yieldBoot } from './boot_scheduler';
+import { type bootLoader, buildingPhase, shaderPhase } from '../../ui/v4_shell/bootLoader';
 import { lobbyShell, type Match } from '../../ui/v4_shell/lobbyShell';
 import {
   LobbyChoreography,
@@ -53,42 +54,24 @@ const RIVAL_LOCK_SECONDS = 2.2;
 type Stage = 'menu' | 'drop' | 'picking' | 'play';
 
 const nextFrame = () => new Promise<number>(requestAnimationFrame);
-export async function startGameClient(host: HTMLElement) {
+export async function startGameClient(host: HTMLElement, progress: ReturnType<typeof bootLoader>) {
   const query = new URLSearchParams(location.search);
-  const progress = bootLoader(host);
-  progress(0.02, 'RENDERER');
   const canvas = document.createElement('canvas');
   host.prepend(canvas);
 
   // ---------------------------------------------------------------- engine and city
   const startingSettings = loadSettings();
-  // Respect an explicitly saved weather selection. Fresh sessions open in clear daylight.
-  try {
-    // The drawer reads its own copy. Seed just this arena default before it opens,
-    // otherwise changing an unrelated slider silently restores the old golden hour.
-    const key = 'rumble.v4.settings';
-    const saved = JSON.parse(localStorage.getItem(key) ?? '{}');
-    if (!('weather' in saved)) {
-      startingSettings.weather = 0;
-      localStorage.setItem(key, JSON.stringify({ ...saved, weather: 0 }));
-    }
-  } catch {
-    startingSettings.weather = 0;
-  }
+  const rendererStart = performance.now();
   const renderer = await RumbleV4Renderer.create(canvas, {
     forceBackend: (query.get('backend') as RenderBackendKind | null) ?? undefined,
     quality: startingSettings.graphics === 'ultra' || startingSettings.graphics === 'high' ? 'desktop-ultra' : 'laptop-high',
     dynamicResolution: true,
   });
   renderer.resize(innerWidth, innerHeight);
-  progress(0.16);
-  const city = await loadSanFranciscoCity((fraction) => progress(0.16 + 0.32 * fraction));
-  await renderer.streamWorld(city, () => progress(0.6));
-  extendCityView(renderer);
-  renderer.setOverheadWires(city.layout.overheadWires);
-  progress(0.72);
-  const simulationCity = createSanFranciscoCity(city.world, city.layout);
-
+  performance.measure('Renderer setup and surface textures', { start: rendererStart });
+  const city = await installCity(renderer, progress);
+  const { simulationCity } = city;
+  const simulationStart = performance.now();
   let simulation: V4Simulation | null = null;
   let seed = Number(query.get('seed') ?? 1946);
   /** The online match this client is seated in, if any; null offline, in Solo and against the bot. */
@@ -105,7 +88,7 @@ export async function startGameClient(host: HTMLElement) {
   const meshes = new SceneMeshes(renderer);
   const sound = new GameSound();
 
-  async function createSimulation(mode: V4MatchMode, network: NetworkMatch | null = null) {
+  async function createSimulation(mode: V4MatchMode, network: NetworkMatch | null = null, booting = false) {
     simulation?.dispose();
     simulation = null;
     seatedIn = network;
@@ -113,23 +96,41 @@ export async function startGameClient(host: HTMLElement) {
     simulation = network
       ? await V4Simulation.create({ seed: network.seed, mode, city: simulationCity, roster: network.simulationRoster(), botsEnabled: false })
       : await V4Simulation.create({ seed: seed++, mode, city: simulationCity });
+    // The first reset marks the entire pristine city dirty. Its GPU mirror
+    // has just been installed. Subsequent replays and live edits still publish.
+    if (booting) simulationCity.store.changedDetails.clear();
     // Online, the room's blast log carves this fresh city before anything is drawn.
     if (network) network.attach(simulation);
     if (mode === 'solo') {
       // Run the sandbox past its two-second loadout window, so it is live the moment you land.
       simulation.begin();
-      for (let tick = 0; tick < 125; tick++) simulation.step([{ ...NEUTRAL_INPUT, yaw: simulation.layout.soloSpawn.yaw }]);
+      let deadline = performance.now() + 3;
+      for (let tick = 0; tick < 125; tick++) {
+        simulation.step([{ ...NEUTRAL_INPUT, yaw: simulation.layout.soloSpawn.yaw }]);
+        if (booting && performance.now() >= deadline) {
+          await yieldBoot();
+          deadline = performance.now() + 3;
+        }
+      }
       simulation.drainEvents();
     }
     effects.publish();
   }
-  await createSimulation('solo');
-  progress(0.84);
+  await createSimulation('solo', null, true);
+  performance.measure('Simulation and collision support', { start: simulationStart });
+  progress(0.82, buildingPhase);
+  await yieldBoot();
+  const textureStart = performance.now();
+  dummyTextures('player');
+  performance.measure('Hybrid III texture generation', { start: textureStart });
+  await nextFrame();
+  const viewStart = performance.now();
 
   // ---------------------------------------------------------------- views
   const camera = new THREE.PerspectiveCamera(68, innerWidth / innerHeight, 0.05, 400);
   const lobbyCamera = new THREE.PerspectiveCamera(menuFieldOfView(innerWidth / innerHeight), innerWidth / innerHeight, 0.05, 400);
   const lobby = new LobbyChoreography(lobbyCamera);
+  await nextFrame();
   // The cast shares the exact voxel volumes, pivots and lighting used by live traffic.
   const lobbyVolumes = [
     [lobby.cab, renderer.addVoxelEntity(presenter.champagne.volume, { pivot: presenter.champagne.pivot })],
@@ -137,6 +138,7 @@ export async function startGameClient(host: HTMLElement) {
     [lobby.ghost, renderer.addVoxelEntity(city.assets.cableCar.volume, { pivot: city.assets.cableCar.pivot })],
     [lobby.prop, renderer.addVoxelEntity(lobby.propAsset.volume, { pivot: lobby.propAsset.pivot, viewmodel: true, castsShadow: true })],
   ] as const;
+  await yieldBoot();
   const worldPosition = new THREE.Vector3();
   const lobbyFrame = new THREE.Matrix4().makeRotationY(LOBBY_YAW).setPosition(...LOBBY_ANCHOR);
   const lobbyOrientation = new THREE.Quaternion().setFromRotationMatrix(lobbyFrame);
@@ -183,46 +185,47 @@ export async function startGameClient(host: HTMLElement) {
   });
 
   const shellEvents: Parameters<typeof lobbyShell>[1] = {
-    // Offline the bot is offered at once; with a match server the queue gets ten seconds.
-    fallbackAfterSeconds: 2,
+    autoFill: true,
     onPlay(mode) {
       sound.unlock();
       if (mode === 'SOLO') controls.capture();
     },
-    onQueue(mode, signal, found, duel) {
+    onQueue(mode, signal, found, unavailable, duel) {
       lobby.queue(true);
       // `?bot=1` goes straight to the bot.
       if (query.get('bot') === '1') return void setTimeout(() => !signal.aborted && found(), 900);
-      void queueOnline(mode === '2V2' ? '2v2' : '1v1', duel, signal, found);
+      void queueOnline(mode === '2V2' ? '2v2' : '1v1', duel, signal, found, unavailable);
     },
     onCancel: () => {
       lobby.queue(false);
       dropNetwork();
     },
-    onMatch: (match) => {
+    onMatch: (match, quickStart) => {
       controls.capture();
-      void startMatch(match);
+      void startMatch(match, quickStart);
     },
     onControls: () => drawer.open('controls'),
     onSettings: () => drawer.open('settings'),
   };
   const shell = lobbyShell(host, shellEvents);
-  void discoverMatchServer().then((server) => {
+  const discovery = discoverMatchServer().then(server => {
     matchServer = server;
-    if (server) shellEvents.fallbackAfterSeconds = 10;
+    return server;
   });
 
   /** Take a seat on the match server; `found` fires once every seat is filled. */
-  async function queueOnline(mode: NetMode, duel: string | undefined, signal: AbortSignal, found: () => void) {
-    if (!matchServer) return;
+  async function queueOnline(mode: NetMode, duel: string | undefined, signal: AbortSignal, found: () => void, unavailable: () => void) {
+    const server = await discovery;
+    if (signal.aborted) return;
+    if (!server) return unavailable();
     dropNetwork();
     try {
-      const joined = await NetworkMatch.join(matchServer, mode, duel, query.get('name') ?? '', signal);
+      const joined = await NetworkMatch.join(server, mode, duel, query.get('name') ?? '', signal);
       if (signal.aborted) return joined.dispose();
       net = joined;
       joined.onFound(() => !signal.aborted && net === joined && found());
     } catch (error) {
-      // The queue stays open and the lobby's fallback still offers the bot.
+      unavailable();
       if (!signal.aborted) console.warn('Rumble match server unavailable:', error);
     }
   }
@@ -296,12 +299,24 @@ export async function startGameClient(host: HTMLElement) {
   }
 
   // ---------------------------------------------------------------- flow
-  async function startMatch(match: Match) {
+  let automaticStart = false;
+  async function startMatch(match: Match, quickStart = false) {
+    automaticStart = quickStart;
     // The bot fallback and Solo leave any half-made online seat behind.
-    const network = match === '1V1' || match === '2V2' ? net : null;
+    const network = !quickStart && (match === '1V1' || match === '2V2') ? net : null;
     if (!network) dropNetwork();
     const mode: V4MatchMode = network ? network.mode : match === 'SOLO' ? 'solo' : match === '2V2' ? '2v2' : '1v1';
     if (network || seatedIn || simulation?.mode !== mode) await createSimulation(mode, network);
+    if (quickStart) {
+      // Run the same pick and countdown logic with the default kit behind the cut.
+      countdownStarted = false;
+      beginCountdown(DEFAULT_PAIR);
+      const sim = simulation!;
+      for (let tick = 0; tick <= ticksFor(COUNTDOWN_SECONDS) && sim.match.phase === 'countdown'; tick++) {
+        sim.step([{ ...NEUTRAL_INPUT, yaw: sim.players[0].mover.yaw }]);
+      }
+      sim.drainEvents();
+    }
     stage = 'drop';
     cutStarted = performance.now();
     cutCompleted = cutSwitched = 0;
@@ -316,7 +331,7 @@ export async function startGameClient(host: HTMLElement) {
     horn?.stop();
     firstPerson.show(true);
     shell.firstPerson();
-    if (simulation!.mode === 'solo') {
+    if (simulation!.mode === 'solo' || automaticStart) {
       stage = 'play';
       hud.show(true);
       return;
@@ -953,17 +968,22 @@ export async function startGameClient(host: HTMLElement) {
     frames++;
   }
 
-  // Compile every pipeline and settle the lighting behind the loader, so its last brick is true.
+  performance.measure('Lobby models and controls', { start: viewStart });
+  progress(0.84, shaderPhase);
+  await nextFrame();
+  const shaderStart = performance.now();
   for (let pass = 0; pass < 12; pass++) {
     meshes.begin();
     draw(1 / 60);
     meshes.commit();
+    if (pass === 0) await yieldBoot();
     renderer.update(1 / 60);
     renderer.render();
     await renderer.finish();
-    progress(0.84 + 0.15 * ((pass + 1) / 12), 'SHADERS');
+    progress(0.84 + 0.15 * ((pass + 1) / 12), shaderPhase);
     await nextFrame();
   }
+  performance.measure('Warm frames including GPU completion', { start: shaderStart });
   progress(1);
   last = performance.now();
   requestAnimationFrame(frame);

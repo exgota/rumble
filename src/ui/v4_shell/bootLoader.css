@@ -1,0 +1,66 @@
+.rumble-boot {
+  --paper: #fff9e6;
+  --ink: #141210;
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  background: var(--ink);
+  color: var(--paper);
+  contain: strict;
+  -webkit-font-smoothing: antialiased;
+}
+.rumble-boot .assembly {
+  width: min(84vw, 93vh, 440px);
+  container-type: inline-size;
+}
+.rumble-boot .bay {
+  display: block;
+  width: 100%;
+}
+.rumble-boot .logo {
+  display: block;
+  width: 83%;
+  margin: -4% auto 10%;
+  transform: rotate(-6deg);
+}
+.rumble-boot .cable-car {
+  animation: rumble-crossing 3.8s linear infinite;
+}
+@keyframes rumble-crossing {
+  from { transform: translateX(-49px); }
+  to { transform: translateX(400px); }
+}
+.rumble-boot .rail {
+  height: 5px;
+  background: #45392b;
+  transform: skewX(-16deg);
+}
+.rumble-boot .rail div {
+  height: 100%;
+  transform-origin: left;
+  background: #ffda19;
+  transition: transform 160ms cubic-bezier(.23, 1, .32, 1);
+}
+.rumble-boot .status {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 4%;
+  font: 700 clamp(10px, 3.1cqw, 14px) Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+}
+.rumble-boot span { color: #ffda19; }
+.rumble-boot.complete {
+  opacity: 0;
+  transition: opacity 180ms 70ms ease-out;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rumble-boot .cable-car {
+    animation: none;
+    transform: translateX(175px);
+  }
+  .rumble-boot .rail div { transition: none; }
+}

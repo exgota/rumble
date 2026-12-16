@@ -8,11 +8,11 @@ export type Action = keyof typeof actions;
 export interface ShellEvents {
   // Runs synchronously in the play gesture so the host can unlock its audio context.
   onPlay?: (mode: Mode) => void;
-  onQueue: (mode: Exclude<Mode, 'SOLO'>, signal: AbortSignal, found: () => void, duel?: string) => void;
+  onQueue: (mode: Exclude<Mode, 'SOLO'>, signal: AbortSignal, found: () => void, unavailable: () => void, duel?: string) => void;
   onCancel: () => void;
-  onMatch: (match: Match) => void;
-  /** Seconds in the queue before the fallback is offered. Ten when a match server is expected. */
-  fallbackAfterSeconds?: number;
+  onMatch: (match: Match, quickStart?: boolean) => void;
+  /** Public queues can fill with bots. A private invite stays open until cancelled. */
+  autoFill?: boolean;
   /** The `?` and sliders icons. The host owns the drawer they open. */
   onControls: () => void;
   onSettings: () => void;
@@ -30,11 +30,11 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
   const controls = Object.entries(actions).map(([action, key]) => `<span><kbd>${key}</kbd> ${action}</span>`);
   overlay.innerHTML = `<main>
     <header aria-label="Rumble">${wordmark}</header>
-    <aside>${['Duel link', 'Controls', 'Settings']
+    <aside>${['Copy private duel link', 'Controls', 'Settings']
       .map(
         (label, index) => `
       <button aria-label="${label}" title="${label}"><svg viewBox="0 0 24 24" aria-hidden="true">
-        <path class="outline" d="${symbols[index]}"/><path d="${symbols[index]}"/></svg></button>`,
+        <path class="outline" d="${symbols[index]}"/><path d="${symbols[index]}"/></svg>${index === 0 ? '<span>COPY PRIVATE DUEL LINK</span>' : ''}</button>`,
       )
       .join('')}</aside>
     <output hidden></output>
@@ -44,7 +44,7 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
       <button class="play"><svg viewBox="0 0 30 38"><path fill="currentColor" d="M1 0L30 19 1 38Z"/></svg><span>PLAY</span></button>
       <div class="matching" hidden><span></span><button aria-label="Cancel">×</button></div>
     </section>
-    </main><div class="hint" hidden></div>`;
+    </main><div class="match-notice" role="status" hidden></div><div class="hint" hidden></div>`;
   host.append(overlay);
   const find = <T extends HTMLElement = HTMLElement>(selector: string) => overlay.querySelector<T>(selector)!;
   const main = find('main'),
@@ -54,10 +54,14 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
   const fallback = find('.fallback'),
     matching = find('.matching'),
     timer = find('.matching span');
-  const output = find('output');
+  const output = find('output'), notice = find('.match-notice');
   const [invite, help, preferences] = overlay.querySelectorAll('aside button') as NodeListOf<HTMLButtonElement>;
   let mode: Mode = '1V1';
   let queue: AbortController | undefined;
+  const duel = new URLSearchParams(location.search).get('duel');
+  let code = duel && /^[A-Z0-9]{4}$/.test(duel) ? duel : undefined;
+  let offline = false;
+  let noticeTimer: number | undefined;
   let started = 0;
   let displayedSecond = -1;
   let spawned = false;
@@ -82,6 +86,9 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
   }
   function select(selected: Mode) {
     mode = selected;
+    if (selected !== '1V1') code = undefined;
+    find('.play span').textContent = code ? 'JOIN ' + code : 'PLAY';
+    play.classList.toggle('private', !!code);
     modes
       .querySelectorAll('button')
       .forEach((button) => button.setAttribute('aria-pressed', String(button.textContent === mode)));
@@ -92,71 +99,103 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
     queue = undefined;
     matching.hidden = fallback.hidden = true;
     modes.hidden = play.hidden = false;
+    closeTools();
+    code = undefined;
+    select(mode);
     events.onCancel();
   }
-  function enter(match: Match) {
+  function enter(match: Match, quickStart = false) {
     queue?.abort();
     queue = undefined;
     main.hidden = true;
-    events.onMatch(match);
+    closeTools();
+    if (quickStart) {
+      events.onCancel();
+      notice.textContent = 'OPPONENT READY · BOT MATCH';
+      notice.hidden = false;
+      noticeTimer = window.setTimeout(() => notice.hidden = true, 2800);
+    }
+    events.onMatch(match, quickStart);
   }
   function tick(timestamp = now()) {
     if (!queue) return;
     const seconds = Math.max(0, Math.floor((timestamp - started) / 1000));
     if (displayedSecond === seconds) return;
     displayedSecond = seconds;
-    timer.textContent = `MATCHING ${mode} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-    fallback.hidden = seconds < (events.fallbackAfterSeconds ?? 10);
-    fallback.textContent = mode === '2V2' ? 'TRY 1V1' : 'PLAY 1V BOT';
+    timer.textContent = code
+      ? (offline ? 'OFFLINE' : 'WAITING') + ' · ' + code
+      : offline ? 'OFFLINE · BOT MATCH' : `MATCHING ${mode} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+    fallback.hidden = !code && !offline && seconds < (events.autoFill ? 2 : 10);
+    fallback.textContent = code ? 'PLAY BOT NOW' : mode === '2V2' ? 'TRY 1V1' : 'PLAY 1V BOT';
   }
 
-  const url = new URL(location.href);
-  const duel = url.searchParams.get('duel');
-  let code = duel && /^[A-Z0-9]{4}$/.test(duel) ? duel : undefined;
-  function begin(selected: Mode) {
+  function begin(selected: Mode, room?: string) {
     closeTools();
     cancel();
+    code = room;
     select(selected);
     if (selected === 'SOLO') return enter(selected);
     queue = new AbortController();
     const { signal } = queue;
     started = now();
+    offline = false;
     modes.hidden = play.hidden = true;
     matching.hidden = false;
     displayedSecond = -1;
     tick(started);
-    events.onQueue(
-      selected,
-      signal,
-      () => {
-        if (!signal.aborted) enter(selected);
-      },
-      selected === '1V1' ? code : undefined,
-    );
+    let deadline: number | undefined;
+    function schedule(delay: number) {
+      if (room || !events.autoFill) return;
+      clearTimeout(deadline);
+      deadline = window.setTimeout(() => {
+        if (!signal.aborted) enter(selected, true);
+      }, delay);
+    }
+    signal.addEventListener('abort', () => clearTimeout(deadline), { once: true });
+    schedule(5800);
+    events.onQueue(selected, signal, () => {
+      if (!signal.aborted) enter(selected);
+    }, () => {
+      if (signal.aborted) return;
+      offline = true;
+      displayedSecond = -1;
+      tick();
+      // Keep the manual kit picker available while explaining the offline start.
+      schedule(Math.min(2800, Math.max(0, started + 5800 - now())));
+    }, room);
   }
 
   select(mode);
   modes.querySelectorAll('button').forEach((button) => (button.onclick = () => select(button.textContent as Mode)));
   play.onclick = () => {
     events.onPlay?.(mode);
-    begin(mode);
+    begin(mode, code);
   };
   find('.matching button').onclick = cancel;
-  fallback.onclick = () => (mode === '2V2' ? begin('1V1') : enter('BOT'));
+  fallback.onclick = () => {
+    if (code) enter('1V1', true);
+    else if (mode === '2V2') begin('1V1');
+    else enter('BOT');
+  };
   invite.onclick = async () => {
-    closeTools();
-    code ??= Array.from(
+    const room = code ?? Array.from(
       crypto.getRandomValues(new Uint8Array(4)),
       (value) => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[value % 32],
     ).join('');
-    const link = new URL(location.pathname, location.origin);
-    link.searchParams.set('duel', code);
+    const link = new URL('/', location.origin);
+    link.searchParams.set('duel', room);
+    if (!queue || code !== room) {
+      events.onPlay?.('1V1');
+      begin('1V1', room);
+    }
+    const current = queue;
     output.hidden = false;
+    output.textContent = 'PRIVATE DUEL · ' + room;
     try {
       await navigator.clipboard.writeText(link.href);
-      output.textContent = 'COPIED · ' + code;
+      if (current === queue) output.textContent = 'LINK COPIED · ' + room;
     } catch {
-      output.textContent = link.href;
+      if (current === queue) output.textContent = link.href;
     }
   };
   help.onclick = () => {
@@ -178,8 +217,8 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
     /** Returns true when Escape closed something in the lobby. */
     escape() {
       if (main.hidden) return false;
-      if (!output.hidden) closeTools();
-      else if (queue) cancel();
+      if (queue) cancel();
+      else if (!output.hidden) closeTools();
       else return false;
       return true;
     },
@@ -200,12 +239,17 @@ export function lobbyShell(host: HTMLElement, events: ShellEvents, now = () => p
     },
     reset() {
       cancel();
+      clearTimeout(noticeTimer);
+      notice.hidden = true;
+      code = undefined;
+      select(mode);
       matching.hidden = fallback.hidden = true;
       main.hidden = modes.hidden = play.hidden = spawned = false;
       showHint();
     },
     dispose() {
       cancel();
+      clearTimeout(noticeTimer);
       overlay.remove();
     },
   };
