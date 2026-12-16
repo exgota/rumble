@@ -8,6 +8,8 @@
  * Everything runs inside the fixed 60 Hz tick and iterates entities in a stable order, so the
  * combat state is part of the deterministic replay hash.
  */
+import { BlastCanister, CANISTER_BLAST, CanisterSystem, contactSpeed, type CanisterOwner, type ObjectTag } from './canisters.ts';
+import { GantryCrane } from './environment_drops.ts';
 import { islandCell } from './island_geometry.ts';
 import R from '@dimforge/rapier3d-compat';
 import {
@@ -188,6 +190,7 @@ export const WEAPON_TUNING = {
     slabMassKg: 150,
     maxLiftMassKg: 12000,
     classes: {
+      canister: { liftSec: 0.12, throwSpeed: 30, damage: 25 },
       sign: { liftSec: 0.15, throwSpeed: 32, damage: 75 },
       slab: { liftSec: 0.3, throwSpeed: 26, damage: 110 },
       cybercab: { liftSec: 0.55, throwSpeed: 20, damage: 140 },
@@ -331,7 +334,7 @@ export interface WorldRayHit {
   point: Vec3;
   normal: Vec3;
   playerIndex: number;
-  owner: ColliderOwner | null;
+  owner: ColliderOwner | CanisterOwner | { type: 'shackle' } | null;
   collider: R.Collider | null;
   material: number;
 }
@@ -365,6 +368,9 @@ export interface DamageOptions {
 
 /** What weapons need from the simulation. */
 export interface CombatHost {
+  readonly layout: import('./terrain.ts').CityLayout;
+  readonly liveTick: number;
+  crushUnderLoad(point: Vec3, owner: number, speed: number): void;
   readonly tick: number;
   readonly mode: V4MatchMode;
   readonly seed: number;
@@ -394,13 +400,14 @@ interface ExplosionSpec {
   knockback: number;
   /** Damage the owner takes for a given unscaled amount. */
   selfDamage: (amount: number) => number;
-  source: V4WeaponId | 'c4' | 'impact';
+  source: V4WeaponId | 'c4' | 'impact' | 'canister' | 'cybercab' | 'crane';
   cause: FractureCause;
   seed: number;
 }
 
 interface BodyRef {
-  kind: 'island' | 'cybercab' | 'cable_car' | 'dummy';
+  kind: 'island' | 'cybercab' | 'cable_car' | 'dummy' | 'canister';
+  canister?: BlastCanister;
   body: R.RigidBody;
   mass: number;
   island?: VoxelIsland;
@@ -409,7 +416,7 @@ interface BodyRef {
   dummy?: CrashTestDummy;
 }
 
-export const thrownKey = (kind: 'island' | 'cybercab' | 'cable_car' | 'dummy', id: number) => `${kind}:${id}`;
+export const thrownKey = (kind: BodyRef['kind'], id: number) => `${kind}:${id}`;
 
 export class CombatSystem {
   readonly projectiles: Projectile[] = [];
@@ -432,9 +439,24 @@ export class CombatSystem {
   portalTraversals = 0;
   lastPortalRatio = 0;
 
-  constructor(readonly host: CombatHost) {}
+  canisters: CanisterSystem;
+  crane: GantryCrane;
+  activeObject: ObjectTag | undefined;
+  trafficAuthority = true;
+  localSeat = -1;
+  reportHeat?: (cab: Cybercab, amount: number, charge: boolean, impact: boolean) => void;
+
+  constructor(readonly host: CombatHost) {
+    this.canisters = new CanisterSystem(host);
+    this.crane = new GantryCrane(host);
+  }
 
   reset() {
+    this.canisters = new CanisterSystem(this.host);
+    const previous = this.crane;
+    this.crane = new GantryCrane(this.host);
+    this.crane.onRelease = previous.onRelease;
+    this.activeObject = undefined;
     this.projectiles.length = 0;
     this.cables.length = 0;
     this.vortices.length = 0;
@@ -663,6 +685,19 @@ export class CombatSystem {
       }
     }
     if (options.bodies !== false) {
+      if (this.crane.enabled && this.crane.armed) {
+        const center = this.crane.shackle;
+        const offset = subtractVec3(center, origin);
+        const along = dotVec3(direction, offset);
+        const discriminant = 0.25 ** 2 - dotVec3(offset, offset) + along ** 2;
+        if (along >= 0 && discriminant >= 0) {
+          const distance = Math.max(0, along - Math.sqrt(discriminant));
+          if (distance <= (best?.distance ?? maxDistance)) {
+            const point = addScaledVec3(origin, direction, distance);
+            best = { type: 'body', distance, point, normal: normalizeVec3(subtractVec3(point, center)), playerIndex: -1, owner: { type: 'shackle' }, collider: null, material: 0 };
+          }
+        }
+      }
       const limit = best ? best.distance : maxDistance;
       if (limit > 1e-4) {
         const hit = this.host.world.castRayAndGetNormal(
@@ -736,9 +771,11 @@ export class CombatSystem {
     return null;
   }
 
-  private bodyRef(owner: ColliderOwner | null): BodyRef | null {
+  private bodyRef(owner: WorldRayHit['owner']): BodyRef | null {
     if (!owner) return null;
     switch (owner.type) {
+      case 'canister':
+        return this.targetBody({ type: 'canister', canisterId: owner.id });
       case 'island':
         return this.targetBody({ type: 'island', islandId: owner.islandId });
       case 'cybercab':
@@ -760,6 +797,10 @@ export class CombatSystem {
   private targetBody(target: SlingTarget): BodyRef | null {
     const traffic = this.host.traffic;
     switch (target.type) {
+      case 'canister': {
+        const canister = this.canisters.items.get(target.canisterId);
+        return canister?.live ? { kind: 'canister', body: canister.body, mass: 18, canister } : null;
+      }
       case 'island': {
         const island = this.host.fracture.islandById.get(target.islandId);
         return island ? { kind: 'island', body: island.body, mass: island.desc.massKg, island } : null;
@@ -781,6 +822,9 @@ export class CombatSystem {
     const env = host.trafficEmitter;
     const creditUntil = host.tick + ticksFor(WEAPON_TUNING.sling.creditSec);
     switch (ref.kind) {
+      case 'canister':
+        ref.canister!.free(owner, host.tick);
+        break;
       case 'island': {
         const island = ref.island!;
         if (island.settled) host.fracture.reactivateIsland(island);
@@ -898,6 +942,11 @@ export class CombatSystem {
         if (projectile.kind === 'deep_bore' && hit.type !== 'player') this.bore(projectile, hit.point, direction);
         else {
           if (hit.type === 'player') this.directHit(projectile, hit.playerIndex, hit.point, direction);
+          // A direct rocket ruptures the shell this tick. Only neighbours use the chain delay.
+          if (hit.owner?.type === 'canister' && (this.localSeat < 0 || projectile.owner === this.localSeat)) {
+            const item = this.canisters.items.get(hit.owner.id);
+            if (item?.live) this.canisters.strike(item, projectile.owner, 120, false);
+          }
           this.burst(projectile, hit.point, hit.normal, hit.type === 'player' && hit.playerIndex !== projectile.owner ? hit.playerIndex : -1);
         }
         continue;
@@ -991,6 +1040,11 @@ export class CombatSystem {
   private explode(carveCenter: Vec3, origin: Vec3, spec: ExplosionSpec, owner: number, directVictim = -1, redirectedBy = -1) {
     const host = this.host;
     this.explosions++;
+    if (this.localSeat < 0 || owner === this.localSeat || spec.cause === 'cybercab') {
+      const releaser = this.localSeat >= 0 && spec.cause === 'cybercab' ? this.localSeat : owner;
+      this.canisters.blast(origin, spec.blastRadius, releaser);
+      this.crane.blast(origin, releaser);
+    }
     const result = host.fracture.carveSphere(
       { kind: 'sphere', center: copyVec3(carveCenter), radiusM: spec.craterRadius, strength: spec.strength, seed: spec.seed, exposeStuds: true },
       spec.cause,
@@ -1003,6 +1057,9 @@ export class CombatSystem {
     // Players: damage and push fall evenly to zero at the blast radius; intact cover blocks both.
     for (const player of host.players) {
       if (!player.alive || player.index === directVictim) continue;
+      const item = this.activeObject?.[0] === 1 ? this.canisters.items.get(this.activeObject[1]) : undefined;
+      const held = item?.holder === player.index;
+      const direct = item?.directVictim === player.index;
       const mover = player.mover;
       const height = bodyHeight(mover);
       const closest: Vec3 = [
@@ -1011,17 +1068,23 @@ export class CombatSystem {
         clamp(origin[2], mover.position[2] - APEX_TUNING.halfWidth, mover.position[2] + APEX_TUNING.halfWidth),
       ];
       const distance = distanceVec3(closest, origin);
-      if (distance >= spec.blastRadius) continue;
+      if (!held && distance >= spec.blastRadius) continue;
       const offset = subtractVec3(bodyCenter(mover), origin);
       const reach = lengthVec3(offset);
       const direction = reach > 1e-4 ? scaleVec3(offset, 1 / reach) : ([0, 1, 0] as Vec3);
-      if (reach > 0.6 && host.field.raycast(origin, direction, reach - 0.4) !== null) continue;
-      const self = player.index === owner;
-      const attacker = !self && redirectedBy >= 0 && host.isEnemy(redirectedBy, player.index) ? redirectedBy : owner;
+      if (!held && reach > 0.6 && host.field.raycast(origin, direction, reach - 0.4) !== null) continue;
+      const credited = item && item.thrower >= 0 && !host.isEnemy(owner, player.index) && host.isEnemy(item.thrower, player.index) ? item.thrower : owner;
+      const self = player.index === credited;
+      const attacker = !self && redirectedBy >= 0 && host.isEnemy(redirectedBy, player.index) ? redirectedBy : credited;
       // A redirected shot can come back and hurt whoever fired it.
       const redirectedSelf = self && redirectedBy >= 0 && host.isEnemy(redirectedBy, owner);
       if (!self && attacker >= 0 && !host.isEnemy(attacker, player.index)) continue;
-      const falloff = 1 - distance / spec.blastRadius;
+      const falloff = held || direct ? 1 : 1 - distance / spec.blastRadius;
+      if (direct && item && host.isEnemy(item.thrower, player.index)) host.damagePlayer(player.index, 25, item.thrower, 'ELIMINATION', origin);
+      if (item && item.portalOwner >= 0 && host.isEnemy(item.portalOwner, player.index)) {
+        player.portalFlingCredit = item.portalOwner;
+        player.portalFlingUntilTick = host.tick + ticksFor(WEAPON_TUNING.portal.creditSec);
+      }
       applyKnockback(mover, scaleVec3(direction, spec.knockback * falloff));
       if (!self && attacker >= 0) host.creditPlayer(player.index, attacker);
       if (redirectedSelf) host.creditPlayer(player.index, redirectedBy);
@@ -1046,6 +1109,7 @@ export class CombatSystem {
     // Vehicles: distance to the body, not its centre, so a blast at either end of a car counts.
     const vehicleSpin = WEAPON_TUNING.vehicle.blastSpin;
     for (const cab of host.traffic.cabs) {
+      if (this.activeObject?.[0] === 2 && this.activeObject[1] === cab.id) continue;
       const near = this.vehicleSurfacePoint(cab.position, cab.rotation, CYBERCAB_DIMENSIONS.lengthM, CYBERCAB_DIMENSIONS.widthM, CYBERCAB_DIMENSIONS.heightM, origin);
       if (near.distance > spec.blastRadius * 1.25) continue;
       if (cab.mode === 'driving' && near.distance > spec.blastRadius) continue;
@@ -1056,6 +1120,7 @@ export class CombatSystem {
       const spin = scaleVec3(normalizeVec3(crossVec3([0, 1, 0], [away[0], 0, away[2]])), spec.strength * vehicleSpin * falloff);
       const ref: BodyRef = { kind: 'cybercab', body: cab.body, mass: CYBERCAB_DIMENSIONS.massKg, cab };
       this.pushBody(ref, [away[0] * speed, Math.max(2, away[1] * speed + 3 * falloff + 1.5), away[2] * speed], owner, 'blast', spin);
+      this.addHeat(cab, spec.strength * falloff * 0.4, owner);
       this.noteVehicleBlast('cybercab', cab.id, near.point, origin, spec, falloff);
     }
     for (const car of host.traffic.cableCars) {
@@ -1129,6 +1194,7 @@ export class CombatSystem {
       if (defused) break;
     }
     if (defused || !hit) return;
+    if (this.strikeObject(hit, traced.direction, t.bodyDamage, player.index)) return;
     const shot = traced.direction;
     if (hit.type === 'player') {
       const victim = host.players[hit.playerIndex];
@@ -1263,6 +1329,7 @@ export class CombatSystem {
     }
     if (defused || !hit) return;
     player.cutter.rimBites = 0;
+    if (this.strikeObject(hit, traced.direction, t.damage, player.index)) return;
     const beam = traced.direction;
     if (hit.type === 'player') {
       if (host.isEnemy(player.index, hit.playerIndex)) host.damagePlayer(hit.playerIndex, t.damage, player.index, 'ELIMINATION', eye);
@@ -1323,6 +1390,7 @@ export class CombatSystem {
       if (total >= limit) this.pushBody(ref, [direction[0] * 2.5, 1.5, direction[2] * 2.5], owner, cab ? 'impact' : 'blast');
       return;
     }
+    if (cab) this.addHeat(cab, cause === 'bullet' ? 0.06 : 0.15, owner);
     const shove = (cause === 'bullet' ? t.bulletShoveMps : t.cutterShoveMps) * ref.mass;
     ref.body.applyImpulseAtPoint({ x: direction[0] * shove, y: direction[1] * shove, z: direction[2] * shove }, { x: point[0], y: point[1], z: point[2] }, true);
   }
@@ -1564,7 +1632,21 @@ export class CombatSystem {
       left = range;
     const segments: { from: Vec3; to: Vec3 }[] = [];
     for (let pass = 0; pass < 3; pass++) {
-      const hit = this.raycastWorld(from, dir, left, options);
+      let hit = this.raycastWorld(from, dir, left, options);
+      // The valve sphere extends above the top of the physical cylinder.
+      for (const item of this.canisters.items.values()) {
+        if (!item.live) continue;
+        const center = item.valve;
+        const offset = subtractVec3(center, from);
+        const along = dotVec3(offset, dir);
+        const discriminant = 0.09 ** 2 - dotVec3(offset, offset) + along ** 2;
+        if (along < 0 || discriminant < 0) continue;
+        const distance = Math.max(0, along - Math.sqrt(discriminant));
+        if (distance >= (hit?.distance ?? left)) continue;
+        const point = addScaledVec3(from, dir, distance);
+        hit = { type: 'body', distance, point, normal: normalizeVec3(subtractVec3(point, center)),
+          playerIndex: -1, owner: { type: 'canister', kind: 'canister', id: item.id }, collider: item.collider, material: 0 };
+      }
       let through: { entry: PortalEnd; exit: PortalEnd; t: number } | null = null;
       for (const { entry, exit } of this.portalPairs()) {
         const facing = -dotVec3(dir, entry.normal);
@@ -1684,11 +1766,11 @@ export class CombatSystem {
     const pairs = this.portalPairs();
     if (pairs.length === 0) return;
     const until = host.tick + ticksFor(WEAPON_TUNING.portal.creditSec);
-    const visit = (key: string, position: Vec3, previous: Vec3, body: R.RigidBody, id: number, snap: (target: Vec3, rotation: Quat) => void, credit: (owner: number) => void) => {
+    const visit = (key: string, position: Vec3, previous: Vec3, body: R.RigidBody, id: number, snap: (target: Vec3, rotation: Quat) => void, credit: (owner: number) => void, reach = 0.4) => {
       for (const { owner, entry, exit } of pairs) {
         const s0 = dotVec3(subtractVec3(previous, entry.center), entry.normal);
         const s1 = dotVec3(subtractVec3(position, entry.center), entry.normal);
-        if (!(s0 > 0 && s1 <= 0.4)) continue;
+        if (!(s0 > 0 && s1 <= reach)) continue;
         const onPlane = addScaledVec3(position, entry.normal, -s1);
         if (!this.insideOpening(onPlane, entry, 0.6)) continue;
         const velocity = fromRapierVector(body.linvel());
@@ -1711,6 +1793,13 @@ export class CombatSystem {
         return;
       }
     };
+    for (const item of this.canisters.items.values()) {
+      if (!item.live || item.holder >= 0 || item.puppet >= 0 || !item.body.isDynamic()) continue;
+      visit(thrownKey('canister', item.id), item.position, item.previousPosition, item.body, item.id, (point) => {
+        item.previousPosition = point;
+        item.incoming = fromRapierVector(item.body.linvel());
+      }, owner => { item.portalOwner = owner; });
+    }
     for (const island of host.fracture.islands) {
       if (island.settled || island.desc.massKg > 5000) continue;
       const snap = (target: Vec3, rotation: Quat) => {
@@ -1720,12 +1809,17 @@ export class CombatSystem {
         island.previousRotation = copyQuat(rotation);
       };
       visit(thrownKey('island', island.islandId), island.position, island.previousPosition, island.body, island.islandId, snap, (owner) => {
-        island.creditPlayer = owner;
+        island.linearVelocity = fromRapierVector(island.body.linvel());
+        if (island.cargo && island.creditUntilTick >= host.tick) {
+          // Preserve the releaser and retain the portal seat as secondary credit.
+          island.instigator = owner;
+          island.instigatorUntilTick = until;
+        } else island.creditPlayer = owner;
         island.creditUntilTick = until;
-      });
+      }, island.cargo ? 0.65 : 0.4);
     }
     for (const cab of host.traffic.cabs) {
-      if (cab.mode !== 'wrecked') continue;
+      if (cab.mode !== 'wrecked' || cab.puppet >= 0) continue;
       const snap = (target: Vec3, rotation: Quat) => {
         cab.position = copyVec3(target);
         cab.previousPosition = copyVec3(target);
@@ -1733,9 +1827,10 @@ export class CombatSystem {
         cab.previousRotation = copyQuat(rotation);
       };
       visit(thrownKey('cybercab', cab.id), cab.position, cab.previousPosition, cab.body, cab.id, snap, (owner) => {
-        cab.creditPlayer = owner;
+        if (!this.thrown.has(thrownKey('cybercab', cab.id)) && cab.thermal !== 'venting') cab.creditPlayer = owner;
         cab.creditUntilTick = until;
-      });
+        cab.incoming = [0, 0, 0];
+      }, 1.85);
     }
     for (const dummy of host.traffic.dummies) {
       if (dummy.mode !== 'ragdoll') continue;
@@ -1800,6 +1895,7 @@ export class CombatSystem {
   }
 
   private propClassFor(ref: BodyRef): PropClass {
+    if (ref.canister) return 'canister';
     if (ref.kind === 'cybercab') return 'cybercab';
     if (ref.kind === 'dummy' || ref.island?.pavingBlock) return 'sign';
     return ref.mass < WEAPON_TUNING.sling.slabMassKg ? 'sign' : 'slab';
@@ -1816,7 +1912,8 @@ export class CombatSystem {
     let target: SlingTarget | null = null;
     if (hit.type === 'body') {
       const ref = this.bodyRef(hit.owner);
-      if (ref?.kind === 'island' && ref.mass <= t.maxLiftMassKg) target = { type: 'island', islandId: ref.island!.islandId };
+      if (ref?.canister && ref.canister.holder < 0 && ref.canister.puppet < 0) target = { type: 'canister', canisterId: ref.canister.id };
+      else if (ref?.kind === 'island' && ref.mass <= t.maxLiftMassKg) target = { type: 'island', islandId: ref.island!.islandId };
       else if (ref?.kind === 'cybercab') target = { type: 'cybercab', cabId: ref.cab!.id };
       else if (ref?.kind === 'dummy') target = { type: 'dummy', dummyIndex: ref.dummy!.index };
     }
@@ -1843,6 +1940,14 @@ export class CombatSystem {
     if (!ref) {
       player.sling = null;
       return;
+    }
+    if (ref.cab) this.thrown.delete(thrownKey('cybercab', ref.cab.id));
+    if (ref.canister) {
+      if (ref.canister.holder >= 0 || ref.canister.puppet >= 0) { player.sling = null; return; }
+      ref.canister.holder = player.index;
+      ref.canister.thrower = -1;
+      this.thrown.delete(thrownKey('canister', ref.canister.id));
+      for (const charge of this.charges) this.disarmMovingCharge(charge);
     }
     this.pushBody(ref, [0, 1, 0], player.index, 'sling');
     host.emitCombat({ kind: 'sling_grab', player: player.index, target: sling.target, tick: host.tick });
@@ -1887,9 +1992,15 @@ export class CombatSystem {
     if (!ref || ref.body.bodyType() !== R.RigidBodyType.Dynamic) return;
     const direction = viewDirection(player.mover.yaw, player.mover.pitch);
     const speed = t.classes[sling.propClass].throwSpeed;
+    if (ref.canister) {
+      ref.canister.holder = -1;
+      ref.canister.thrower = player.index;
+      ref.canister.open(player.index, this.host.tick);
+    }
+    if (ref.cab) ref.cab.thrownImpact = false;
     this.pushBody(ref, [0, 0, 0], player.index, 'sling');
     ref.body.setLinvel({ x: direction[0] * speed, y: direction[1] * speed, z: direction[2] * speed }, true);
-    const key = thrownKey(ref.kind, sling.target.type === 'island' ? sling.target.islandId : sling.target.type === 'cybercab' ? sling.target.cabId : sling.target.dummyIndex);
+    const key = thrownKey(ref.kind, sling.target.type === 'canister' ? sling.target.canisterId : sling.target.type === 'island' ? sling.target.islandId : sling.target.type === 'cybercab' ? sling.target.cabId : sling.target.dummyIndex);
     this.thrown.set(key, { owner: player.index, propClass: sling.propClass, untilTick: this.host.tick + ticksFor(t.thrownSec), hit: new Set() });
     this.boostedBodies.delete(key);
     player.shotsFired++;
@@ -1904,6 +2015,12 @@ export class CombatSystem {
     player.sling = null;
     if (!sling.target || sling.liftTicks > 0) return;
     const ref = this.targetBody(sling.target);
+    if (ref?.canister) {
+      ref.canister.holder = -1;
+      for (const charge of this.charges) {
+        if (charge.mount?.type === 'canister' && charge.mount.canisterId === ref.canister.id) charge.stuckTick = this.host.tick;
+      }
+    }
     if (ref && ref.body.bodyType() === R.RigidBodyType.Dynamic) {
       const v = player.mover.velocity;
       ref.body.setLinvel({ x: v[0] * 0.3, y: 0, z: v[2] * 0.3 }, true);
@@ -1920,7 +2037,7 @@ export class CombatSystem {
     if (hit.type === 'player') anchor = { type: 'player', playerIndex: hit.playerIndex };
     else if (hit.type === 'body') {
       const ref = this.bodyRef(hit.owner);
-      if (!ref) return false;
+      if (!ref || ref.canister) return false;
       const local = this.toLocal(ref.body, hit.point);
       if (ref.kind === 'island') anchor = { type: 'island', islandId: ref.island!.islandId, local };
       else if (ref.kind === 'cybercab') anchor = { type: 'cybercab', cabId: ref.cab!.id, local };
@@ -1958,6 +2075,8 @@ export class CombatSystem {
 
   private anchorBody(anchor: WinchAnchor | ChargeMount): BodyRef | null {
     switch (anchor.type) {
+      case 'canister':
+        return this.targetBody(anchor);
       case 'island':
         return this.targetBody({ type: 'island', islandId: anchor.islandId });
       case 'cybercab':
@@ -2296,7 +2415,7 @@ export class CombatSystem {
     const t = WEAPON_TUNING.breachCharge;
     const ready: C4Charge[] = [];
     for (let index = this.charges.length - 1; index >= 0; index--) {
-      if (this.charges[index].owner === player.index && this.charges[index].armed) ready.unshift(this.removeCharge(index));
+      if (this.charges[index].owner === player.index && !this.disarmMovingCharge(this.charges[index]) && this.charges[index].armed) ready.unshift(this.removeCharge(index));
     }
     for (const charge of ready) {
       // Charges on posts and piles drop what they hold up.
@@ -2310,6 +2429,20 @@ export class CombatSystem {
         const lean = normalizeVec3([member.center[0] - charge.position[0], 0, member.center[2] - charge.position[2]]);
         host.fracture.failMember(member.id, lean, 'charge', 2.5, player.index);
       }
+      const mount = charge.mount;
+      if (mount?.type === 'canister') {
+        const item = this.canisters.items.get(mount.canisterId);
+        if (item?.live) {
+          item.credit(player.index, host.tick);
+          this.canisters.schedule('canister', item.id, host.tick);
+        }
+      } else if (mount?.type === 'cybercab') {
+        const ref = this.targetBody(mount);
+        if (ref?.cab) {
+          this.pushBody(ref, [0, 0, 0], player.index, 'blast');
+          this.addHeat(ref.cab, 1, player.index, true);
+        }
+      } else if (mount?.type === 'shackle') this.crane.strike(40, player.index);
       this.noteC4('detonated', charge.id, charge.owner, charge.position);
       this.explode(
         charge.position,
@@ -2327,7 +2460,10 @@ export class CombatSystem {
       const charge = this.charges[index];
       const mount = charge.mount;
       if (mount) {
-        if (mount.type === 'surface') {
+        if (mount.type === 'shackle') {
+          if (this.crane.armed) charge.position = this.crane.shackle;
+          else charge.mount = null;
+        } else if (mount.type === 'surface') {
           const probe = mount.probe;
           const held = host.field.isSolidAt(probe[0], probe[1], probe[2]) || probe[1] <= host.groundHeightAt(probe[0], probe[2]) + 0.05;
           if (!held) {
@@ -2344,6 +2480,7 @@ export class CombatSystem {
             charge.thrownTick = host.tick;
           }
         }
+        this.disarmMovingCharge(charge);
         if (charge.mount && !charge.armed && host.tick - charge.stuckTick >= ticksFor(t.armSec)) {
           charge.armed = true;
           this.noteC4('armed', charge.id, charge.owner, charge.position);
@@ -2363,9 +2500,10 @@ export class CombatSystem {
           charge.velocity = [0, 0, 0];
           charge.stuckTick = host.tick;
           const ref = hit.type === 'body' ? this.bodyRef(hit.owner) : null;
-          if (ref) {
+          if (hit.owner?.type === 'shackle') charge.mount = { type: 'shackle' };
+          else if (ref) {
             const local = this.toLocal(ref.body, charge.position);
-            charge.mount =
+            charge.mount = ref.canister ? { type: 'canister', canisterId: ref.canister.id, local } :
               ref.kind === 'island'
                 ? { type: 'island', islandId: ref.island!.islandId, local }
                 : ref.kind === 'cybercab'
@@ -2425,19 +2563,175 @@ export class CombatSystem {
   }
 
   // ---------------------------------------------------------------- step
+  private strikeObject(hit: WorldRayHit, direction: Vec3, damage: number, owner: number) {
+    if (hit.owner?.type === 'shackle') this.crane.strike(damage, owner);
+    else if (hit.owner?.type === 'canister') {
+      const item = this.canisters.items.get(hit.owner.id)!;
+      // The physical cylinder surrounds the narrower brass valve.
+      const valve = pointSegmentDistance(item.valve, addScaledVec3(hit.point, direction, -0.12), addScaledVec3(hit.point, direction, 0.45));
+      this.canisters.strike(item, owner, damage, valve.distance <= 0.09);
+    } else return false;
+    return true;
+  }
+
+  private disarmMovingCharge(charge: C4Charge) {
+    if (charge.mount?.type !== 'canister') return false;
+    const item = this.canisters.items.get(charge.mount.canisterId);
+    if (item?.live && !item.moving) {
+      if (!item.body.isDynamic() || item.body.isSleeping()) return false;
+      let supported = false;
+      this.host.world.contactPairsWith(item.collider, other => {
+        this.host.world.contactPair(item.collider, other, manifold => {
+          if (manifold.numSolverContacts()) supported = true;
+        });
+      });
+      if (supported) return false;
+    }
+    charge.armed = false;
+    charge.stuckTick = this.host.tick;
+    return true;
+  }
+
+  private addHeat(cab: Cybercab, amount: number, owner: number, charge = false, impact = false) {
+    if (cab.thermal === 'burnt' || amount <= 0) return;
+    // A replayed remote rocket has its own heat report from the shooter.
+    if (this.localSeat >= 0 && owner !== this.localSeat && this.activeObject?.[0] !== 2) return;
+    if (!this.trafficAuthority && owner === this.localSeat) this.reportHeat?.(cab, amount, charge, impact);
+    this.host.traffic.heatCab(cab, amount, owner, this.host.tick, charge);
+  }
+
+  private stepImpacts() {
+    const { tick, world, players, traffic } = this.host;
+    for (const item of this.canisters.items.values()) {
+      if (!item.live || item.openedTick < 0 || item.puppet >= 0) continue;
+      let detonate = tick - item.openedTick >= 150;
+      if (item.holder < 0) {
+        if (item.portalOwner < 0 || distanceVec3(item.position, item.previousPosition) > 1e-6)
+          detonate ||= contactSpeed(world, item.collider, item.incoming) >= 9;
+        const travel = subtractVec3(item.position, item.previousPosition);
+        const direction = normalizeVec3(travel);
+        const length = lengthVec3(travel);
+        if (length > 1e-6 && lengthVec3(item.incoming) >= 9 && this.host.field.raycast(item.previousPosition, direction, length + 0.22)) detonate = true;
+        const thrown = this.thrown.get(thrownKey('canister', item.id));
+        for (const player of players) {
+          if (!player.alive || player.index === item.thrower || thrown?.hit.has(player.index)) continue;
+          const mover = player.mover;
+          const [x, y, z] = mover.position;
+          const half = APEX_TUNING.halfWidth + 0.22;
+          if (rayIntersectsBox(item.previousPosition, direction, [x - half, y - 0.38, z - half], [x + half, y + bodyHeight(mover) + 0.38, z + half], length) < 0) continue;
+          if (lengthVec3(subtractVec3(item.incoming, mover.velocity)) >= 9) {
+            item.directVictim = player.index;
+            detonate = true;
+            break;
+          }
+          if (thrown) {
+            thrown.hit.add(player.index);
+            this.host.damagePlayer(player.index, 25, thrown.owner, 'ELIMINATION', item.position);
+          }
+        }
+      }
+      if (detonate) this.canisters.schedule('canister', item.id, tick);
+    }
+    for (const cab of traffic.cabs) {
+      if (cab.thermal === 'burnt') continue;
+      const thrown = this.thrown.get(thrownKey('cybercab', cab.id));
+      if (thrown && !cab.thrownImpact) {
+        let speed = contactSpeed(world, cab.collider, cab.incoming);
+        for (const player of players) {
+          if (!player.alive || player.index === thrown.owner) continue;
+          const center = addVec3(cab.position, rotateVec3(cab.rotation, [0, 0.75, 0]));
+          const offset = rotateVec3(quatConjugate(cab.rotation), subtractVec3(bodyCenter(player.mover), center));
+          if (Math.abs(offset[0]) < 1.2 && Math.abs(offset[1]) < 1.4 && Math.abs(offset[2]) < 2.1)
+            speed = Math.max(speed, lengthVec3(subtractVec3(cab.incoming, player.mover.velocity)));
+        }
+        if (speed >= 9) {
+          cab.thrownImpact = true;
+          if (cab.thermal === 'venting' && tick - cab.ventTick >= 60) {
+            cab.fuseTick = tick;
+            if (!this.trafficAuthority) this.reportHeat?.(cab, 0, false, true);
+          } else if (speed >= 14) this.addHeat(cab, 0.5, thrown.owner);
+        }
+      }
+      if (cab.thermal === 'venting' && this.trafficAuthority) this.canisters.schedule('cybercab', cab.id, cab.fuseTick);
+    }
+  }
+
+  private drainDetonations() {
+    const { tick, seed, traffic } = this.host;
+    const pending = this.canisters.pendingDetonations;
+    while (pending.length && pending[0].tick <= tick) {
+      const { kind, id } = pending.shift()!;
+      const item = kind === 'canister' ? this.canisters.items.get(id) : undefined;
+      const cab = kind === 'cybercab' ? traffic.cabs.find(candidate => candidate.id === id) : undefined;
+      if (item ? !item.live : !cab || cab.thermal !== 'venting' || !this.trafficAuthority) continue;
+      const source = item ?? cab!;
+      const owner = tick <= source.creditUntilTick ? source.creditPlayer : -1;
+      const center = source.position;
+      if (item) {
+        // Exclude the origin from the chain scan, retaining its holder for damage attribution.
+        item.respawnTick = tick + 1800;
+        this.activeObject = [1, id];
+      } else if (cab) {
+        this.burnCab(cab);
+        this.activeObject = [2, id];
+      }
+      const blast = item ? CANISTER_BLAST : { craterRadius: 1.8, strength: 4, blastRadius: 6, damage: 110, knockback: 18 };
+      this.explode(center, center, { ...blast, selfDamage: amount => amount * 0.5, source: kind, cause: kind, seed: seed ^ tick ^ id }, owner);
+      this.activeObject = undefined;
+      if (item) {
+        this.canisters.consume(id, tick);
+        this.thrown.delete(thrownKey('canister', id));
+        this.boostedBodies.delete(thrownKey('canister', id));
+      }
+    }
+  }
+
+  burnCab(cab: Cybercab) {
+    if (cab.thermal === 'burnt') return;
+    cab.thermal = 'burnt';
+    cab.heat = 1;
+    cab.fuseTick = this.host.tick;
+    for (const player of this.host.players) {
+      const target = player.sling?.target;
+      if (target?.type === 'cybercab' && target.cabId === cab.id) player.sling = null;
+    }
+    cab.puppet = -1;
+    this.thrown.delete(thrownKey('cybercab', cab.id));
+    cab.body.setBodyType(R.RigidBodyType.Dynamic, true);
+    this.host.traffic.wreckCab(cab, [0, 0, 0], 'blast', this.host.trafficEmitter);
+    // Reverse the incoming fall, so even a hard downward throw launches the hulk.
+    const velocity = cab.body.linvel();
+    cab.body.setLinvel({ x: velocity.x, y: 9, z: velocity.z }, true);
+    cab.body.setAngvel({ x: 3, y: 0, z: 0 }, true);
+    cab.velocity = fromRapierVector(cab.body.linvel());
+  }
+
+  canisterSnapshots(alpha: number) {
+    return [...this.canisters.items.values()].filter(item => item.live).map(item => ({
+      id: item.id, position: lerpVec3(item.previousPosition, item.position, alpha),
+      rotation: fromRapierRotation(item.body.rotation()), open: item.openedTick >= 0,
+    }));
+  }
+
   /** Tethers and vortices push bodies before the Rapier step. */
   stepBeforePhysics() {
     this.stepWinches();
     this.stepVortices();
+    this.canisters.beforePhysics();
+    for (const cab of this.host.traffic.cabs) cab.incoming = fromRapierVector(cab.body.linvel());
   }
 
   /** Runs after the Rapier step and after player movement. */
   stepAfterPhysics() {
     this.stepProjectiles();
     this.stepPortalLifetimes();
+    const load = this.crane.step();
     this.stepBodyPortals();
+    if (load && !this.boostedBodies.has(thrownKey('island', load.islandId))) this.crane.land(load);
     this.stepCharges();
     this.stepAirstrikes();
+    this.stepImpacts();
+    this.drainDetonations();
     for (const [key, prop] of this.thrown) if (this.host.tick > prop.untilTick) this.thrown.delete(key);
   }
 
@@ -2470,6 +2764,15 @@ export class CombatSystem {
   }
 
   hashInto(hasher: StateHasher) {
+    this.canisters.hashInto(hasher);
+    if (this.activeObject) {
+      hasher.addInteger(this.activeObject[0]);
+      hasher.addInteger(this.activeObject[1]);
+    }
+    this.crane.hashInto(hasher);
+    hasher.addBoolean(this.trafficAuthority);
+    hasher.addInteger(this.localSeat);
+    for (const key of this.boostedBodies) hasher.addString(key);
     hasher.addInteger(this.nextId);
     hasher.addInteger(this.explosions);
     hasher.addInteger(this.portalTraversals);
@@ -2484,10 +2787,20 @@ export class CombatSystem {
     for (const charge of this.charges) {
       hasher.addVec3(charge.position);
       hasher.addBoolean(charge.armed);
+      hasher.addInteger(charge.stuckTick);
+      hasher.addString(charge.mount?.type ?? '');
+      if (charge.mount?.type === 'canister') {
+        hasher.addInteger(charge.mount.canisterId);
+        hasher.addVec3(charge.mount.local);
+      }
     }
     for (const [key, prop] of this.thrown) {
       hasher.addString(key);
+      hasher.addInteger(prop.owner);
+      hasher.addInteger(prop.untilTick);
+      hasher.addString(prop.propClass);
       hasher.addInteger(prop.hit.size);
+      for (const victim of prop.hit) hasher.addInteger(victim);
     }
     hasher.addInteger(this.airstrikes.length);
     hasher.addInteger(this.chipHits.size);

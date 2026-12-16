@@ -93,10 +93,10 @@ export type WinchAnchor =
   | { type: 'ground'; point: Vec3 };
 
 /** What the Gravity Sling can lift. Live players are never liftable. */
-export type SlingTarget = { type: 'island'; islandId: number } | { type: 'cybercab'; cabId: number } | { type: 'dummy'; dummyIndex: number };
+export type SlingTarget = { type: 'canister'; canisterId: number } | { type: 'island'; islandId: number } | { type: 'cybercab'; cabId: number } | { type: 'dummy'; dummyIndex: number };
 
 /** Lift time, throw speed and damage depend on the class of prop. */
-export type PropClass = 'sign' | 'slab' | 'cybercab';
+export type PropClass = 'canister' | 'sign' | 'slab' | 'cybercab';
 
 export interface SlingState {
   /** Null while ripping a paving block out of the street. */
@@ -108,6 +108,8 @@ export interface SlingState {
 }
 
 export type ChargeMount =
+  | { type: 'canister'; canisterId: number; local: Vec3 }
+  | { type: 'shackle' }
   | { type: 'surface'; probe: Vec3 }
   | { type: 'island'; islandId: number; local: Vec3 }
   | { type: 'cybercab'; cabId: number; local: Vec3 }
@@ -240,7 +242,9 @@ export interface V4RenderSnapshot {
   phase: V4MatchPhase;
   players: V4PlayerSnapshot[];
   islands: (V4BodySnapshot & { settled: boolean })[];
-  cybercabs: (V4BodySnapshot & { mode: 'driving' | 'wrecked'; braking: boolean; speed: number })[];
+  canisters: (V4BodySnapshot & { open: boolean })[];
+  crane: ReturnType<import('./environment_drops.ts').GantryCrane['pose']>;
+  cybercabs: (V4BodySnapshot & { thermal: 'none' | 'venting' | 'burnt'; fuseTick: number; mode: 'driving' | 'wrecked'; braking: boolean; speed: number })[];
   cableCars: (V4BodySnapshot & { mode: 'running' | 'dwell' | 'derailed'; speed: number })[];
   dummies: { index: number; mode: 'standing' | 'ragdoll' | 'recovering'; parts: (V4BodySnapshot & { halfExtents: Vec3 })[] }[];
   projectiles: { id: number; kind: ProjectileKind; position: Vec3; velocity: Vec3 }[];
@@ -259,7 +263,7 @@ export type ProjectileKind = 'rocket' | 'mortar_shell' | 'deep_bore' | 'faultlin
 export type CombatEvent =
   | { kind: 'weapon_fired'; player: number; weapon: V4WeaponId; origin: Vec3; direction: Vec3; tick: number }
   | { kind: 'hitscan'; player: number; weapon: V4WeaponId; from: Vec3; to: Vec3; hit: 'voxel' | 'ground' | 'player' | 'body' | 'charge' | 'none'; tick: number }
-  | { kind: 'explosion'; position: Vec3; radius: number; blastRadius?: number; strength: number; owner: number; source: V4WeaponId | 'c4' | 'impact'; tick: number }
+  | { kind: 'explosion'; position: Vec3; radius: number; blastRadius?: number; strength: number; owner: number; source: V4WeaponId | 'c4' | 'impact' | 'canister' | 'cybercab' | 'crane'; tick: number }
   | { kind: 'mortar_bounce'; projectileId: number; position: Vec3; tick: number }
   | { kind: 'portal_placed'; player: number; end: 0 | 1; center: Vec3; normal: Vec3; tick: number }
   /** A Portal Ring shot found no flat, solid surface for the whole opening and fizzled. */

@@ -216,6 +216,23 @@ export class V4Simulation implements CombatHost, MatchHost {
   readonly bots = new Map<number, DuelBot>();
   readonly botsEnabled: boolean;
   tick = 0;
+
+  get liveTick() {
+    return this.mode === 'solo' ? Math.max(0, this.tick - this.match.phaseStartTick) : this.match.clockTicks;
+  }
+
+  crushUnderLoad(point: Vec3, owner: number, speed: number) {
+    for (const player of this.players) {
+      const [x, y, z] = subtractVec3(player.mover.position, point);
+      if (!player.alive || Math.abs(x) > 1.1 || Math.abs(z) > 1.5 || y < -0.4 || y > 2) continue;
+      if (Math.abs(x) < 0.8 && Math.abs(z) < 1.2 && this.isPinned(player, [0, -1, 0])) {
+        this.physicsKo(player, 'FACADE_CRUSH', speed, owner, this.tick + 240);
+      } else {
+        applyKnockback(player.mover, scaleVec3(normalizeVec3([x, 0.6, z]), KO_RULES.crushLaunchSpeed));
+        this.damagePlayer(player.index, KO_RULES.crushDamage, owner, 'FACADE_CRUSH', point, { structural: true, impactSpeedMps: speed });
+      }
+    }
+  }
   private accumulator = 0;
   private readonly latch: FrameLatch[] = [];
   private lastFrameInputs: (V4PlayerInput | undefined)[] = [];
@@ -872,6 +889,8 @@ export class V4Simulation implements CombatHost, MatchHost {
     const volumes: CrushVolume[] = [];
     for (const island of this.fracture.islands) {
       const key = thrownKey('island', island.islandId);
+      // This tick's analytically timed deck impact already resolved its victims.
+      if (island.cargo && island.createdTick === this.tick) continue;
       if (island.settled || (island.desc.massKg < KO_RULES.crushMinMassKg && !this.combat.thrown.has(key))) continue;
       const half: Vec3 = [(island.desc.dims[0] * 0.2) / 2, (island.desc.dims[1] * 0.2) / 2, (island.desc.dims[2] * 0.2) / 2];
       const credited = island.creditPlayer >= 0 && island.creditUntilTick >= this.tick;
@@ -1183,7 +1202,11 @@ export class V4Simulation implements CombatHost, MatchHost {
         rotation: island.settled ? island.rotation : interpolateQuat(island.previousRotation, island.rotation, alpha),
         settled: island.settled,
       })),
+      canisters: this.combat.canisterSnapshots(alpha),
+      crane: this.combat.crane.pose(),
       cybercabs: this.traffic.cabs.map((cab) => ({
+        thermal: cab.thermal,
+        fuseTick: cab.fuseTick,
         id: cab.id,
         position: lerpVec3(cab.previousPosition, cab.position, alpha),
         rotation: interpolateQuat(cab.previousRotation, cab.rotation, alpha),
@@ -1311,6 +1334,10 @@ export class V4Simulation implements CombatHost, MatchHost {
       hasher.addString(player.activeSlot);
       hasher.addInteger(player.nextPortal);
       hasher.addNumber(player.slingDistanceM);
+      if (player.sling?.target?.type === 'canister') {
+        hasher.addInteger(player.sling.target.canisterId);
+        hasher.addInteger(player.sling.liftTicks);
+      }
       hasher.addNumber(player.cutter.heatSec);
       for (const slot of SLOT_ORDER) {
         hasher.addInteger(player.cooldownTicks[slot]);

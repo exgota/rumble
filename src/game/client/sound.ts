@@ -141,6 +141,7 @@ export class GameSound {
         break;
       case 'explosion': {
         if (!event.strength) return this.play('dunk', event.position);
+        if (event.source === 'crane') return this.play('slam', event.position);
         const distance = this.placement(event.position).distance;
         this.play(distance < 15 ? 'blastNear' : distance < 60 ? 'blastMiddle' : 'blastFar', event.position);
         this.play(event.radius >= 1.8 ? 'crater' : 'breach', event.position);

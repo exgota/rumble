@@ -80,7 +80,7 @@ export const NET_RULES = {
 
 export const KO_CAUSES: readonly KoCause[] = ['AIRSHOT', 'WALL_SLAM', 'FACADE_CRUSH', 'CYBERCAB_CRUSH', 'CABLE_CAR', 'BAY_DUNK', 'ELIMINATION'];
 export const HITMARKER_KINDS: readonly HitmarkerKind[] = ['body', 'head', 'shield_break', 'airshot', 'ko'];
-export const BLAST_CAUSES = ['rocket', 'mortar', 'carbine', 'cutter', 'charge', 'bore', 'airstrike', 'winch', 'vortex'] as const;
+export const BLAST_CAUSES = ['rocket', 'mortar', 'carbine', 'cutter', 'charge', 'bore', 'airstrike', 'winch', 'vortex', 'canister', 'cybercab', 'crane'] as const;
 export type BlastCause = (typeof BLAST_CAUSES)[number];
 export const MOVEMENT_STATES: readonly ApexMovementState[] = ['grounded', 'sprinting', 'sliding', 'wallrun_left', 'wallrun_right', 'grappling', 'airborne', 'ragdoll'];
 export const C4_EVENT_KINDS: readonly V4C4EventKind[] = ['thrown', 'stuck', 'armed', 'detonated', 'defused', 'recharged'];
@@ -92,7 +92,13 @@ export type NetPhase = 'waiting' | Exclude<V4MatchPhase, 'flythrough_start' | 'k
 export type ChargeWire = [number, number, number, number, 0 | 1, 0 | 1];
 
 /** What a player reports about themself, 30 times a second. */
+export type ObjectTag = [1 | 2, number];
+/** One prop per seat. State 0 held, 1 thrown, 2 held and venting. Cab adds kind 2. */
+export type CarryWire = [number, number, number, number, 0 | 1 | 2, 2?];
+export interface CraneWire { t: 'object'; kind: 3; id: 0; ev: 'release'; tick: number }
+interface HeatWire { t: 'heat'; id: number; amount: number; charge: boolean; impact: boolean }
 export interface PlayerStateWire {
+  cn?: CarryWire;
   p: Vec3;
   v: Vec3;
   yaw: number;
@@ -154,6 +160,8 @@ export interface SnapshotPlayerWire {
 }
 
 export interface BlastWire {
+  obj?: ObjectTag;
+  credit?: number;
   /** Position in the room's ordered log, from 1. */
   seq: number;
   seat: number;
@@ -161,7 +169,7 @@ export interface BlastWire {
   op: VoxelCarveOp;
   cause: BlastCause;
   /** Explosion flash for blasts nobody else simulates (C4, hitscan carves have none). */
-  fx: { p: Vec3; r: number; source: V4WeaponId | 'c4' | 'impact' } | null;
+  fx: { p: Vec3; r: number; source: V4WeaponId | 'c4' | 'impact' | 'canister' | 'cybercab' | 'crane' } | null;
 }
 
 export interface PortalWire {
@@ -172,6 +180,7 @@ export interface PortalWire {
 }
 
 export interface HitWire {
+  obj?: ObjectTag;
   attacker: number;
   victim: number;
   amount: number;
@@ -184,19 +193,21 @@ export interface HitWire {
   src: Vec3;
 }
 
-/** Host traffic: cab [id, route distance, speed, wrecked], cable car [index, z, direction, derailed]. */
+/** Host traffic: cab [id, route distance, speed, wrecked, thermal, fuse end on the live clock], cable car [index, z, direction, derailed]. */
 export interface TrafficWire {
-  cabs: [number, number, number, 0 | 1][];
+  cabs: [number, number, number, 0 | 1, 0 | 1 | 2, number?][];
   cars: [number, number, 1 | -1, 0 | 1][];
 }
 
 export type ClientMessage =
+  | CraneWire
+  | HeatWire
   | { t: 'hello'; v: number; name: string; token?: string }
   | { t: 'state'; s: PlayerStateWire }
   | { t: 'loadout'; primary: PvpWeaponId; secondary: PvpWeaponId; lock: boolean }
   | { t: 'fire'; weapon: V4WeaponId; o: Vec3; d: Vec3; proj: { kind: 0 | 1; p: Vec3; v: Vec3 } | null }
   | { t: 'trace'; weapon: V4WeaponId; from: Vec3; to: Vec3 }
-  | { t: 'blast'; op: VoxelCarveOp; cause: BlastCause; fx: BlastWire['fx'] }
+  | { t: 'blast'; obj?: ObjectTag; credit?: number; op: VoxelCarveOp; cause: BlastCause; fx: BlastWire['fx'] }
   | ({ t: 'hit' } & Omit<HitWire, 'attacker'>)
   | { t: 'ko'; cause: KoCause; killer: number; speed: number }
   | { t: 'portal'; end: 0 | 1; c: Vec3; n: Vec3 }
@@ -206,6 +217,8 @@ export type ClientMessage =
   | { t: 'ping'; at: number };
 
 export type ServerMessage =
+  | (CraneWire & { seat: number })
+  | (HeatWire & { seat: number })
   | {
       t: 'welcome';
       v: number;
@@ -219,6 +232,7 @@ export type ServerMessage =
       players: RosterEntryWire[];
       match: MatchWire;
       blasts: BlastWire[];
+      crane?: CraneWire & { seat: number };
       portals: PortalWire[];
     }
   | { t: 'roster'; players: RosterEntryWire[] }
@@ -281,6 +295,17 @@ export function isCarveOp(value: unknown): value is VoxelCarveOp {
   return false;
 }
 
+export function isObjectTag(value: unknown): value is ObjectTag {
+  return Array.isArray(value) && value.length === 2 && (value[0] === 1 || value[0] === 2)
+    && Number.isInteger(value[1]) && value[1] >= 0 && value[1] < 64;
+}
+
+export function isCarry(value: unknown): value is CarryWire {
+  return Array.isArray(value) && (value.length === 5 || (value.length === 6 && value[5] === 2))
+    && value.every(isFiniteNumber) && Number.isInteger(value[0]) && value[0] >= 0 && value[0] < 64
+    && [0, 1, 2].includes(value[4]) && insideCity([value[1], value[2], value[3]]);
+}
+
 export function isPlayerState(value: unknown): value is PlayerStateWire {
   if (!value || typeof value !== 'object') return false;
   const s = value as Record<string, unknown>;
@@ -298,6 +323,7 @@ export function isPlayerState(value: unknown): value is PlayerStateWire {
     typeof s.alive === 'boolean' &&
     isFiniteNumber(s.hp) &&
     isFiniteNumber(s.sh) &&
+    (s.cn === undefined || isCarry(s.cn)) &&
     Array.isArray(s.c4) &&
     s.c4.length <= 4 &&
     s.c4.every((entry) => Array.isArray(entry) && entry.length === 6 && entry.every(isFiniteNumber))

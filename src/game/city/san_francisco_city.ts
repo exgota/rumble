@@ -53,6 +53,12 @@ export function createSanFranciscoSimulationLayout(seed: number, city: SanFranci
     seed,
     buildings: [],
     streets: [],
+    // Survey coordinates. The two cylinders at the north pier are the authored chain pair.
+    canisterRacks: [
+      [164, 88], [168, 88], [171, 122], [154, 81], [154, 123],
+      [120, 64], [120, 96], [118, 136], [72, 135], [72, 82],
+      [76, 49], [116, 37], [68, 32], [40, 67], [44, 99],
+    ].map(([x, z], id) => ({ id, position: point(x, (x >= 160 ? 2.8 : street(x)) + 0.38, z), yaw: 0 })),
     trafficRoutes: [route],
     cableRoute,
     transitElevationAt: (x) => street(x - ORIGIN_X),

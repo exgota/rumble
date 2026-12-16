@@ -36,6 +36,7 @@ import {
   isInviteCode,
   isKoCause,
   isNetMode,
+  isObjectTag,
   isPlayerState,
   isPvpWeapon,
   isVec3,
@@ -223,6 +224,19 @@ export class RumbleRoomDO {
   private winner = -1;
   private matches = 0;
   private blasts: BlastWire[] = [];
+  private readonly canisterConsumedTick = new Uint32Array(64);
+  private readonly burntCabs = new Set<number>();
+  private readonly objectClaims = new Map<string, { blast: BlastWire; damage: Map<number, number> }>();
+  private crane?: Extract<ServerMessage, { t: 'object' }>;
+  private craneCarved = false;
+
+  private resetObjects() {
+    this.canisterConsumedTick.fill(0);
+    this.burntCabs.clear();
+    this.objectClaims.clear();
+    this.crane = undefined;
+    this.craneCarved = false;
+  }
   private portals: PortalWire[] = [];
   private feed: MatchWire['feed'] = [];
   private nextKoId = 1;
@@ -360,9 +374,27 @@ export class RumbleRoomDO {
         return this.broadcast({ t: 'c4', seat: seat.seat, kind: message.kind, id: message.id, p: message.p }, seat.seat);
       case 'portal':
         return this.handlePortal(seat, message);
+      case 'object':
+        if (this.phase !== 'live' || message.kind !== 3 || message.id !== 0 || message.ev !== 'release'
+          || !Number.isSafeInteger(message.tick) || message.tick < 0 || Math.abs(this.liveClockTicks - message.tick) > 120) return;
+        if (this.crane && (this.liveClockTicks - this.crane.tick < 120 || message.tick - this.crane.tick < 1800))
+          return this.send(seat, { t: 'error', code: 'object_consumed', message: 'Crane is reloading' });
+        this.crane = { t: 'object', kind: 3, id: 0, ev: 'release', tick: message.tick, seat: seat.seat };
+        this.craneCarved = false;
+        return this.broadcast(this.crane);
+      case 'heat': {
+        if (this.phase !== 'live' || seat.seat === this.hostSeat() || !seat.rates.relays.allow(this.tick)
+          || !Number.isInteger(message.id) || message.id < 0 || message.id >= 64 || !isFiniteNumber(message.amount)
+          || message.amount < 0 || message.amount > 4.8 || typeof message.charge !== 'boolean' || typeof message.impact !== 'boolean') return;
+        const host = this.seats.get(this.hostSeat());
+        if (host) this.send(host, { ...message, seat: seat.seat });
+        return;
+      }
       case 'traffic':
         if (seat.seat !== this.hostSeat() || !message.traffic || !Array.isArray(message.traffic.cabs) || !Array.isArray(message.traffic.cars)) return;
         if (message.traffic.cabs.length > 64 || message.traffic.cars.length > 8) return;
+        if (!message.traffic.cabs.every(row => Array.isArray(row) && row.every(isFiniteNumber)
+          && [0, 1, 2].includes(row[4]) && row.length === (row[4] === 1 ? 6 : 5))) return;
         return this.broadcast({ t: 'traffic', seat: seat.seat, traffic: message.traffic }, seat.seat);
       case 'rematch':
         if (this.phase !== 'match_end' || seat.vote) return;
@@ -463,6 +495,7 @@ export class RumbleRoomDO {
       players: this.roster(),
       match: this.matchWire(),
       blasts: this.blasts,
+      crane: this.crane,
       portals: this.portals,
     });
     this.broadcast({ t: 'roster', players: this.roster() });
@@ -511,6 +544,7 @@ export class RumbleRoomDO {
     this.winner = -1;
     this.overtime = false;
     this.blasts = [];
+    this.resetObjects();
     this.portals = [];
     this.feed = [];
     this.matches = 0;
@@ -562,6 +596,7 @@ export class RumbleRoomDO {
   private rematch() {
     this.matches++;
     this.blasts = [];
+    this.resetObjects();
     this.portals = [];
     this.feed = [];
     this.scores = [0, 0];
@@ -654,6 +689,16 @@ export class RumbleRoomDO {
       }
     }
     if (!insideCity(state.p, 60)) return;
+    const a = previous?.cn, b = state.cn;
+    if (a && b && a[0] === b[0] && a[5] === b[5]) {
+      const distance = Math.hypot(a[1] - b[1], a[2] - b[2], a[3] - b[3]);
+      if (distance > NET_RULES.maxSpeedMps * seconds(elapsed) + 0.02) {
+        const near = (point: NonNullable<PlayerStateWire['cn']>, center: number[]) => Math.hypot(point[1] - center[0], point[2] - center[1], point[3] - center[2]) < 5;
+        const traversed = this.portals.some(entry => near(a, entry.c) && this.portals.some(exit =>
+          entry.seat === exit.seat && entry.end !== exit.end && near(b, exit.c)));
+        if (!traversed) delete state.cn;
+      }
+    }
     state.hp = Math.max(0, Math.min(MAX_HP, state.hp));
     state.sh = Math.max(0, Math.min(MAX_SHIELD, state.sh));
     seat.state = state;
@@ -671,10 +716,22 @@ export class RumbleRoomDO {
   }
 
   private handleHit(attacker: Seat, message: Extract<ClientMessage, { t: 'hit' }>) {
-    if (this.phase !== 'live' || !attacker.alive || !attacker.rates.hits.allow(this.tick)) return;
-    const victim = this.seats.get(message.victim);
-    if (!victim || !victim.alive || victim.team === attacker.team) return;
+    if (this.phase !== 'live' || !attacker.rates.hits.allow(this.tick)) return;
     if (!isFiniteNumber(message.amount) || message.amount <= 0 || !isKoCause(message.cause) || !HITMARKER_KINDS.includes(message.kind) || !isVec3(message.src)) return;
+    if (message.obj !== undefined) {
+      if (!isObjectTag(message.obj)) return;
+      const claim = this.objectClaims.get(message.obj.join(':'));
+      if (!claim || claim.blast.seat !== attacker.seat || this.tick - claim.blast.tick > 30) return;
+      const prior = claim.damage.get(message.victim) ?? 0;
+      const limit = message.obj[0] === 1 ? 125 : 110;
+      if (message.airshot || message.critical || !Number.isInteger(message.victim) || !this.seats.has(message.victim)) return;
+      if (prior + message.amount > limit || message.amount > (message.obj[0] === 1 ? 100 : 110) || message.cause !== 'ELIMINATION') return;
+      claim.damage.set(message.victim, prior + message.amount);
+      attacker = this.seats.get(claim.blast.credit ?? attacker.seat) ?? attacker;
+    } else if (!attacker.alive) return;
+    const victim = this.seats.get(message.victim);
+    const selfCookoff = message.obj?.[0] === 2 && victim === attacker;
+    if (!victim || !victim.alive || (victim.team === attacker.team && !selfCookoff)) return;
     // Spawn protection: the victim's simulation ignores these, so the room does too.
     if (this.tick - victim.lifeStartTick < ticksOf(SPAWN_PROTECTION_SEC)) return;
     if (attacker.state && victim.state) {
@@ -688,6 +745,7 @@ export class RumbleRoomDO {
     victim.lastHitCause = message.cause;
     attacker.damageDealt += amount;
     const hit: HitWire = {
+      obj: message.obj,
       attacker: attacker.seat,
       victim: victim.seat,
       amount: quantize(amount, 2),
@@ -732,8 +790,31 @@ export class RumbleRoomDO {
   private handleBlast(seat: Seat, message: Extract<ClientMessage, { t: 'blast' }>) {
     if (this.phase !== 'live' || !seat.rates.blasts.allow(this.tick)) return;
     if (!isCarveOp(message.op) || !isBlastCause(message.cause) || this.blasts.length >= NET_RULES.maxBlastLog) return;
+    const obj = message.obj;
+    if (message.cause === 'crane') {
+      if (!this.crane || this.craneCarved || this.crane.seat !== seat.seat || message.op.kind !== 'sphere'
+        || message.op.radiusM !== 1.2 || message.op.strength !== 3 || obj !== undefined) return;
+      this.craneCarved = true;
+    }
+    if (message.cause === 'canister' || message.cause === 'cybercab') {
+      if (!isObjectTag(obj) || obj[0] !== (message.cause === 'canister' ? 1 : 2) || message.op.kind !== 'sphere') return;
+      const [kind, id] = obj;
+      if (message.op.radiusM !== (kind === 1 ? 1.4 : 1.8) || message.op.strength !== (kind === 1 ? 3.5 : 4)) return;
+      if (kind === 2 && this.hostSeat() !== seat.seat) return;
+      const consumed = this.canisterConsumedTick[id];
+      if (kind === 1 ? consumed && this.tick + 1 - consumed < 1800 : this.burntCabs.has(id))
+        return this.send(seat, { t: 'error', code: 'object_consumed', message: 'Object already detonated' });
+      if (kind === 1) this.canisterConsumedTick[id] = this.tick + 1;
+      else this.burntCabs.add(id);
+    } else if (obj !== undefined) return;
     const fx = message.fx && isVec3(message.fx.p) && isFiniteNumber(message.fx.r) ? { p: message.fx.p, r: Math.min(NET_RULES.maxBlastRadiusM, message.fx.r), source: message.fx.source } : null;
     const blast: BlastWire = { seq: this.blasts.length + 1, seat: seat.seat, tick: this.tick, op: message.op, cause: message.cause, fx };
+    if (obj) {
+      blast.obj = obj;
+      if (obj[0] === 2 && message.credit !== undefined && this.seats.has(message.credit)) blast.credit = message.credit;
+      if (message.op.kind === 'sphere') blast.fx = { p: message.op.center, r: message.op.radiusM, source: obj[0] === 1 ? 'canister' : 'cybercab' };
+      this.objectClaims.set(obj.join(':'), { blast, damage: new Map() });
+    }
     this.blasts.push(blast);
     this.broadcast({ t: 'blast', b: blast });
   }
