@@ -195,7 +195,7 @@ export function dressExchangeStreets(b: CityBuilder, seed: number) {
     [109, 160],
     [126, 124],
     [126, 134],
-    [126, 157],
+    [126, 153],
     [153, 161],
   ]) {
     tree(b, x, snap(street(x)), z, 0.8);

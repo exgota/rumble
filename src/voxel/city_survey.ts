@@ -222,7 +222,7 @@ for (const [x, z, east, south, floors] of [
 lot('loft', 6, 126, 18, 146, 3);
 lot('loft', 22, 126, 36, 148, 2);
 lot('loft', 8, 154, 32, 172, 2);
-lot('library', 40, 128, 58, 154, 2, 7.2, 2);
+lot('library', 40, 128, 58, 154, 2, 7.2, 4.2);
 lot('loft', 38, 160, 56, 172, 1);
 lot('loft', 60, 154, 66, 172, 2);
 lot('studio', 78, 122, 114, 156, 3, 5.2, 1.4);
@@ -297,22 +297,33 @@ export function alongFace(lot: CommercialLot, side: FaceSide, u: number): number
   }
 }
 
+/** A short industrial lot needs its west doorway beyond the stair landing. */
+export function industrialEntry(lot: Parcel, west: boolean, count: number) {
+  const middle = Math.floor(count / 2);
+  if (!west || !['loft', 'fish', 'sail'].includes(lot.purpose)) return middle;
+  const spacing = (lot.south - lot.z) / count;
+  return Math.min(count - 1, Math.max(middle, Math.ceil((STAIR_END_M + 1) / spacing - 0.5)));
+}
+
 // Cut or raise each approach on the street lattice. Both the grade exclusions and movement
 // sample these same treads. On a steep cross street, continue until both jambs meet grade.
 const approaches = new Map<number, number>();
 const approachKey = (x: number, z: number) => Math.floor(z * 5) * 1024 + Math.floor(x * 5);
 export const approachHeight = (x: number, z: number) => approaches.get(approachKey(x, z));
 for (const lot of parcels) {
-  if (!['bakery', 'gallery', 'shop'].includes(lot.purpose)) continue;
+  const industrial = ['loft', 'fish', 'sail'].includes(lot.purpose);
+  if (!industrial && !['bakery', 'gallery', 'shop'].includes(lot.purpose)) continue;
   for (const side of FACE_SIDES) {
     const layout = faceLayout(lot, side);
-    const at = alongFace(lot, side, layout.bays[layout.entry].centre);
+    if (industrial && (side !== 'west' || street(lot.x) <= lot.base)) continue;
+    const entry = industrial ? industrialEntry(lot, true, layout.bays.length) : layout.entry;
+    const at = alongFace(lot, side, layout.bays[entry].centre);
     const parallel = side === 'east' || side === 'west';
     const edge = side === 'west' ? lot.x : side === 'east' ? lot.east : side === 'south' ? lot.south : lot.z;
     const sign = side === 'west' || side === 'north' ? -1 : 1;
     for (let row = 0; row < 18; row++) {
       const outward = edge + sign * (row + 0.5) / 5;
-      const rise = Math.max(0, row - 1) * 0.2;
+      const rise = Math.max(0, row - 1) * (industrial ? 0.4 : 0.2);
       let joined = true;
       for (let column = -7; column < 7; column++) {
         const along = at + (column + 0.5) / 5;

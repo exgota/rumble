@@ -23,7 +23,7 @@ import {
 } from './city_construction';
 import { lounge, rug, table } from './city_furniture';
 import { ENTRY_FLIGHT_DEPTH_M, entryFlight, fineStairs, gateCourtFurniture, gateWindowLattices, industrialRoof, industrialInterior, industrialStair } from './fine_bell_waterfront';
-import { snap, street, type Parcel, FACE_SIDES, type FaceSide, alongFace, faceLayout } from './city_survey';
+import { snap, street, type Parcel, FACE_SIDES, type FaceSide, industrialEntry, alongFace, faceLayout } from './city_survey';
 import {
   COMMERCIAL_BULKHEAD,
   COMMERCIAL_CHIMNEY_CORE,
@@ -65,7 +65,7 @@ export function masonry(b: CityBuilder, lot: Parcel, wall: number, finish: numbe
         for (let i = 0; i < count; i++) {
           const center = snap(start + ((i + 0.5) * (end - start)) / count),
             half = snap(((end - start) / count) * 0.5 - 0.6);
-          const entry = level === 0 && i === Math.floor(count / 2);
+          const entry = level === 0 && i === industrialEntry(lot, parallel && side < 0, count);
           if (entry) {
             face(center - 1.2, y, -0.6, center + 1.2, y + 2.8, 0.2, air);
             const outer = parallel ? edge : center;
@@ -129,7 +129,7 @@ function facadeShell(b: CityBuilder, lot: Parcel, wall: number) {
 }
 
 /** Ground-floor door positions of a lot: survey x for north and south faces, z for east and west. */
-function entries(lot: Parcel, fine: boolean): Array<{ side: FaceSide; at: number }> {
+export function entries(lot: Parcel, fine: boolean): Array<{ side: FaceSide; at: number }> {
   return FACE_SIDES.map((side) => {
     if (fine) {
       const layout = faceLayout(lot, side);
@@ -139,7 +139,7 @@ function entries(lot: Parcel, fine: boolean): Array<{ side: FaceSide; at: number
     const start = parallel ? lot.z : lot.x,
       end = parallel ? lot.south : lot.east;
     const count = Math.max(2, Math.floor((end - start) / 3));
-    return { side, at: snap(start + ((Math.floor(count / 2) + 0.5) * (end - start)) / count) };
+    return { side, at: snap(start + ((industrialEntry(lot, side === 'west', count) + 0.5) * (end - start)) / count) };
   });
 }
 
@@ -191,7 +191,7 @@ export function block(b: CityBuilder, lot: Parcel) {
       // A 1.4 m deck at each upper storey; an upper deck reaches the one below by a 45 degree flight
       // in its outer strip. Decks and treads stay coarse for footing; railings, stringers, brackets
       // and the lowest deck's drop ladder are fine (`drawFireEscape`).
-      b.box(east, y - 0.2, z + 0.4, east + 1.4, y, z + 7.2, iron);
+      b.box(east, y - 0.2, z + 0.4, east + 1.4, y, z + (level === 1 && floors > 2 ? 8 : 7.2), iron);
       b.box(east - 0.6, y, z + 1, east + 0.2, y + 2.6, z + 2.8, air);
       if (level > 1) {
         b.box(east + 0.6, y - 0.2, z + 3, east + 1.4, y, z + 7, air);
@@ -291,6 +291,8 @@ export function gate(b: CityBuilder, lot: Parcel) {
     for (let i = a + 0.4; i < e; i += 3.8)
       for (const j of [c + 0.4, d - 0.4]) {
         const court = long && (c < 30 ? j > c + 1 : j < d - 1);
+        // Keep both flights clear, including where the side and end halls share posts.
+        if ((i > 80.8 && i < 85 && j > 25.4 && j < 32) || (i > 106.8 && i < 111.6 && j > 38 && j < 44.6)) continue;
         if (!court) b.post(i, 5.2, j, 13.2, 0.6, red);
         else if (c < 30) b.box(i, 5.2, 27.6, i + 0.2, 13.2, 27.8, red);
         else b.box(i, 5.2, 42.2, i + 0.2, 13.2, 42.4, red);
@@ -320,8 +322,8 @@ export function gate(b: CityBuilder, lot: Parcel) {
     b.box(93, 5.2, end - 0.4, 99, 8.6, end + 0.8, air);
   }
   // The hall stairs are enclosed; a short cull keeps the court poses inside the renderer row budget.
-  fineStairs(b, 80.8, 5.2, 24.8, 'lacquer', false, STAIR_GUARD_ALL, 22);
-  fineStairs(b, 107.8, 5.2, 39.4, 'lacquer', true, STAIR_GUARD_ALL, 22);
+  fineStairs(b, 81.2, 5.2, 25.8, 'lacquer', false, STAIR_GUARD_ALL, 22);
+  fineStairs(b, 107.2, 5.2, 38.4, 'lacquer', true, STAIR_GUARD_ALL, 22);
   // Arcades along both ends: 20 cm column cores and pent-roof cores under fine columns, tiles,
   // dougong, lanterns and the portal (`gateArcade`), the south drawn and the north turned to it.
   for (const edge of [23.6, 46.4]) {

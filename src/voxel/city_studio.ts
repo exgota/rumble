@@ -379,7 +379,7 @@ const LIBRARY_WALLS: Record<'west' | 'east' | 'north' | 'south', BookcaseWall> =
 
 /** Stair openings through the gallery edge, survey metres (x0, z0, x1, z1). */
 const LIBRARY_STAIRS = [
-  [41, 145, 44.4, 150.8],
+  [41, 143.8, 44.4, 150.8],
   [53.6, 145.8, 57, 151.6],
 ] as const;
 
@@ -399,24 +399,29 @@ export function library(b: CityBuilder, lot: Parcel) {
       const ring = x < wx0 || x >= wx1 - 0.01 || z < wz0 || z >= wz1 - 0.01;
       if (ring && !inStair(x + 0.1, z + 0.1)) b.box(x, G.floorTopM, z, x + 0.2, G.floorTopM + G.kerbM, z + 0.2, walnut);
     }
+  // Extend the gallery over the well to receive the full width of the west flight.
+  b.box(43, 10.8, 143.8, 44.6, 11.2, 145, walnut);
   switchbackStairs(b, 41, 7.2, 145, { finish: 'timber', reverse: false, storeys: 1, upperGuards: false }, LIBRARY_CULL_M);
   switchbackStairs(b, 53.6, 11.2, 145.8, { finish: 'timber', reverse: true, storeys: 1, upperGuards: false }, LIBRARY_CULL_M);
   // Upper landing from the east stair along the bookcase crown to the glazed link door.
   b.box(53.6, 14.8, 151.6, 58, 15.2, 153, oak);
   b.box(57, 14.8, 145.6, 58, 15.2, 153, oak);
-  b.box(57.4, 15.2, 146, 58.4, 17.2, 150, air);
   // Barrel roof shell on the smooth vault curve, with the glazed strips and an open ridge, and brick
   // gables glazed in the lunette.
   const V = LIBRARY_VAULT;
+  // Carry the vault above the link landing with standing room under its ribs.
+  const clerestory = 2.2;
+  for (const x of [lot.x, lot.east - 0.4]) b.box(x, 15.2, lot.z, x + 0.4, 15.2 + clerestory, lot.south, brick);
+  b.box(57.4, 15.2, 146, 58.4, 17.2, 150, air);
   const centre = lot.x + V.centreM + 0.4;
   for (let i = 0; i < 90; i++) {
     const x = lot.x + i * 0.2,
       dx = x + 0.1 - centre;
-    const y = snap(libraryVaultCurve(dx));
+    const y = snap(libraryVaultCurve(dx) + clerestory);
     b.box(x, y - V.shellM, lot.z, x + 0.2, y, lot.south, V.glazing(dx / V.halfSpanM) ? smoked : tile);
     if (Math.abs(dx / V.halfSpanM) < 0.045) b.box(x, y - V.shellM, lot.z + 1, x + 0.2, y, lot.south - 1, air);
     for (let level = 15.2; level < y - 0.01; level += 0.2) {
-      const lunette = Math.hypot(dx / V.lunette.halfWidthM, (level + 0.1 - V.lunette.sillM) / V.lunette.heightM) < 1;
+      const lunette = Math.hypot(dx / V.lunette.halfWidthM, (level + 0.1 - clerestory - V.lunette.sillM) / V.lunette.heightM) < 1;
       for (const side of [lot.z, lot.south - 0.4]) b.box(x, level, side, x + 0.2, level + 0.2, side + 0.4, lunette ? glass : brick);
     }
   }
@@ -432,6 +437,6 @@ export function library(b: CityBuilder, lot: Parcel) {
   place(b, 'interior', gx, G.baseY, gz, libraryGalleryTemplate(gaps), options);
   place(b, 'interior', 43.6, LIBRARY_READING.baseY, 132.8, libraryReadingRoomTemplate(), options);
   const vault = libraryVaultTemplate();
-  place(b, 'interior', inside.x, V.baseY, inside.z, vault, { ...options, shared: true });
-  place(b, 'interior', inside.x, V.baseY, inside.south - V.sizeM[2], vault, { ...options, turns: 2, shared: true });
+  place(b, 'interior', inside.x, V.baseY + clerestory, inside.z, vault, { ...options, shared: true });
+  place(b, 'interior', inside.x, V.baseY + clerestory, inside.south - V.sizeM[2], vault, { ...options, turns: 2, shared: true });
 }

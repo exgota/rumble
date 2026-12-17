@@ -42,7 +42,7 @@ import {
 } from './city_construction';
 import { hash3 } from './noise';
 import { VoxelVolume } from './sculpt';
-import { point, snap, surfaceElevation, type Parcel } from './city_survey';
+import { point, snap, surfaceElevation, industrialEntry, street, type Parcel } from './city_survey';
 
 const CELLS = 15;
 const CELL = 1 / CELLS;
@@ -1079,10 +1079,10 @@ function bellHallInterior(b: CityBuilder) {
   b.box(93.6, 5.2, 85.8, 98.4, 9.2, 90.2, air);
   for (const x of [84, 104]) {
     b.box(x, 5.2, 79, x + 3.4, 10.6, 84.8, air);
-    b.box(x, 9.2, 92, x + 3.4, 14.6, 97.8, air);
+    b.box(x, 9.2, 91.4, x + 3.4, 14.6, 97.2, air);
     fineStairs(b, x, 5.2, 79, 'hall', false, STAIR_GUARD.west | STAIR_GUARD.east | STAIR_GUARD.start | STAIR_GUARD.far);
-    fineStairs(b, x, 9.2, 92, 'hall', true, 0);
-    fineStairHouse(b, x, 13.2, 92, stone, true);
+    fineStairs(b, x, 9.2, 91.4, 'hall', true, 0);
+    fineStairHouse(b, x, 13.2, 91.4, stone, true);
   }
   // Monument, bearing skins and the four balustrade sides share one atrium volume: one renderer row.
   // Earlier work wins shared cells: the monument, then the skins, then the balustrade.
@@ -1976,7 +1976,7 @@ export function industrialFacade(b: CityBuilder, lot: Parcel) {
     const count = Math.max(2, Math.floor(length / 3));
     const spacing = length / count;
     const half = snap(spacing / 2 - 0.6);
-    const entry = Math.floor(count / 2);
+    const entry = industrialEntry(lot, turn === 3, count);
     const centre = (bay: number) => snap((bay + 0.5) * spacing);
     // Replace the projecting belts, sills and outer bars. Keep the steps, floors
     // and the strip of masonry behind every pilaster and lintel.
@@ -1994,7 +1994,8 @@ export function industrialFacade(b: CityBuilder, lot: Parcel) {
         strip(mid - half, base + level * 4 + 1, mid + half, base + level * 4 + 3, -0.2);
       }
     }
-    const key = [purpose, length, floors, count % 2 === 0 && reverse, lot.id % 2].join('-');
+    const flight = (turn === 1 && base > street(east)) || (turn === 3 && base > street(x));
+    const key = [purpose, length, floors, entry, reverse, flight, lot.id % 2].join('-');
     const wall = cached(key, () => {
       const height = floors * 4;
       const t = Template.span(0, length, 0, height + 1, -CELL, 7 * CELL);
@@ -2040,6 +2041,8 @@ export function industrialFacade(b: CityBuilder, lot: Parcel) {
             else if (row >= 45) [m, depth] = [distance < 0.13 ? trim : stone, distance < 0.13 ? 5 : 3];
             else [m, depth] = [accent, 2];
           } else if (row < 6) [m, depth] = [row === 5 ? accent : stone, 2];
+          // Leave the full 80 cm clear between the handrail and the facade.
+          if (flight && j < 36) depth = 0;
           for (let k = 0; k <= depth; k++) t.set(i, j, k, m);
         }
       }
@@ -2305,7 +2308,7 @@ export function industrialInterior(b: CityBuilder, lot: Parcel, level: number) {
     if (east - x > 10) place(b, cached('loft-work', loftWorkCorner), 'interior', [east, z], options);
     if (south - z > 10) {
       const cloth = [mint, slate, terracotta][id % 3];
-      place(b, cached(`loft-sitting-${cloth}`, () => loftSittingCorner(cloth)), 'interior', [x, south], options);
+      place(b, cached(`loft-sitting-${cloth}`, () => loftSittingCorner(cloth)), 'interior', [x + (south - z <= 12 ? 1.6 : 0), south], options);
     }
   } else if (purpose === 'fish') {
     place(b, cached(`fish-counters-${east - x}`, () => fishCounters(east - x)), 'interior', [x, south], options);
@@ -2333,7 +2336,7 @@ export function industrialStair(b: CityBuilder, lot: Parcel, level: number) {
   const { x, z, roof, floors, purpose } = lot;
   const y = lot.base + 4 * level;
   const top = level === floors - 1;
-  fineStairs(b, x + 0.8, y, z + 1.8, 'timber', false, top ? 0 : STAIR_GUARD.west | STAIR_GUARD.east | STAIR_GUARD.start | STAIR_GUARD.far);
+  fineStairs(b, x + 0.8, y, z + 1.8, 'timber', false, top ? 0 : STAIR_GUARD.west | STAIR_GUARD.east | STAIR_GUARD.far);
   if (top) fineStairHouse(b, x + 0.8, roof, z + 1.8, purpose === 'loft' ? brick : concrete);
 }
 

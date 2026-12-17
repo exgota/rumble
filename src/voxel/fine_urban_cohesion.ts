@@ -476,13 +476,13 @@ export function dressUrbanCohesion(builder: CityBuilder, seed: number) {
     [108, 18],
     [126, 15],
     [126, 46],
-    [148, 15],
+    [148, 12],
     [164, 8],
     [188, 54],
     [155, 59],
     [63, 150],
     [35, 159],
-    [126, 157],
+    [126, 153],
     [153, 161],
   ])
     place(guard, x, z);

@@ -61,7 +61,7 @@ export function bellHall(b: CityBuilder) {
   b.box(94, 13.2, 101.2, 98, 14.2, 102.2, air);
   for (const x of [84, 104]) {
     b.stairs(x, 5.2, 79, steel);
-    b.stairs(x, 9.2, 92, steel, true);
+    b.stairs(x, 9.2, 91.4, steel, true);
   }
   // Four independent iron bearings pass through the gallery into the clock ring.
   for (const x of [91, 101])

@@ -40,7 +40,7 @@ registerHooks({
       const file = fileURLToPath(url);
       return {
         format: 'module',
-        source: transpile(readFileSync(file, 'utf8') + (file.endsWith('/city_blocks.ts') ? '\nexport { entries };' : ''), file),
+        source: transpile(readFileSync(file, 'utf8'), file),
         shortCircuit: true,
       };
     }
@@ -49,7 +49,7 @@ registerHooks({
 });
 
 const v4 = await import(pathToFileURL(path.join(here, '../src/sim/v4/index.ts')).href);
-const { V4Simulation, streetElevationAt } = v4;
+const { V4Simulation } = v4;
 const cityStream = await import(pathToFileURL(path.join(here, '../src/voxel/city_stream.ts')).href);
 const sfCity = await import(pathToFileURL(path.join(here, '../src/game/city/san_francisco_city.ts')).href);
 const spawnBytes = gunzipSync(readFileSync(path.join(here, '../src/voxel/city_data/san_francisco_spawn.bin')));
@@ -76,7 +76,7 @@ const position = () => {
   const [x, y, z] = player.mover.position;
   return [x - ORIGIN_X, y, z - ORIGIN_Z];
 };
-function walk(dx, dz) {
+function walk(dx, dz, action = {}) {
   stepApexMovement(
     player.mover,
     {
@@ -91,6 +91,7 @@ function walk(dx, dz) {
       sprintHeld: false,
       grappleHeld: false,
       grapplePressed: false,
+      ...action,
     },
     sim.movementEnvironment,
     1 / 60,
@@ -101,19 +102,33 @@ function start([x, y, z]) {
   player.pendingKo = null;
   for (let tick = 0; tick < 18; tick++) walk(0, 0);
 }
-let visible = 0, blockedPads = 0, rays = 0;
+let visible = 0,
+  blockedPads = 0,
+  rays = 0;
 for (let index = 0; index < 4; index++) {
   const [west, east] = sfCity.openingPads(index);
   for (const pad of [...west, ...east]) if (!sim.match.encounters.hasClearance(pad.position)) blockedPads++;
   function eyes(pads, height) {
-    return pads.flatMap(({position:[x,y,z]}) => [-0.3,0,0.3].flatMap(dx => [-0.3,0,0.3].map(dz => [x+dx,y+height+0.02,z+dz])));
+    return pads.flatMap(({ position: [x, y, z] }) =>
+      [-0.3, 0, 0.3].flatMap((dx) => [-0.3, 0, 0.3].map((dz) => [x + dx, y + height + 0.02, z + dz])),
+    );
   }
-  for (const height of [1.05,1.62]) for (const from of eyes(west,height)) for (const to of eyes(east,height)) {
-    rays++;
-    if (!sim.match.encounters.blocked(from,to)) visible++;
-  }
+  for (const height of [1.05, 1.62])
+    for (const from of eyes(west, height))
+      for (const to of eyes(east, height)) {
+        rays++;
+        if (!sim.match.encounters.blocked(from, to)) visible++;
+      }
 }
-check('05 opening cover',rays === 2592 && !visible && !blockedPads,{rays,visible,blockedPads});
+check('05 opening cover', rays === 2592 && !visible && !blockedPads, { rays, visible, blockedPads });
+const holes = [];
+for (const lot of parcels.filter((lot) => ['loft', 'fish', 'sail'].includes(lot.purpose))) {
+  for (let x = lot.x + 0.9; x < lot.x + 4.2; x += 0.2)
+    for (let z = lot.z + 1.9; z < lot.z + 7.6; z += 0.2) {
+      if (![2.5, 2.7, 2.9].some((height) => sim.field.isSolidAt(...point(x, lot.roof + height, z)))) holes.push([lot.id, x, z]);
+    }
+}
+check('V7 stair house roofs', holes.length === 0, holes.length);
 const groups = new Map();
 function route(group, name, points) {
   if (!groups.has(group)) groups.set(group, { runs: 0, failures: [] });
@@ -131,7 +146,7 @@ function route(group, name, points) {
           break;
         }
         // Steer against momentum before a right-angle landing turn.
-        const [vx,,vz] = player.mover.velocity;
+        const [vx, , vz] = player.mover.velocity;
         walk(x - a - vx * 0.09, z - c - vz * 0.09);
       }
       if (!reached) {
@@ -168,7 +183,7 @@ for (const lot of parcels) {
       const steps = Math.round(5 * (base - street(edge)));
       const approach =
         !fine && parallel && steps > 0
-          ? [location(0.5, at + (at - 1.2 - 0.4 * (steps - 1) >= z + 0.4 ? -1 : 1) * (1.4 + 0.4 * steps)), location(0.5, at, base)]
+          ? [location(0.4, at + (at - 1.2 - 0.4 * (steps - 1) >= z + 0.4 ? -1 : 1) * (1.4 + 0.4 * steps)), location(0.4, at, base)]
           : [location(Math.max(2.1, 0.5 + 0.4 * Math.round(5 * (base - street(parallel ? edge : at)))))];
       route(fine ? '04 doors' : 'industrial doors', id + side, [...approach, location(-1, at, base)]);
     }
@@ -182,7 +197,7 @@ for (const lot of parcels) {
   if (purpose === 'shop')
     for (let level = 2; level < floors; level++)
       route('fire escapes', id, [
-        [east + 1, base + 4 * (level - 1), z + 6.7],
+        [east + 1, base + 4 * (level - 1), z + 7.4],
         [east + 1, base + 4 * level, z + 2.6],
       ]);
   for (let floor = 0; floor < floors; floor++) {
@@ -192,8 +207,8 @@ for (const lot of parcels) {
   }
 }
 for (const flight of [
-  [80.8, 5.2, 24.8],
-  [107.8, 5.2, 39.4, true],
+  [81.2, 5.2, 25.8],
+  [107.2, 5.2, 38.4, true],
   [86.8, 1.2, 130],
   [102, 1.2, 142, true],
   [94, 1.2, 94],
@@ -201,8 +216,8 @@ for (const flight of [
   [53.6, 11.2, 145.8, true],
   [84, 5.2, 79],
   [104, 5.2, 79],
-  [84, 9.2, 92, true],
-  [104, 9.2, 92, true],
+  [84, 9.2, 91.4, true],
+  [104, 9.2, 91.4, true],
 ])
   stairs(flight, ...flight);
 for (const x of [126, 144])
@@ -267,6 +282,45 @@ for (let z = 0.5; z < DEPTH; z += 2) {
 }
 check('02 dry', !losses.length, { dry, losses: losses.length, examples: losses.slice(0, 5) });
 check('02 waterfront', !misses.length, { wet, misses });
+// Start in motion to test slides and airborne exits that can clear a low curb.
+const bypasses = [];
+for (const [x, z, dx, dz] of [
+  [120, 2, 0, -1],
+  [72, 177, 0, 1],
+  [2, 75, -1, 0],
+  [190, 36, 1, 0],
+]) {
+  for (const action of ['slide', 'grapple', 'knockback']) {
+    start([x, street(x), z]);
+    const mover = player.mover;
+    mover.velocity = [dx * 12, 0, dz * 12];
+    if (action === 'knockback') {
+      const { applyKnockback } = await import('../src/sim/v4/apex_movement.ts');
+      applyKnockback(mover, [dx * 20, 12, dz * 20]);
+    }
+    if (action === 'grapple') {
+      mover.position[1] += 2;
+      mover.grounded = false;
+    }
+    for (let tick = 0; tick < 100 && !player.pendingKo; tick++) {
+      walk(dx, dz, {
+        crouchHeld: action === 'slide',
+        crouchPressed: action === 'slide' && !tick,
+        grappleHeld: action === 'grapple',
+        grapplePressed: action === 'grapple' && !tick,
+        pitch: action === 'grapple' ? -0.9 : 0,
+      });
+      sim.physicsKoChecks();
+      const [a, , c] = position();
+      if (player.pendingKo || a < 0 || c < 0 || a > WIDTH || c > DEPTH) {
+        bypasses.push([action, x, z]);
+        break;
+      }
+    }
+  }
+}
+check('02 perimeter momentum', !bypasses.length, bypasses);
+sim.respawnPlayer(0);
 player.pendingKo = null;
 sim.placePlayer(0, point(75, 7, 70), 0);
 sim.setLoadout(0, { primary: 'rocket_launcher', secondary: 'kinetic_carbine' });
@@ -279,10 +333,24 @@ check('07 swap', before[0] === 2 && before[1] > 0 && String(before) === String(m
 sim.setLoadout(0, { primary: 'thermal_cutter', secondary: 'kinetic_carbine' });
 sim.step();
 sim.setLoadout(0, { primary: 'rocket_launcher', secondary: 'kinetic_carbine' });
-check('07 holstered', magazine()[0] === before[0] && magazine()[1] === before[1]-1, magazine());
+check('07 holstered', magazine()[0] === before[0] && magazine()[1] === before[1] - 1, magazine());
 sim.respawnPlayer(0);
-check('07 respawn',magazine()[0]===3 && magazine()[1]===0,magazine());
+check('07 respawn', magazine()[0] === 3 && magazine()[1] === 0, magazine());
 sim.dispose();
+const clock = await create();
+for (const z of [83, 93])
+  clock.fracture.carveSphere({ kind: 'sphere', center: point(101, 7, z), radiusM: 1.35, strength: 12, seed: 24 }, 'rocket', 0);
+const warnings = clock.fracture.collapseWarnings();
+check(
+  'V7 clock',
+  warnings.length === 6 &&
+    new Set(warnings.map((w) => w.memberId)).size === 6 &&
+    warnings.every((w) => w.memberId >= 0 && w.dropTick - clock.tick === 36),
+  warnings.length,
+);
+for (let i = 0; i < 36; i++) clock.step();
+check('V7 clock drops', clock.fracture.islandsDetached >= 6, clock.fracture.islandsDetached);
+clock.dispose();
 const crater = await create();
 for (let shot = 1; shot <= 3; shot++) {
   const [x, , z] = point(71.7, 0, 61.3);

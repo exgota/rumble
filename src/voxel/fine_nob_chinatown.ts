@@ -648,11 +648,7 @@ function drawVictorian(c: FineCarver, floors: number, depth: number): void {
         c.set(hallWallX, y + 14, z, walnut);
         c.set(hallWallX, y + 15, z, walnut);
       }
-      for (let x = stairX0; x < X(2.2) + 1; x++) {
-        if (x % 2 === 0) for (let h = 1; h < 14; h++) c.set(x, y + h, partitionB, h % 4 === 0 ? oak : walnut);
-        c.set(x, y + 14, partitionB, walnut);
-        c.set(x, y + 15, partitionB, walnut);
-      }
+      // The next flight starts here. A transverse guard would seal its first tread.
     }
 
     // ---- Casings at the doors in the partitions and at the stair opening.
@@ -1759,7 +1755,7 @@ function fireEscape(b: CityBuilder, lot: CommercialLot): void {
   // Cells: x 0 .. 2 are the wall layer and x 3 .. 25 the decks, ladder included; z runs south from the
   // first edging cell; y from 2.4 m under the lowest deck.
   const first = 3;
-  const dims: [number, number, number] = [PER_VOXEL + 23, 60 * (lot.floors - 1) + 17, 106 - first];
+  const dims: [number, number, number] = [PER_VOXEL + 23, 60 * (lot.floors - 1) + 17, 118 - first];
   const placement: FinePlacement = { origin: [lot.east - 0.2, lot.base, lot.z + 0.2 + first * FINE_CELL_M], turns: 0 };
   const volume = fineTemplate(b, `fire-escape:${lot.floors}`, dims, placement, (c) =>
     drawFireEscape((x, y, z, m) => c.set(x + PER_VOXEL, y, z - first, m), lot.floors),
@@ -1783,18 +1779,20 @@ function drawFireEscape(put: (x: number, y: number, z: number, m: number) => voi
     const deck = 60 * level;
     const flight = level > 1;
     // Edging over the deck's outer face, a three-rail balustrade along it and across both ends.
-    box(21, deck - 3, 3, 22, deck, 105, steel);
-    box(0, deck - 3, 105, 22, deck, 106, steel);
-    for (let z = 3; z < 105; z++)
+    const end = level === 1 && floors > 2 ? 116 : 104;
+    box(21, deck - 3, 3, 22, deck, end + 1, steel);
+    box(0, deck - 3, end + 1, 22, deck, end + 2, steel);
+    for (let z = 3; z <= end; z++)
       for (let h = deck; h < deck + 16; h++) {
         const rail = h === deck || h === deck + 8 || h === deck + 15;
-        if (rail || (z - 3) % 4 === 0 || z === 104) put(20, h, z, steel);
+        if (rail || (z - 3) % 4 === 0 || z === end) put(21, h, z, steel);
       }
-    for (const z of [3, 104])
+    for (const z of [3, end])
       for (let x = 0; x < 20; x++) for (let h = deck; h < deck + 16; h++) if (h === deck + 8 || h === deck + 15 || x % 4 === 0) put(x, h, z, steel);
     // Raking wall brackets under the deck.
-    for (const z of [9, 98])
+    for (const z of [9, end - 6])
       for (let x = 0; x < 21; x++) {
+        if (flight && z > 9 && x >= 8) continue;
         const h = deck - 18 + Math.round((x * 15) / 21);
         box(x, h, z, x + 1, h + 2, z + 1, iron);
       }
@@ -2094,6 +2092,7 @@ export function gateColonnade(b: CityBuilder, side: 'north' | 'south'): void {
     const H = (y: number) => cells(y - 5.2);
     const zc = 7;
     for (const x of GATE_COURT_COLUMNS) {
+      if (x > 106.8) continue; // keep the corner flight clear on both sides of the court
       const xc = cells(x - x0) + 1;
       for (const [floor, ceiling] of [[5.2, 8.6], [9.2, 12.6]] as const) {
         const h0 = H(floor), h1 = H(ceiling);
