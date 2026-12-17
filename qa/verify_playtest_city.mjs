@@ -372,6 +372,18 @@ for (let shot = 1; shot <= 3; shot++) {
   check('03 crater ' + shot, samples > 0 && !missing && error < 0.101, { samples, missing, error });
 }
 
+// Breach the tunnel cap from inside. Backing earth must remain behind the stripped finish.
+const tunnelEnd = point(96, 2.5, 92.1);
+crater.fracture.carveSphere({ kind: 'sphere', center: tunnelEnd, radiusM: 1.35, strength: 12, seed: 24 }, 'rocket', 0);
+let exposed = 0;
+for (let x = 93.1; x < 99; x += 0.2)
+  for (let y = 1.3; y < 4.8; y += 0.2) {
+    for (let z = 91.1; z < 92; z += 0.2) {
+      const cell = decodedCity.world.constructor.toVoxel(...point(x, y, z));
+      if (!decodedCity.world.get(...cell)) exposed++;
+    }
+  }
+check('03 tunnel backing', exposed === 0 && !crater.field.isSolidAt(...tunnelEnd), { exposed });
 const { controlsDiagram } = await import('../src/ui/v4_hud/controlsDiagram.ts');
 for (const solo of [true, false]) {
   const diagram = controlsDiagram(solo);

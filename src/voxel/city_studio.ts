@@ -2,7 +2,7 @@ import { yieldFilledCells, type ArchitecturalDetail, type ArchitecturalKind, typ
 import { CityBuilder, air, black, brick, cream, glass, iron, oak, slate, smoked, steel, stone, tile, walnut } from './city_construction';
 import { masonry } from './city_blocks';
 import { table } from './city_furniture';
-import { point, snap, type Parcel } from './city_survey';
+import { basement, point, snap, type Parcel } from './city_survey';
 import {
   CONFERENCE_POD,
   COURT_STAIR,
@@ -105,6 +105,11 @@ export function lowerHall(b: CityBuilder) {
     [93, 92, 99, 128],
     [86, 128, 106, 150],
   ]) {
+    // One metre of backing below the street shell, outside the cut only. Keep the
+    // connecting passage open where the two excavations meet.
+    for (let i = x * 5 - 5; i < east * 5 + 5; i++)
+      for (let k = z * 5 - 5; k < south * 5 + 5; k++)
+        if (!basement((i + 0.5) / 5, (k + 0.5) / 5)) b.box(i / 5, 0.6, k / 5, (i + 1) / 5, 4.6, (k + 1) / 5, stone);
     b.box(x, 0.8, z, east, 1.2, south, slate);
     b.box(x, 4.8, z, east, 5.2, south, stone);
     for (const side of [x, east - 0.2]) b.box(side, 1.2, z, side + 0.2, 4.8, south, cream);
