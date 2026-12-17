@@ -412,8 +412,13 @@ const { combatHud } = await import('../src/ui/v4_hud/combatHud.ts');
 const { deathCam } = await import('../src/ui/v4_hud/matchOverlays.ts');
 const elements = {};
 globalThis.document = { createElement: () => ({ querySelectorAll: () => [], querySelector: (key) => (elements[key] ??= { style: {} }) }) };
-deathCam({ append() {} }, {}).open({ picks: ['rocket_launcher', 'kinetic_carbine'], cause: 'bay_dunk' });
+const deathScreen = deathCam({ append() {} }, {});
+deathScreen.open({ picks: ['rocket_launcher', 'kinetic_carbine'], cause: 'bay_dunk' });
 check('12 solo', !elements['.cause span'].innerHTML?.includes('RIVAL'), elements['.cause span'].innerHTML);
+deathScreen.toggle();
+check('death loadout opens', deathScreen.state().swapping, deathScreen.state());
+deathScreen.close();
+check('respawn releases controls', !deathScreen.state().swapping && !deathScreen.state().open, deathScreen.state());
 let markup;
 globalThis.document.createElement = () => ({
   set innerHTML(value) {

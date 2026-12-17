@@ -89,6 +89,7 @@ export function deathCam(host: HTMLElement, events: { onSwap: (picks: WeaponPair
       drain.style.width = `${(remaining / duration) * 100}%`;
     },
     close() {
+      swap.hidden = true;
       root.hidden = true;
     },
     state: () => ({ open: !root.hidden, swapping: !swap.hidden, picks: [...picks], remaining }),
