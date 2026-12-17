@@ -330,7 +330,8 @@ try {
   // ------------------------------------------------------------------ first to 5, end screens, rematch
   for (let ko = 1; ko < 5; ko++) {
     await tabB.waitForTimeout(1700);
-    await tabB.evaluate(() => window.rumble.simulation().placePlayer(1, [0, -3, -106], 0));
+    // Submerge the player between the piers. The north cross street is now fenced dry land.
+    await tabB.evaluate(() => window.rumble.simulation().placePlayer(1, [74, -3, 4.4], 0));
     await reached(tabB, () => window.rumble.state().death || window.rumble.state().endShown, 4000);
     if (ko < 4) await reached(tabB, () => !window.rumble.state().death && window.rumble.simulation().players[1].alive, 6000);
   }
